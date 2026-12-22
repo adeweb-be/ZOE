@@ -40,7 +40,9 @@ An operation that fails stays in the queue, with the count of its failures
 and the time of its next try. The threads leave it out until that time, and
 apply the other operations. After `FAILURES` failures it goes to the
 namespace `FAILED` followed by the oid. `retry_failed(site)` puts the
-failed operations back into the queue.
+failed operations back into the queue. A path that fails and has no
+operation in the batch, such as an entry below a folder with a security
+reindex, gets an operation of its own before the batch goes on without it.
 
 The response of a request that queued operations sets the cookie
 `COOKIE`. A later request with the cookie waits at `PubStart` until the
@@ -52,6 +54,7 @@ Only `install()` and the functions that Plone calls import Plone.
 
 import atexit
 import collections
+import hashlib
 import itertools
 import json
 import logging
@@ -67,7 +70,8 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
-from zoe.plone._sites import candidates
+from zoe.plone._bases import open_connection, open_storage
+from zoe.plone._sites import candidates, is_mount_point, load_state, through_mount
 
 __all__ = [
     "BATCH_SIZE",
@@ -138,7 +142,8 @@ DELAYS = 100_000
 # The key of an operation: the time in microseconds since the Unix epoch,
 # 8 random bytes of the processing of the queue, and the number of the
 # operation in that processing. Big-endian, so the byte order of the keys
-# is their order in time.
+# is their order in time. `derived_key` gives the key of an operation that
+# the indexer writes.
 _KEY = struct.Struct(">Q8sI")
 
 
@@ -150,6 +155,16 @@ def make_key(micros, salt, number):
 def key_time(key):
     """Return the time in a key, in seconds since the Unix epoch."""
     return _KEY.unpack(key)[0] / 1_000_000
+
+
+def derived_key(key, path):
+    """Return the key of the operation that `path` gets when it fails in a
+    batch that holds `key`: the time and the number of `key`, and 8 bytes
+    of a digest in the place of the random ones. So a second failure of the
+    path for `key` gives the same key."""
+    micros, _salt, number = _KEY.unpack(key)
+    digest = hashlib.sha256(key + path.encode("utf-8")).digest()
+    return make_key(micros, digest[:8], number)
 
 
 def queue_name(oid):
@@ -277,6 +292,18 @@ def coalesce(pairs):
         entry.keys.append(key)
         entry.add(operation["op"], operation.get("idxs") or (), operation["metadata"])
     return entries
+
+
+def security_keys(entries, path):
+    """Return the keys of the security reindexes of `entries` at or above
+    `path`."""
+    keys = set()
+    while path:
+        entry = entries.get(path)
+        if entry is not None and entry.security:
+            keys.update(entry.keys)
+        path = path.rpartition("/")[0]
+    return keys
 
 
 def highest(paths):
@@ -596,10 +623,14 @@ class Indexer:
         # The token of the thread that holds the lease of the site, or
         # None. The transaction of each batch then writes the lease again.
         self._lease = None
-        # The keys that failed in this run, and the paths without keys
-        # whose application failed in this run.
+        # The keys that failed in this run.
         self._skipped = set()
-        self._broken = set()
+        # The paths that failed in this run without a key in their batch,
+        # and that have an operation of their own since then. The value
+        # holds the keys of the security reindexes that brought the path
+        # into the batch. The other batches leave the path to its
+        # operation, but a later security reindex tries it again.
+        self._broken = {}
         # The most batches of one run, or None.
         self._max_batches = None
 
@@ -618,7 +649,7 @@ class Indexer:
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._db.open(transaction_manager=tm)
+        connection = open_connection(self._db, tm)
         context = _Context()
         applied = 0
         try:
@@ -717,19 +748,22 @@ class Indexer:
         except _PathFailure as failure:
             tm.abort()
             entry = entries.get(failure.path)
+            if entry is None or not entry.keys:
+                self._give_key(jar, tm, entries, failure)
+                return 1
             self._fail(jar, tm, entry, failure)
-            return len(entry.keys) if entry is not None and entry.keys else 1
+            return len(entry.keys)
         keys = [key for entry in entries.values() for key in entry.keys]
         queue = zoe.kv.Namespace(jar, "durable", self.name)
         for key in keys:
             queue.delete(key)
-        if self._lease is not None:
-            lease = zoe.kv.Namespace(jar, "ephemeral", LEASE)
-            lease.set(self._oid, self._lease, ttl=LEASE_TTL)
+        self._keep_lease(jar)
         txn = tm.get()
         txn.note(NOTE)
         txn.setUser("System Processes", "")
         tm.commit()
+        for path in entries:
+            self._broken.pop(path, None)
         now = time.time()
         delays = [now - key_time(key) for key in keys]
         with _delays_lock:
@@ -743,6 +777,13 @@ class Indexer:
         )
         self.after_batch(self, keys)
         return len(keys)
+
+    def _keep_lease(self, jar):
+        """Write the lease of the thread again, in the current
+        transaction."""
+        if self._lease is not None:
+            lease = zoe.kv.Namespace(jar, "ephemeral", LEASE)
+            lease.set(self._oid, self._lease, ttl=LEASE_TTL)
 
     def _apply(self, app, site, entries):
         """Apply the entries to the catalog: the removals first, then the
@@ -765,8 +806,6 @@ class Indexer:
         # The paths of the batch that traversal does not find.
         gone = []
         for path, entry in entries.items():
-            if not entry.keys and path in self._broken:
-                continue
             obj = self._guarded(path, _resolve, app, path)
             rid = uids.get(path)
             if obj is None:
@@ -786,11 +825,12 @@ class Indexer:
                 other = uid_index._index.get(uid)
                 if other is not None and other != rid:
                     stale = inner.paths.get(other)
-                    if (
-                        stale is not None
-                        and stale != path
-                        and stale not in self._broken
-                    ):
+                    if stale in self._broken and stale != path:
+                        # The operation of the stale path removes its entry
+                        # later. The UID index holds one entry for a UID,
+                        # so the stale entry gives the UID up now.
+                        self._guarded(path, uid_index.unindex_object, other)
+                    elif stale is not None and stale != path:
                         found = self._guarded(stale, _resolve, app, stale)
                         if found is None or _uid(found) != uid:
                             removals.append(stale)
@@ -826,7 +866,7 @@ class Indexer:
         def missing(path):
             if path in listed:
                 return True
-            if uids.get(path) is None:
+            if uids.get(path) is None or path in self._broken:
                 return False
             if path not in found:
                 found[path] = self._guarded(path, _missing, app, path)
@@ -866,9 +906,10 @@ class Indexer:
         with a security reindex, with the security indexes. Search only
         below the highest such paths. A search that fails is a failure of
         its highest path, so the keys of that path stay in the queue and
-        count the failure. A catalog with a `ZoeSecurityIndex` needs no
-        subtree: its entries resolve through the entries of their
-        containers (ADR 0061)."""
+        count the failure. A path that failed for the same security
+        reindexes stays out: its own operation reads their change. A
+        catalog with a `ZoeSecurityIndex` needs no subtree: its entries
+        resolve through the entries of their containers (ADR 0061)."""
         from zoe.plone.security import security_index
 
         if security_index(catalog) is not None:
@@ -883,7 +924,10 @@ class Indexer:
                 ],
             )
             for path in found:
-                if path == top or path in self._broken:
+                if path == top:
+                    continue
+                known = self._broken.get(path)
+                if known is not None and security_keys(entries, path) <= known:
                     continue
                 entry = entries.get(path)
                 if entry is None:
@@ -925,22 +969,50 @@ class Indexer:
         except TransientError:
             tm.abort()
 
+    def _give_key(self, jar, tm, entries, failure):
+        """Write an operation of its own for a path that failed and has no
+        key in the batch, in a transaction of its own, with its first
+        failure and the time of its next try. A path below a security
+        reindex gets a reindex of the security indexes. Another path, as a
+        stale path of the UID index, gets an unindex, which removes its
+        entry only when no object is there.
+
+        The batch goes on without the path only after this commit, so the
+        operation always reads the change that brought the path into the
+        batch. A `TransientError` goes to the caller."""
+        path, text = failure.path, _text(failure.error)
+        known = security_keys(entries, path)
+        last = max(known or [key for entry in entries.values() for key in entry.keys])
+        key = derived_key(last, path)
+        if path in entries:
+            operation = ("reindex", path, sorted(SECURITY), False)
+        else:
+            operation = ("unindex", path, (), True)
+        queue = zoe.kv.Namespace(jar, "durable", self.name)
+        tm.begin()
+        # The path keeps the operation that it has for the same change.
+        if queue.get(key) is None:
+            queue.set(key, encode(*operation, 1, text, _now() + RETRIES[0]))
+        self._keep_lease(jar)
+        tm.get().note(NOTE)
+        tm.commit()
+        self._broken[path] = known
+        if self._max_batches is not None:
+            # The next run does not know the path. So this run goes on until
+            # it applied the batch without it.
+            self._max_batches += 1
+        logger.error(
+            "queued indexing: %s failed and has an operation of its own now: %s",
+            path,
+            text,
+        )
+
     def _fail(self, jar, tm, entry, failure):
         """Count a failure for each key of the path that failed, in a
         transaction of its own, and give the key the time of its next try. A
         key with `FAILURES` failures goes to the failed namespace. The run
-        skips the keys of the path. A path without keys, as a stale path of
-        the UID index or a path of a security subtree, logs an ERROR event,
-        and the run skips it."""
+        skips the keys of the path."""
         text = _text(failure.error)
-        if entry is None or not entry.keys:
-            self._broken.add(failure.path)
-            logger.error(
-                "queued indexing: %s failed and the run skips it: %s",
-                failure.path,
-                text,
-            )
-            return
         self._skipped.update(entry.keys)
         queue = zoe.kv.Namespace(jar, "durable", self.name)
         failed = zoe.kv.Namespace(jar, "durable", failed_name(self._oid))
@@ -994,18 +1066,40 @@ def _held_object(root, path):
     Traversal alone does not tell that an object is gone. For a missing id,
     it can acquire an object of another path. A BTreeFolder2 gives an item
     as missing when a record of its tree does not load, but its `hasObject`
-    raises the error. So ask this function when traversal gives no object
-    of the path. An error of the store, `POSKeyError` included, goes to the
-    caller."""
+    raises the error. A mount point whose database fails is itself the item.
+    So ask this function when traversal gives no object of the path. An
+    error of the store, `POSKeyError` and the error that a mount point hides
+    included, goes to the caller."""
     from Acquisition import aq_base
 
     obj = root
     for name in path.split("/")[1:]:
-        has = getattr(aq_base(obj), "hasObject", None)
+        base = aq_base(obj)
+        load_state(base)
+        has = getattr(base, "hasObject", None)
         if has is None or not has(name):
             return None
-        obj = obj._getOb(name)
+        # None has no `hasObject`, so the walk ends at the next name.
+        obj = through_mount(obj._getOb(name))
     return obj
+
+
+def _traverse(app, path):
+    """Return the object that traversal finds for `path`, or None. It can be
+    an object of another path. A mount point in the place of its object
+    counts as none: `_held_object` tells why its database gives no object.
+    A read error of the store, `POSKeyError` included, stays an error."""
+    from zExceptions import NotFound
+    from ZODB.POSException import POSKeyError
+
+    try:
+        obj = app.unrestrictedTraverse(path)
+    except (TransientError, POSKeyError):
+        raise
+    except (KeyError, AttributeError, NotFound):
+        # `LocationError` of zope.location is a `KeyError`.
+        return None
+    return None if is_mount_point(obj) else obj
 
 
 def _is_at(obj, path):
@@ -1023,16 +1117,8 @@ def _resolve(app, path):
     hold the next id (`_held_object`). A read error of the store,
     `POSKeyError` included, stays an error."""
     from Acquisition import aq_base
-    from zExceptions import NotFound
-    from ZODB.POSException import POSKeyError
 
-    try:
-        obj = app.unrestrictedTraverse(path)
-    except (TransientError, POSKeyError):
-        raise
-    except (KeyError, AttributeError, NotFound):
-        # `LocationError` of zope.location is a `KeyError`.
-        obj = None
+    obj = _traverse(app, path)
     if not _is_at(obj, path):
         obj = _held_object(app, path)
         if not _is_at(obj, path):
@@ -1051,18 +1137,8 @@ def _missing(app, path):
     path tell that a name is missing (`_held_object`), so a read error of the
     store stays an error."""
     from Acquisition import aq_base
-    from zExceptions import NotFound
-    from ZODB.POSException import POSKeyError
 
-    def traverse(where):
-        try:
-            return app.unrestrictedTraverse(where)
-        except (TransientError, POSKeyError):
-            raise
-        except (KeyError, AttributeError, NotFound):
-            return None
-
-    obj = traverse(path)
+    obj = _traverse(app, path)
     if obj is not None:
         try:
             if "/".join(obj.getPhysicalPath()) == path:
@@ -1074,7 +1150,7 @@ def _missing(app, path):
     if obj is None:
         return True
     parent, _, name = path.rpartition("/")
-    container = traverse(parent)
+    container = _traverse(app, parent)
     if container is None:
         return True
     base = aq_base(container)
@@ -1143,7 +1219,10 @@ class _Jar:
 
 
 def _storage(db):
-    """Return the namespaces of the storage of `db`, or None."""
+    """Return the namespaces of the storage of `db`, or None. A closed
+    database has none."""
+    if open_storage(db) is None:
+        return None
     try:
         return zoe.kv._storage_of(_Jar(db))
     except Exception:
@@ -1428,7 +1507,7 @@ class _Service(threading.Thread):
             return
         try:
             tm = transaction.TransactionManager()
-            connection = self._db.open(transaction_manager=tm)
+            connection = open_connection(self._db, tm)
             try:
                 lease = zoe.kv.Namespace(connection, "ephemeral", LEASE)
                 for oid in list(self._held):
@@ -1444,7 +1523,7 @@ class _Service(threading.Thread):
 
     def run(self):
         found = None
-        while not self._stopping:
+        while not self._stopping and open_storage(self._db) is not None:
             self._event.wait(POLL)
             self._event.clear()
             if self._stopping:
@@ -1486,7 +1565,7 @@ class _Service(threading.Thread):
         from Products.CMFCore.interfaces import ISiteRoot
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             app = connection.root()["Application"]
             for obj in candidates(app, self._db.database_name):
@@ -1513,7 +1592,7 @@ class _Service(threading.Thread):
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             try:
                 site = connection.root()["Application"].unrestrictedTraverse(path)

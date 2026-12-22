@@ -22,8 +22,9 @@
 //!
 //! A panel that writes a file or a folder, the export, the save of a
 //! report and the fork, takes no path inside the folder of the store or
-//! inside its blob directory ([`check_target`]). So a panel that reads
-//! never writes over a file of the store.
+//! inside its blob directory, nor inside those of a base below a fork
+//! ([`check_target`]). So a panel that reads never writes over a file of
+//! the store or of its bases.
 //!
 //! A long call takes a progress function and stops where its library can:
 //! the integrity check after each transaction row and the records of each
@@ -42,7 +43,7 @@ use serde::Serialize;
 use serde_json::Value;
 use zoe_convert::{
     Backup, BackupCheck, ClassMap, DumpInfo, ExportSource, Exported, IdForm, RenameReport,
-    Verification, outside_store,
+    Verification, outside_open_store, outside_store,
 };
 use zoe_core::{
     Oid, Options, PackReport, PackRevert, PackWindow, Row, ScrubReport, Scrubbed, Store, Tid,
@@ -164,20 +165,19 @@ pub fn integrity(
 }
 
 /// Check the blob directory of the store of `folder`, as `zoe verify`
-/// does. A store with blob records whose blob directory has no layout file
-/// fails with `Tool`, whose text names the directory.
+/// does. A store with blob records whose blob directory has no layout file,
+/// or is the one of another store, fails with `Tool`, whose text names the
+/// directory.
 fn check_blob_dir(folder: &Folder) -> Result<()> {
-    match folder.store().check_blob_dir() {
-        Ok(()) => Ok(()),
-        Err(ZoeError::MissingBlobDir { path }) => Err(Error::Tool {
-            message: format!(
-                "{}: {}",
-                folder.path().display(),
-                zoe_convert::missing_blob_dir(&path)
-            ),
-        }),
-        Err(error) => Err(error.into()),
-    }
+    let text = match folder.store().check_blob_dir() {
+        Ok(()) => return Ok(()),
+        Err(ZoeError::MissingBlobDir { path }) => zoe_convert::missing_blob_dir(&path),
+        Err(ZoeError::ForeignBlobDir { path }) => zoe_convert::foreign_blob_dir(&path),
+        Err(error) => return Err(error.into()),
+    };
+    Err(Error::Tool {
+        message: format!("{}: {text}", folder.path().display()),
+    })
 }
 
 /// The report of a scrub, as the scrub panel shows it.
@@ -607,7 +607,7 @@ pub fn dump(folder: &Folder, dir: &Path, confirm: &str) -> Result<Dumped> {
 }
 
 /// The comparison of the dumps of a backup directory with the store, as
-/// `zoe verify --backup --format json` gives it.
+/// `zoe verify --backup --format json` gives it, with the verdict `same`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BackupState {
     /// The dump files that the copy restored.
@@ -631,9 +631,16 @@ pub struct BackupState {
     pub marks: u64,
     /// The kept revisions of the copy.
     pub kept: u64,
-    /// Each difference between the copy and the store. An empty list
-    /// means that the dumps restore the store up to their last tid.
+    /// Each difference between the copy and the store.
     pub differences: Vec<String>,
+    /// The current records of the store that the dumps lack, because a
+    /// revert of a pack gave them back. They are no difference. Above 0,
+    /// the chain is incomplete: only a new full dump in a new directory
+    /// holds them.
+    pub missing: u64,
+    /// True when the dumps restore the store up to their last tid: there
+    /// is no difference, and the dumps lack no current record.
+    pub same: bool,
 }
 
 impl From<BackupCheck> for BackupState {
@@ -650,7 +657,9 @@ impl From<BackupCheck> for BackupState {
             deltas: restored.deltas,
             marks: restored.marks,
             kept: restored.kept,
+            same: check.differences.is_empty() && check.missing == 0,
             differences: check.differences,
+            missing: check.missing,
         }
     }
 }
@@ -674,10 +683,12 @@ pub fn verify_backup(folder: &Folder, dir: &Path, scratch: &Path) -> Result<Back
 /// The core opens the base read-only under a shared lock, so no folder
 /// may hold the base. The call writes only `target`, which must be
 /// missing or an empty folder, outside the folder of the base and its blob
-/// directory ([`check_fork_target`]), and no byte of the base.
+/// directory, and no byte of the base. The base is not open here, so the
+/// check does not know the bases below it: [`check_fork_target`] does.
 pub fn fork(base: &Path, options: &Options, target: &Path, at: Tid) -> Result<Tid> {
     let blob_dir = options.blob_dir.as_deref();
-    fork_target(base, blob_dir, target)?;
+    outside_store(base, blob_dir, target).map_err(tool_error)?;
+    missing_or_empty(target)?;
     let key = options.encryption_key.as_ref();
     Ok(Store::create_fork_with(
         base,
@@ -922,25 +933,25 @@ fn check_attributes(attributes: &[String]) -> Result<()> {
 }
 
 /// Check that `target`, a file or a folder that a panel writes, is outside
-/// the folder of the store of `folder` and outside its blob directory,
-/// else fail with `Tool`. The check resolves the symbolic links of the
-/// part of the path that exists.
+/// the folder of the store of `folder` and outside its blob directory, and
+/// outside those of each base below a fork, else fail with `Tool`. The
+/// check resolves the symbolic links of the part of the path that exists.
 pub fn check_target(folder: &Folder, target: &Path) -> Result<()> {
-    outside_store(folder.path(), folder.options().blob_dir.as_deref(), target).map_err(tool_error)
+    outside_open_store(folder.store(), target).map_err(tool_error)
 }
 
-/// Check the target of a fork of the store of `folder`, as [`fork`] does:
-/// a path outside the folder of the store and its blob directory, which
-/// is missing or an empty folder. Else fail with `Tool`. A caller that
-/// closes the folder before the fork checks the target first.
+/// Check the target of a fork of the store of `folder`: a path that
+/// [`check_target`] takes, which is missing or an empty folder. Else fail
+/// with `Tool`. A caller that closes the folder before the fork checks the
+/// target first.
 pub fn check_fork_target(folder: &Folder, target: &Path) -> Result<()> {
-    fork_target(folder.path(), folder.options().blob_dir.as_deref(), target)
+    check_target(folder, target)?;
+    missing_or_empty(target)
 }
 
-/// Check the target `target` of a fork of the store in `base`, whose blob
-/// directory is `blob_dir`, or `blobs` in `base` for `None`.
-fn fork_target(base: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<()> {
-    outside_store(base, blob_dir, target).map_err(tool_error)?;
+/// Check that `target`, the target of a fork, is missing or an empty
+/// folder, else fail with `Tool`.
+fn missing_or_empty(target: &Path) -> Result<()> {
     let refuse = |why: &str| {
         Err(Error::Tool {
             message: format!("{}: {why}", target.display()),

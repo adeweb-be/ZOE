@@ -3,9 +3,10 @@ the indexer of `zoe.plone.indexing` on a `zoe.Storage`.
 
 Plone is not installed in the environment of these tests. The Zope
 application of the store holds a site: an OFS folder with a
-`portal_catalog`, whose `Catalog` of Products.ZCatalog holds the index
-`title`, and a folder that keeps its items in a tree. The tests write the
-keys of the queue themselves.
+`portal_catalog`, whose `Catalog` of Products.ZCatalog holds the indexes
+`title`, `UID` and `allowedRolesAndUsers`, and a folder that keeps its items
+in a tree. An item has the tokens of its folder. The tests write the keys of
+the queue themselves.
 
 The tests of the waits between the tries do not start the thread of the
 database. They call its `_serve`, as its loop does, and set the clock of the
@@ -18,25 +19,29 @@ import itertools
 import json
 import types
 
+import Acquisition
 import pytest
 import transaction
 import ZODB
 import Zope2
+from Acquisition import aq_base
 from BTrees.OOBTree import OOBTree
 from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
 from Products.PluginIndexes.FieldIndex.FieldIndex import FieldIndex
-from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
-from test_zoe_plone_indexing_security import Site, path_of
+from Products.PluginIndexes.UUIDIndex.UUIDIndex import UUIDIndex
+from test_zoe_plone_indexing_security import SECURITY, Site, path_of
+from test_zoe_plone_indexing_security import Catalog as SecurityCatalog
 from Testing.makerequest import makerequest
 from ZODB.Connection import Connection
-from ZODB.POSException import POSKeyError
+from ZODB.POSException import POSKeyError, StorageError, StorageSystemError
 
 import zoe
 import zoe.kv
 from zoe.plone import indexing
 
+FOLDER = "/site/folder"
 DOC = "/site/folder/doc"
 OTHER = "/site/folder/other"
 
@@ -47,21 +52,13 @@ START = 1_000_000.0
 TIMES = itertools.count(1)
 
 
-class Catalog(SimpleItem):
+class Catalog(SecurityCatalog):
     """The calls of the catalog tool of CMFCore that the indexer makes."""
 
     def __init__(self, id):
-        self.id = id
-        self._catalog = ZCatalogCatalog()
+        super().__init__(id)
         self._catalog.addIndex("title", FieldIndex("title"))
-
-    def _indexObject(self, obj):
-        self._catalog.catalogObject(obj, path_of(obj))
-
-    def _reindexObject(self, obj, idxs=(), update_metadata=1):
-        self._catalog.catalogObject(
-            obj, path_of(obj), idxs=list(idxs), update_metadata=update_metadata
-        )
+        self._catalog.addIndex("UID", UUIDIndex("UID"))
 
     def uncatalog_object(self, path):
         self._catalog.uncatalogObject(path)
@@ -77,6 +74,13 @@ class TreeFolder(Folder):
     def __init__(self, id):
         self._tree = OOBTree()
         super().__init__(id)
+        self.readers = ["Anonymous"]
+
+    def allowedRolesAndUsers(self):
+        return self.readers
+
+    def reindexObject(self, idxs=()):
+        raise NotImplementedError
 
     def __getattr__(self, name):
         try:
@@ -100,12 +104,55 @@ class TreeFolder(Folder):
         return id in self._tree
 
 
+# The mount point, and a document of its folder.
+ARCHIVE = "/site/archive"
+KEPT = "/site/archive/kept"
+
+
+class Archive(TreeFolder):
+    """A folder that the catalog holds."""
+
+    title = "old"
+
+    def reindexObject(self, idxs=()):
+        raise NotImplementedError
+
+
+class MountPoint(SimpleItem):
+    """The stand-in of the mount point of Products.ZODBMountPoint. It gives
+    the object at the same path in the application of the database `other`.
+    When this fails, it keeps the error, and gives itself."""
+
+    _isMountedObject = 1
+    _v_connect_error = None
+
+    def __init__(self, path):
+        self.id = path.rsplit("/", 1)[1]
+        self._path = path
+
+    def __of__(self, parent):
+        self._v_connect_error = None
+        try:
+            jar = (self._p_jar or parent._p_jar).get_connection("other")
+            app = jar.root()["Application"]
+            folder = app.unrestrictedTraverse(self._path)
+            return Acquisition.aq_base(folder).__of__(parent)
+        except Exception as error:
+            self._v_connect_error = (type(error), error, "")
+            return Acquisition.ImplicitAcquisitionWrapper(self, parent)
+
+
 class Doc(SimpleItem):
     """A content object of the site."""
 
-    def __init__(self, id, title="old"):
+    def __init__(self, id, title="old", uid=None):
         self.id = id
         self.title = title
+        self.UID = uid
+
+    def allowedRolesAndUsers(self):
+        # The folder gives the attribute.
+        return self.readers
 
     def reindexObject(self, idxs=()):
         raise NotImplementedError
@@ -115,7 +162,9 @@ class Doc(SimpleItem):
 def db(tmp_path, monkeypatch):
     """A store with a site, whose catalog holds the document `DOC`."""
     # `_uid` needs plone.uuid.
-    monkeypatch.setattr(indexing, "_uid", lambda obj: None)
+    monkeypatch.setattr(
+        indexing, "_uid", lambda obj: getattr(aq_base(obj), "UID", None)
+    )
     db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
     with db.transaction() as conn:
         app = Application()
@@ -127,6 +176,29 @@ def db(tmp_path, monkeypatch):
         add(site, "doc")
     yield db
     db.close()
+
+
+@pytest.fixture
+def mounted(db, tmp_path):
+    """Mount the folder `ARCHIVE` of another store in the site of `db`. The
+    folder holds the document `KEPT`, and the catalog holds both. Give the
+    database of the folder."""
+    other = ZODB.DB(
+        zoe.Storage(str(tmp_path / "other")),
+        databases=db.databases,
+        database_name="other",
+    )
+    with db.transaction() as conn:
+        app = conn.get_connection("other").root()["Application"] = Application()
+        app._setObject("site", Folder("site"), set_owner=False)
+        app["site"]._setObject("archive", Archive("archive"), set_owner=False)
+        app["site"]["archive"]._tree["kept"] = Doc("kept")
+        site = site_of(conn)
+        site._setObject("archive", MountPoint(ARCHIVE), set_owner=False)
+        for obj in (site["archive"], site["archive"]["kept"]):
+            site.portal_catalog._indexObject(obj)
+    yield other
+    other.close()
 
 
 def add(site, *names):
@@ -146,13 +218,13 @@ def namespace(connection, name_of=indexing.queue_name):
     return zoe.kv.Namespace(connection, "durable", name_of(oid))
 
 
-def queue(db, op, *paths):
+def queue(db, op, *paths, idxs=(), metadata=True):
     """Commit one operation for each path to the queue. Return the last
     key."""
     with db.transaction() as conn:
         for path in paths:
             key = indexing.make_key(next(TIMES), b"\x00" * 8, 0)
-            namespace(conn).set(key, indexing.encode(op, path, (), True))
+            namespace(conn).set(key, indexing.encode(op, path, idxs, metadata))
     return key
 
 
@@ -184,19 +256,24 @@ def run(db):
     return indexer.run()
 
 
-def lose_the_tree(db, monkeypatch):
-    """Make each load of the record of the tree of the folder fail."""
-    with db.transaction() as conn:
-        lost = site_of(conn)["folder"]._tree._p_oid
+def lose(db, lost, monkeypatch, error=POSKeyError):
+    """Make each load of the record `lost` of `db` fail with `error`."""
     db.cacheMinimize()
     load = Connection.setstate
 
     def setstate(self, obj):
-        if obj._p_oid == lost:
-            raise POSKeyError(lost)
+        if obj._p_oid == lost and self.db() is db:
+            raise error(lost)
         load(self, obj)
 
     monkeypatch.setattr(Connection, "setstate", setstate)
+
+
+def lose_the_tree(db, monkeypatch):
+    """Make each load of the record of the tree of the folder fail."""
+    with db.transaction() as conn:
+        lost = site_of(conn)["folder"]._tree._p_oid
+    lose(db, lost, monkeypatch)
 
 
 @pytest.mark.parametrize("op", ["reindex", "unindex"])
@@ -222,6 +299,68 @@ def test_a_path_below_a_damaged_tree_is_not_gone(db, monkeypatch, acquired):
         for ask in (indexing._resolve, indexing._missing):
             with pytest.raises(POSKeyError):
                 ask(app, DOC)
+
+
+@pytest.mark.parametrize("error", [POSKeyError, StorageSystemError])
+@pytest.mark.parametrize("name", ["application", "folder"])
+@pytest.mark.parametrize("op", ["index", "reindex", "unindex"])
+@pytest.mark.parametrize("path", [ARCHIVE, KEPT])
+def test_a_mounted_database_that_fails_keeps_its_entries_and_operations(
+    db, mounted, monkeypatch, path, op, name, error
+):
+    """The mount point gives itself in the place of the folder, or the
+    record of the folder does not load."""
+    with db.transaction() as conn:
+        app = conn.get_connection("other").root()["Application"]
+        archive = app["site"]["archive"]
+        lost = (app if name == "application" else archive)._p_oid
+        for obj in (archive, archive["kept"], site_of(conn)["folder"]["doc"]):
+            obj.title = "new"
+    queue(db, op, path, DOC)
+    old = {DOC: "old", ARCHIVE: "old", KEPT: "old"}
+    with monkeypatch.context() as patch:
+        lose(mounted, lost, patch, error)
+        run(db)
+        [value] = values(db)
+        assert (value["op"], value["path"], value["failures"]) == (op, path, 1)
+        assert entries(db) == {**old, DOC: "new"}
+    # The database answers again.
+    run(db)
+    assert values(db) == []
+    assert entries(db) == {**old, DOC: "new", path: "new"}
+
+
+@pytest.mark.parametrize("gone", [[KEPT], [ARCHIVE, KEPT]])
+def test_an_object_that_a_mounted_database_lost_loses_its_entry(db, mounted, gone):
+    with mounted.transaction() as conn:
+        site = conn.root()["Application"]["site"]
+        if ARCHIVE in gone:
+            # The mount point finds no object, and gives itself.
+            site._delObject("archive")
+        else:
+            del site["archive"]._tree["kept"]
+    queue(db, "unindex", *gone)
+    run(db)
+    assert values(db) == []
+    old = {DOC: "old", ARCHIVE: "old", KEPT: "old"}
+    assert entries(db) == {path: old[path] for path in old if path not in gone}
+
+
+def test_a_path_below_a_mount_point_that_fails_is_not_gone(db, mounted, monkeypatch):
+    with db.transaction() as conn:
+        # Traversal of `KEPT` finds this object when the mount point fails.
+        site_of(conn)._setObject("kept", Doc("kept"), set_owner=False)
+        lost = conn.get_connection("other").root()["Application"]._p_oid
+    lose(mounted, lost, monkeypatch)
+    with db.transaction() as conn:
+        app = makerequest(conn.root()["Application"])
+        for ask in (indexing._resolve, indexing._missing):
+            for path in (ARCHIVE, KEPT):
+                with pytest.raises(StorageError):
+                    ask(app, path)
+        # Traversal finds the mount point here too, by acquisition.
+        assert indexing._resolve(app, "/site/folder/archive") is None
+        assert indexing._missing(app, "/site/folder/archive")
 
 
 def test_the_entries_of_gone_objects_go_and_load_each_container_once(db, monkeypatch):
@@ -280,14 +419,14 @@ def edit(db, name, title):
     return queue(db, "reindex", f"/site/folder/{name}")
 
 
-def fail_until(monkeypatch, clock, seconds):
-    """Make each reindex of `DOC` fail until `seconds` after the start.
-    Return the list of the times of its tries, from the start."""
+def fail_until(monkeypatch, clock, seconds, paths=(DOC,)):
+    """Make each reindex of `paths` fail until `seconds` after the start.
+    Return the list of the times of their tries, from the start."""
     tries = []
     stock = Catalog._reindexObject
 
     def reindex(self, obj, idxs=(), update_metadata=1):
-        if path_of(obj) == DOC:
+        if path_of(obj) in paths:
             tries.append(clock[0] - START)
             if tries[-1] < seconds:
                 raise ValueError("a service does not answer")
@@ -406,3 +545,194 @@ def test_a_request_does_not_wait_for_an_operation_that_waits(
         indexing.request_started(types.SimpleNamespace(request=request))
     transaction.abort()
     assert expired == [(indexing.COOKIE, "/site")]
+
+
+def close(db, *readers):
+    """Give the folder the tokens `readers`, and queue the reindex of its
+    security."""
+    with db.transaction() as conn:
+        site_of(conn)["folder"].readers = list(readers)
+    queue(db, "reindex", FOLDER, idxs=[SECURITY], metadata=False)
+
+
+def readers(db):
+    """Return the tokens that the catalog holds for each path."""
+    with db.transaction() as conn:
+        catalog = site_of(conn).portal_catalog._catalog
+        index = catalog.getIndex(SECURITY)
+        return {
+            path: list(index.getEntryForObject(rid, ()))
+            for path, rid in catalog.uids.items()
+        }
+
+
+def counts(db):
+    """Return the operations in the queue and the failed ones, as the status
+    of the site gives them."""
+    with db.transaction() as conn:
+        status = indexing.status(site_of(conn))
+        return status["pending"], status["failed"]
+
+
+def test_an_entry_below_a_folder_that_fails_keeps_an_operation(
+    db, service, clock, monkeypatch
+):
+    with db.transaction() as conn:
+        add(site_of(conn), "other")
+    tries = fail_until(monkeypatch, clock, 5)
+    close(db, "Manager")
+    serve(service, clock)
+    # The first batch applied the other entries, and the key of the folder
+    # is gone.
+    assert readers(db) == {
+        FOLDER: ["Manager"],
+        DOC: ["Anonymous"],
+        OTHER: ["Manager"],
+    }
+    [value] = values(db)
+    assert (value["op"], value["path"], value["idxs"]) == ("reindex", DOC, [SECURITY])
+    assert (value["metadata"], value["failures"]) == (False, 1)
+    assert counts(db) == (1, 0)
+    serve(service, clock, 20)
+    assert tries == [0, 2, 10]
+    assert readers(db)[DOC] == ["Manager"]
+    assert values(db) == []
+    assert counts(db) == (0, 0)
+
+
+def test_retry_failed_brings_an_entry_below_a_folder_back(
+    db, service, clock, monkeypatch
+):
+    tries = fail_until(monkeypatch, clock, 200)
+    close(db, "Manager")
+    serve(service, clock, 200)
+    assert tries == [0, 2, 10, 42, 170]
+    [failed] = values(db, indexing.failed_name)
+    assert (failed["path"], failed["failures"]) == (DOC, indexing.FAILURES)
+    assert counts(db) == (0, 1)
+    assert readers(db)[DOC] == ["Anonymous"]
+    with db.transaction() as conn:
+        assert indexing.retry_failed(site_of(conn)) == 1
+    assert counts(db) == (1, 0)
+    serve(service, clock)
+    assert readers(db)[DOC] == ["Manager"]
+    assert counts(db) == (0, 0)
+
+
+def test_a_kill_after_the_failure_loses_no_operation(db, service, clock, monkeypatch):
+    class Killed(BaseException):
+        """The end of the process."""
+
+    tries = fail_until(monkeypatch, clock, 5)
+    close(db, "Manager")
+    begin = indexing.Indexer._begin
+
+    def killed(self, tm, connection):
+        if tries:
+            raise Killed
+        begin(self, tm, connection)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(indexing.Indexer, "_begin", killed)
+        with pytest.raises(Killed):
+            service._serve(("", "site"))
+    assert sorted(value["path"] for value in values(db)) == [FOLDER, DOC]
+    assert readers(db) == {DOC: ["Anonymous"]}
+    # The entry fails again for the same reindex of the folder: it keeps the
+    # one operation that it has.
+    serve(service, clock)
+    [value] = values(db)
+    assert (value["path"], value["failures"]) == (DOC, 1)
+    serve(service, clock, 20)
+    assert readers(db) == {FOLDER: ["Manager"], DOC: ["Manager"]}
+    assert values(db) == []
+
+
+def test_a_later_reindex_of_the_folder_does_not_wait_for_the_entry(
+    db, service, clock, monkeypatch
+):
+    tries = fail_until(monkeypatch, clock, 1)
+    close(db, "Manager")
+    begin = indexing.Indexer._begin
+    begins = []
+
+    def changing(self, tm, connection):
+        begin(self, tm, connection)
+        begins.append(clock[0])
+        if len(begins) == 2:
+            # The entry failed, and the same run takes the new operation of
+            # the folder in its next batch.
+            clock[0] += 1
+            close(db, "Editor")
+
+    monkeypatch.setattr(indexing.Indexer, "_begin", changing)
+    service._serve(("", "site"))
+    assert tries == [0, 1]
+    assert readers(db) == {FOLDER: ["Editor"], DOC: ["Editor"]}
+    # The operation of the entry still waits.
+    assert [value["path"] for value in values(db)] == [DOC]
+    serve(service, clock, 2)
+    assert readers(db) == {FOLDER: ["Editor"], DOC: ["Editor"]}
+    assert values(db) == []
+
+
+def test_a_run_ends_with_more_failing_entries_than_batches(
+    db, service, clock, monkeypatch
+):
+    names = [f"doc-{number}" for number in range(5)]
+    with db.transaction() as conn:
+        add(site_of(conn), *names)
+    paths = [f"/site/folder/{name}" for name in names]
+    monkeypatch.setattr(indexing, "THREAD_BATCHES", 2)
+    tries = fail_until(monkeypatch, clock, 1, paths)
+    close(db, "Manager")
+    serve(service, clock)
+    assert len(tries) == 5
+    assert readers(db)[FOLDER] == ["Manager"]
+    assert readers(db)[DOC] == ["Manager"]
+    assert sorted(value["path"] for value in values(db)) == paths
+    assert not service._event.is_set()
+    serve(service, clock, 2)
+    assert set(map(tuple, readers(db).values())) == {("Manager",)}
+    assert values(db) == []
+
+
+def test_a_stale_path_whose_removal_fails_goes_later(db, service, clock, monkeypatch):
+    # The document is at another path now. The queue has no operation for
+    # the old path: another batch read it before the move.
+    moved = "/site/folder/moved"
+    with db.transaction() as conn:
+        site = site_of(conn)
+        site["folder"]["doc"].UID = "uid"
+        site.portal_catalog._reindexObject(site["folder"]["doc"], ["UID"])
+    with db.transaction() as conn:
+        tree = site_of(conn)["folder"]._tree
+        del tree["doc"]
+        tree["moved"] = Doc("moved", "new", "uid")
+    queue(db, "index", moved)
+    stock = Catalog.uncatalog_object
+    calls = []
+
+    def uncatalog_object(self, path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise ValueError("an index does not remove the entry")
+        stock(self, path)
+
+    def holder():
+        """Return the path that the catalog holds for the UID."""
+        with db.transaction() as conn:
+            catalog = site_of(conn).portal_catalog._catalog
+            return catalog.paths[catalog.getIndex("UID")._index["uid"]]
+
+    monkeypatch.setattr(Catalog, "uncatalog_object", uncatalog_object)
+    serve(service, clock)
+    assert entries(db) == {DOC: "old", moved: "new"}
+    assert holder() == moved
+    [value] = values(db)
+    assert (value["op"], value["path"], value["failures"]) == ("unindex", DOC, 1)
+    serve(service, clock, 2)
+    assert calls == [DOC, DOC]
+    assert entries(db) == {moved: "new"}
+    assert holder() == moved
+    assert values(db) == []

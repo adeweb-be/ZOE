@@ -14,6 +14,9 @@
 //!   nothing. The indexes of the other catalogs go on. Settings that do not
 //!   parse give no next try.
 //! - A writer that does not open once costs a wait, and no rebuild.
+//! - While the scan of the deltas fails, a writer commits the deltas that it
+//!   holds, and the thread keeps its waits. The index follows the commits
+//!   with no rebuild when the scan works again.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +32,7 @@ use zoe_catalog::text::{
 use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
 use zoe_core::testing::{
     Captured, capture_events, events, fresh_dir, kv_row_key, read_kv_frame, write_kv_frame,
+    write_text_txn_key,
 };
 use zoe_core::{Flavour, Oid, Options, Store, Tid};
 
@@ -585,6 +589,92 @@ fn a_writer_that_does_not_open_once_costs_no_rebuild() {
     ready_at(&mirrors, CATALOG, next);
     assert_eq!(rids(&mirrors, &store, CATALOG).unwrap(), vec![1, 2]);
     assert_eq!(builds.load(Ordering::SeqCst), 0);
+    mirrors.stop();
+}
+
+#[test]
+fn a_scan_that_keeps_failing_leaves_the_thread_its_waits() {
+    const CATALOG: u64 = 0x190;
+    // The passes past which the thread runs with no wait: a wide margin over
+    // the few passes before the commit of the writer.
+    const LIMIT: usize = 200;
+    capture_events();
+    let dir = fresh_dir("text-retry-scan");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    register(&store, CATALOG);
+    let t1 = commit(&store, CATALOG, &[set(1)]);
+    // The hook counts the passes. While `holds` is true, each pass waits
+    // there for the test, before it reads the last hand-off.
+    let passes = Arc::new(AtomicUsize::new(0));
+    let holds = Arc::new(AtomicBool::new(false));
+    let (reached, follows) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let gate = Mutex::new((reached, released));
+    let (count, held) = (Arc::clone(&passes), Arc::clone(&holds));
+    let (hooks, builds) = counted();
+    let mirrors = start(
+        &store,
+        dir.path(),
+        Hooks {
+            before_text_follow: Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                if held.load(Ordering::SeqCst) {
+                    let gate = gate.lock().unwrap();
+                    let _ = gate.0.send(());
+                    let _ = gate.1.recv_timeout(WAIT);
+                }
+            })),
+            ..hooks
+        },
+    );
+    ready_at(&mirrors, CATALOG, t1);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    // A key of `text_txn` that does not read, at the tid of the last commit:
+    // a scan up to `t2` works, and a scan up to `t3` fails.
+    let t2 = commit(&store, CATALOG, &[set(2)]);
+    let t3 = commit(&store, CATALOG, &[set(3)]);
+    let mut damaged = t3.to_be_bytes().to_vec();
+    damaged.push(0xff);
+    write_text_txn_key(&store, &damaged, true).unwrap();
+    // One pass gives the writer the delta of `t2`, and the next one scans up
+    // to `t3`.
+    holds.store(true, Ordering::SeqCst);
+    mirrors.committed(t1);
+    follows.recv_timeout(WAIT).expect("a pass");
+    mirrors.committed(t2);
+    release.send(()).unwrap();
+    follows.recv_timeout(WAIT).expect("the next pass");
+    mirrors.committed(t3);
+    holds.store(false, Ordering::SeqCst);
+    let start = passes.load(Ordering::SeqCst);
+    release.send(()).unwrap();
+
+    // The writer commits its delta, and the thread does not run with no
+    // wait before it.
+    let texts = mirrors.texts().unwrap();
+    let ran = |since: usize| passes.load(Ordering::SeqCst) - since;
+    texts.wait_for(CATALOG, WAIT, |c| {
+        c.is_some_and(|c| c.tid >= t2) || ran(start) > LIMIT
+    });
+    assert!(ran(start) <= LIMIT, "{} passes", ran(start));
+    let tid = || texts.counts().iter().map(|c| c.tid).collect::<Vec<_>>();
+    assert_eq!(tid(), [t2]);
+    // With no commit, each pass waits for a tick of one second.
+    let (seen, started) = (passes.load(Ordering::SeqCst), Instant::now());
+    assert!(texts.wait_for(CATALOG, WAIT, |_| ran(seen) >= 3));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(tid(), [t2]);
+    let fails = |e: &Captured| e.message().starts_with("the scan of text_txn fails");
+    assert!(events().iter().any(fails));
+
+    // The scan works again: the index follows, with no commit and no
+    // rebuild.
+    write_text_txn_key(&store, &damaged, false).unwrap();
+    ready_at(&mirrors, CATALOG, t3);
+    assert_eq!(rids(&mirrors, &store, CATALOG).unwrap(), vec![1, 2, 3]);
+    assert_eq!(store.last_transaction(), Tid(t3), "no commit came");
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
     mirrors.stop();
 }
 

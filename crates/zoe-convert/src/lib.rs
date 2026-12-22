@@ -3,7 +3,9 @@
 //!
 //! [`from_datafs`] converts a `Data.fs` and its blob directory into a ZOE
 //! store. It reads the file as a stream, restores each transaction under
-//! its own tid, and resumes after the last tid of the store.
+//! its own tid, and resumes after the last tid of the store. The caller
+//! calls [`separate_blob_dirs`] before it opens the store, which refuses a
+//! blob directory that the store and the `Data.fs` share.
 //!
 //! [`to_datafs`] converts a ZOE store into a `Data.fs` and a blob
 //! directory that ZODB's FileStorage opens. It writes the file under a
@@ -29,8 +31,8 @@
 //! With the feature `parquet`, `export_parquet` writes the current records
 //! of one class, with the attributes that the caller names, as a Parquet
 //! file. The `zoe` binary and zoe-loupe turn the feature on. The caller
-//! calls [`outside_store`] first, which refuses a file in the directories
-//! of the store.
+//! calls [`outside_open_store`] first, which refuses a file in the
+//! directories of the store and of each base below it.
 
 use std::path::PathBuf;
 
@@ -63,7 +65,7 @@ pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]
 pub use export::{ColumnType, ExportSource, Exported, export_parquet};
-pub use fsutil::outside_store;
+pub use fsutil::{outside_open_store, outside_store, separate_blob_dirs};
 pub use rename::{
     ClassCounts, ClassMap, RENAME_BATCH, RENAME_USER, RenameReport, UnchangedRecord,
     UnreadableRecord, rename_classes,
@@ -72,7 +74,7 @@ pub use report::{ProblemKind, Report};
 pub use to_datafs::to_datafs;
 pub use verify::{
     BlobProblem, CountProblem, Dangling, FrameProblem, IdForm, LogProblem, PickleProblem,
-    Verification, missing_blob_dir, verify, verify_with,
+    Verification, foreign_blob_dir, missing_blob_dir, verify, verify_with,
 };
 
 /// An error that stops a conversion.
@@ -261,6 +263,27 @@ pub enum Error {
         watermark: Tid,
     },
 
+    /// The pack watermark of the store is before the one of the first
+    /// dump: a revert gave back what a pack before that dump removed (ADR
+    /// 0066, section 3). The dumps do not hold it, so the backup writes
+    /// nothing.
+    #[error(
+        "{}: the pack watermark of the store is {}, before the pack watermark {} of the first \
+         dump: the dumps do not hold what the revert of that pack gave back; \
+         write a new full dump into a new directory",
+        path.display(),
+        .watermark.hex(),
+        .dumps.hex()
+    )]
+    BackupReverted {
+        /// The path of the backup directory.
+        path: PathBuf,
+        /// The pack watermark of the first dump.
+        dumps: Tid,
+        /// The pack watermark of the store.
+        watermark: Tid,
+    },
+
     /// The dumps of the backup directory are sealed and the store is
     /// plain, or the reverse (ADR 0065, section 11). A chain holds one kind
     /// of dump, so the backup writes nothing.
@@ -296,7 +319,8 @@ pub enum Error {
     },
 
     /// The file or the directory that a caller is about to write is in the
-    /// store directory or in the blob directory of the store.
+    /// store directory or in the blob directory of the store, or in one of
+    /// a base below it.
     #[error(
         "{}: the path is in {}, a folder of the open store; pick a path outside it",
         path.display(),
@@ -308,6 +332,21 @@ pub enum Error {
         /// The store directory or the blob directory, with its symbolic
         /// links resolved.
         folder: PathBuf,
+    },
+
+    /// The blob directory of a `Data.fs` and the blob directory of the store
+    /// that a conversion writes are one directory, or one lies in the other.
+    #[error(
+        "{}: the blob directory of the Data.fs and the blob directory of the store, {}, \
+         are one directory, or one lies in the other; give the store a blob directory of its own",
+        path.display(),
+        store.display()
+    )]
+    SharedBlobDir {
+        /// The blob directory of the `Data.fs`, as the caller gave it.
+        path: PathBuf,
+        /// The blob directory of the store, as the caller gave it.
+        store: PathBuf,
     },
 
     /// The tid of an export is before the pack watermark of the store. A

@@ -1,7 +1,9 @@
 // The backup panel: the dumps of a backup directory with their tids and
 // the check of their hashes, a new dump, and the check of the dumps
-// against the store, as `zoe verify --backup` does. A new dump needs
-// expert mode and its typed confirmation. It only reads the store.
+// against the store, as `zoe verify --backup` does. The check also gives
+// the records that a revert of a pack gave back and the dumps lack. A new
+// dump needs expert mode and its typed confirmation. It only reads the
+// store.
 
 import { useState } from "react";
 
@@ -171,9 +173,8 @@ export function BackupPanel({ expert, onError }: Props) {
               records: checked.result.records,
             })}
           </p>
-          {checked.result.differences.length === 0 ? (
-            <p data-testid="backup-same">{t("ops.backup.same")}</p>
-          ) : (
+          {checked.result.same && <p data-testid="backup-same">{t("ops.backup.same")}</p>}
+          {checked.result.differences.length > 0 && (
             <ul className="error">
               {checked.result.differences.map((difference, index) => (
                 <li key={index} data-testid="backup-difference">
@@ -181,6 +182,11 @@ export function BackupPanel({ expert, onError }: Props) {
                 </li>
               ))}
             </ul>
+          )}
+          {checked.result.missing > 0 && (
+            <p className="error" data-testid="backup-missing">
+              {t("ops.backup.missing", { missing: checked.result.missing })}
+            </p>
           )}
         </section>
       )}

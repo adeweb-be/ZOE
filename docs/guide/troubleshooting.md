@@ -46,6 +46,16 @@ In-process, the open raises a `StorageError` that ends with `open the store with
 
 **Fix.** Give the blob directory of the store: the key `blob-dir` of `<zoe>`, or the option `--blob-dir` of `zoe` and `zoe serve`. Without the option, it is `blobs` in the store directory.
 
+### `the store has blobs, but the blob directory ... holds the blob files of another store`
+
+```text
+zoe verify: var/zoe: the store has blobs, but the blob directory /srv/other/blobs holds the blob files of another store: give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR)
+```
+
+**Cause.** The open found none of the blob files that it looked for, and it found blob files that the store has no record of. The blob directory is the one of another store. The open changes nothing there.
+
+**Fix.** Give the blob directory of the store, as for the message above. When the directory is the right one, its blob files are lost: restore the blob directory from a backup.
+
 ### `the blob directory ... has no layout file and holds other files`
 
 **Cause.** The blob directory has no layout file, and it holds files of another program. The open refuses it, so it removes none of these files.
@@ -372,4 +382,4 @@ catalog mirror: a search of the catalog 0x2a takes the Python path (index_unavai
 
 **Cause.** The store did not answer a search of the catalog, and the search took the Python path of ZCatalog, with the stock results. The words in parentheses give the reason, and the text after them, the `why` of the reply, gives the cause: it names the index, the oid or the rid, never a value of the query. `zoe.plone` logs the first text of each reason at WARNING, once for each process, and each later new text of that reason at DEBUG. The reason `not_ready`, a mirror that builds after a start, logs its first text at INFO. A cause that `@@zoe-catalog-repair` mends goes to the log once, with the name of the view (see above).
 
-**Fix.** Read the reason and the text. `not_ready` while the mirror builds after a start is normal, and logs at INFO. To count the searches of a process, call `zoe.plone.catalog._counts_now()` in a debug session of the instance, or set `ZOE_PLONE_CATALOG_COUNTS` (see [Environment variables](../reference/environment.md)): the process then adds its counts to that file when it exits. `fallbacks` gives the searches of the Python path by reason and side, and `whys` the texts of each reason of the store, with their counts. A reason keeps at most 50 texts, and counts the others under `(other texts)`. For an `index_unavailable` that names a rid outside `paths`, repair the catalog. For the other reasons, see section 7 of [ADR 0059](../adr/0059-the-catalog-mirror.md).
+**Fix.** Read the reason and the text. `not_ready` while the mirror builds after a start is normal, and logs at INFO. To count the searches of a process, call `zoe.plone.catalog._counts_now()` in a debug session of the instance, or set `ZOE_PLONE_CATALOG_COUNTS` (see [Environment variables](../reference/environment.md)): the process then adds its counts to that file when it exits. `fallbacks` gives the searches of the Python path by reason and side, and `whys` the texts of each reason of the store, with their counts. A reason keeps at most 50 texts, and counts the others under `(other texts)`. For an `index_unavailable` that names a rid outside `paths`, repair the catalog. For the other reasons, see [The reasons of the Python path](../reference/python-api.md#the-reasons-of-the-python-path).

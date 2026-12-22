@@ -137,6 +137,8 @@ transaction.commit()
 
 A direct call of the catalog, such as `clearFindAndRebuild` or an upgrade step, still writes the catalog in its own transaction.
 
+A site can hold a mount point of another database. While that database gives no object, the catalog keeps the entries of the mounted folder and of the objects below it. Their operations fail and are tried again, and after 5 failures they count in `failed`. The indexer applies the other operations of the site.
+
 ### The registry backend
 
 `registry` only allows the move. Run the move in a script of the instance, and commit:
@@ -181,7 +183,7 @@ The catalog of Plone keeps, for each object, who can see it. After a share or a 
 - An add-on that changes the roles or the permissions of the objects below a folder must reindex each object that it changes. A `reindexObjectSecurity` of the folder alone does not reach them.
 - On a stock `<zeoclient>` and on a read-only store, the backend puts no index in.
 
-To go back, call `zoe.plone.security.uninstall()` once, in a script of an instance that has the backend. It puts the stock index back into each catalog and indexes every entry again, in transactions of its own. Then take `security` out of every instance before it restarts: an instance that starts with the backend puts the index in again. Do this before you remove `zoedb`: without the class of the index, the catalog does not load, and every search fails.
+To go back, call `zoe.plone.security.uninstall()` once, in a script of an instance that has the backend. It puts the stock index back into each catalog and indexes every entry again, in transactions of its own. When a record of a site does not load, or an index does not change, it does the other sites, then raises `StorageError` with the names of what is left: repair the store, then call it again in the same process. Then take `security` out of every instance before it restarts: an instance that starts with the backend puts the index in again. Do this before you remove `zoedb`: without the class of the index, the catalog does not load, and every search fails.
 
 ### The scales backend
 
@@ -210,7 +212,7 @@ It computes the metadata `image_scales` of the catalog again for each object wit
 With `versioning` in each instance, import the profile `zoe.plone:versioning`, "ZOE versioning", on the site. The tools `portal_repository` and `portal_archivist` of the site then take the versions of an object from the history of its records in the store (ADR 0069). The history view, the compare view, a revert and `@history` of plone.restapi work as with CMFEditions.
 
 - A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit when the merge policy of the site has the class of the Document on (see [The merge policy](#the-merge-policy)). In shadow mode, one of them retries.
-- A pack keeps the records of each version and of the objects that it owns, such as its blobs. A retrieve after a pack gives the version as it was.
+- A pack keeps the records of each version and of the objects that it owns, such as its blobs, at most 1,000 of them. A retrieve after a pack gives the version as it was.
 - The purge policy of `portal_purgepolicy` purges the old versions. A purged version keeps its number. The next pack removes its records.
 - A delete of an object releases the records of its versions: the next pack removes them.
 - Two saves of one object in one transaction make one version. A save without a comment of an object that did not change since its last version makes no version.
@@ -280,6 +282,17 @@ The registration then stays at each start. A site inside a folder without a regi
 
 The delete of a site removes its registration. When an instance without the backend `catalog` deletes the site, the registration stays until the first start after a pack with garbage collection.
 
+### A site that does not load
+
+An error of the store can hide a site: a record that does not load, of an object at the top of the Zope root, of the catalog or of a container on the path to the site, or a mount point whose database gives no object. The other sites work. The logger `zoe.plone.sites` names what the search does not reach, once, at the level WARNING. Repair the store, or bring the database back (see [Verify a store](verify-repair.md#verify-a-store)). Until then:
+
+- `catalog` keeps the registration of the site, and registers the other sites. A site without a registration gets it at a later start.
+- `indexing` applies the queues of the other sites. A later look for the sites finds the site.
+- `security` puts the index into the other catalogs. The site gets the index at a later start.
+- `reindex` keeps the paths of the marker, and keeps each oid that is in no site that loads, because the object can be in the hidden site. The thread tries these oids again. It removes the oid of an object without a UID, which no catalog can hold.
+
+A registration whose catalog has no record in the store hides nothing: the site is gone, and the next start of an instance with `catalog` removes the registration. But `reindex` takes a site that it knows, and whose catalog has no record, as hidden.
+
 ### The vectors and `@search`
 
 With the text index in place, a site can also search by meaning: the store cuts the texts of `SearchableText` into passages, embeds them with the provider of the store, and `@search` of plone.restapi ranks by the vectors, or fuses them with the text search. It needs everything that the text index needs, a `ZoeTextIndex` for `SearchableText` (the profile `zoe.plone:text`), a store that is not encrypted, and a provider in the stanza of the store: `embed-provider`, with `embed-model` (see [Install](install.md)). Without a provider, the store embeds nothing, and the modes `vector` and `hybrid` cannot answer.
@@ -300,13 +313,13 @@ Import the profile `zoe.plone:vectors`, "ZOE vectors", on the site. It writes th
 `@search` then takes two more parameters. A request with neither keeps the stock behaviour and response.
 
 - `mode`: `bm25` (the default) is the text search of the stock service; `vector` ranks the content by the vectors of its passages against the text of `SearchableText`, and needs no word of the query in the text; `hybrid` fuses the text search and the vectors by reciprocal rank. `vector` and `hybrid` need `SearchableText`.
-- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text.
+- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text. A passage is a part of the indexed text: it can hold the text of a field that a read permission hides on the view of the content.
 
 ```console
 $ curl -H 'Accept: application/json' 'https://zoe.example.org/Plone/@search?SearchableText=garden+tools&mode=hybrid&return=passages'
 ```
 
-The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` or `bm25` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
+The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. So does the mode `bm25` with `return=passages` when the store cannot give the passages. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
 
 To go back, import `zoe.plone:vectors-uninstall`. It removes the policy and the browser layer: the store removes the vectors of the catalog, and `@search` is the stock service again.
 
@@ -323,7 +336,7 @@ With the backend `catalog`, the store mirrors the catalog of each site and answe
 
 The report also gives the `Length` of the catalog against `len(data)`.
 
-Make a backup of the store first (see [Backup and restore](backup-restore.md)). Then, as a Manager, open `@@zoe-catalog-repair` on the site: a GET gives the dry run as JSON, with the count of each kind and its first 20 rids and paths, and writes nothing. A POST with `repair=1` and the token of plone.protect (`_authenticator`) repairs the catalog, commits, and gives the report: for each kind, `found` and `repaired`, then `unrepaired`, each rid that the repair left with the reason, and `mirror`. The repair removes each extra rid and each ghost rid from the indexes, puts back each missing forward entry of a UUIDIndex, catalogs each half-catalogued object again, or uncatalogs it when its path does not traverse, and sets the `Length`. It loads only the objects of the half-catalogued rows.
+Make a backup of the store first (see [Backup and restore](backup-restore.md)). Then, as a Manager, open `@@zoe-catalog-repair` on the site: a GET gives the dry run as JSON, with the count of each kind and its first 20 rids and paths, and writes nothing. A POST with `repair=1` and the token of plone.protect (`_authenticator`) repairs the catalog, commits, and gives the report: for each kind, `found` and `repaired`, then `unrepaired`, each rid that the repair left with the reason, and `mirror`. The repair removes each extra rid and each ghost rid from the indexes, puts back each missing forward entry of a UUIDIndex, catalogs each half-catalogued object again, or uncatalogs it when the object is gone, and sets the `Length`. It loads only the objects of the half-catalogued rows. An object that does not load is not gone: its row stays, and `unrepaired` gives the error. Repair the store, or bring the database of its mount point back, then run the repair again.
 
 On a large site, or from cron, run the repair in a script of the instance (`bin/instance run repair.py`), first with `dry_run=True`:
 

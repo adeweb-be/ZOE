@@ -26,7 +26,8 @@ use crate::base::{
 };
 use crate::cell;
 use crate::change::{Overrides, Slot, same, value};
-use crate::order::{GOPIP, OrderList};
+use crate::order::{GOPIP, Order, OrderList};
+use crate::overlay::Records;
 use crate::plan::ClauseKind;
 use crate::reason::{Fallback, Reason};
 use crate::security::{Overlay, Resolver, SecurityIndex, Version, value_matches};
@@ -81,6 +82,45 @@ pub struct Columns {
     pub cols: Option<Vec<String>>,
     /// The number of rids of the result that get their rows.
     pub rn: usize,
+}
+
+/// A query of a catalog: a plan, and what its answer reads beside it.
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    /// The oid of the `Catalog` object.
+    pub catalog: u64,
+    /// The end of the snapshot, exclusive as the tid of `loadBefore`.
+    pub tid: u64,
+    /// The plan.
+    pub plan: Plan,
+    /// The kind of each clause of the plan on the wire, for the check
+    /// against the class of its index. A clause past the end has no check.
+    pub kinds: Vec<ClauseKind>,
+    /// The rows of the reply.
+    pub columns: Columns,
+    /// The order clause of the plan.
+    pub order: Option<Order>,
+    /// The text clause of the plan (ADR 0060, section 12).
+    #[cfg(feature = "text")]
+    pub text: Option<crate::text::TextClause>,
+    /// The vector clause of the plan (ADR 0073, section 6).
+    #[cfg(feature = "vectors")]
+    pub vector: Option<crate::vector::VectorClause>,
+    /// The transaction overlay: the query reads the version at `tid` with
+    /// these records.
+    pub overlay: Option<Records>,
+}
+
+#[cfg(feature = "text")]
+impl Query {
+    /// Tells if the query has a text clause or a vector clause.
+    pub(crate) fn searches(&self) -> bool {
+        #[cfg(feature = "vectors")]
+        if self.vector.is_some() {
+            return true;
+        }
+        self.text.is_some()
+    }
 }
 
 /// The answer of a plan.

@@ -6,7 +6,9 @@
 //! record, and the class hint of a persistent reference. It stores each
 //! changed record in a new transaction, so the old revisions keep the old
 //! names. A record that names an old class inside an opaque node stays as
-//! it is, the report names it, and the command exits with 1.
+//! it is, the report names it, and the command exits with 1. A map where a
+//! new class is also an old class is refused, so a run after a stop gives
+//! each record the class that one whole run gives.
 //!
 //! The records of this test are hand-built pickles of protocol 3, as ZODB
 //! writes them.
@@ -452,6 +454,96 @@ fn a_map_that_does_not_read_fails_before_the_store_opens() {
     // The map is required.
     let output = zoe(&["rename-class", "--path", s(&store_dir)], &[]);
     assert_exit(&output, 2, "a rename without a map");
+}
+
+#[test]
+fn a_rename_that_stops_and_runs_again_gives_the_classes_of_one_whole_run() {
+    let dir = fresh_dir("stopped");
+    let store_dir = dir.join("zoe");
+    let class = |name: &str| record("app", name, b"}");
+    // The records of `app.B` fill the first transaction. The blob record
+    // after them stops the rename while its blob file is not there.
+    let batch = zoe_convert::RENAME_BATCH as u64;
+    let blob_oid = batch + 2;
+    let mut names = vec![(1, "A")];
+    names.extend((2..=batch + 1).map(|oid| (oid, "B")));
+    names.extend([(blob_oid + 1, "B"), (blob_oid + 2, "A")]);
+    let blob = {
+        let store = open(&store_dir);
+        let records: Vec<(u64, Vec<u8>)> = names
+            .iter()
+            .map(|(oid, name)| (*oid, class(name)))
+            .collect();
+        commit(&store, &records);
+        let mut txn = store.tpc_begin(b"test", b"blob", b"").unwrap();
+        let mut file = store.new_blob_file().unwrap();
+        file.write_all(b"blob bytes").unwrap();
+        txn.store_blob(Oid(blob_oid), Tid(0), &class("B"), file)
+            .unwrap();
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        store.blob_path(Oid(blob_oid), tid).unwrap()
+    };
+    names.push((blob_oid, "B"));
+
+    // One map with both lines is refused, in both orders, and so is a swap.
+    // The refusal names the line, and changes no byte of the store.
+    let before = files(&store_dir);
+    for (text, line) in [
+        ("app.A app.B\napp.B app.C\n", "line 1: "),
+        ("app.B app.C\napp.A app.B\n", "line 2: "),
+        ("app.A app.B\napp.B app.A\n", "line 1: "),
+    ] {
+        let map = map_file(&dir, text);
+        let output = zoe(
+            &["rename-class", "--path", s(&store_dir), "--map", s(&map)],
+            &[],
+        );
+        assert_exit(&output, 1, text);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(line), "{text:?}: {stderr}");
+        assert!(stderr.contains("app.B"), "{text:?}: {stderr}");
+    }
+    assert_eq!(files(&store_dir), before, "a refused map changed a byte");
+
+    // The line that the error names first, `app.B`, stops after its first
+    // transaction.
+    let map = map_file(&dir, "app.B app.C\n");
+    let last = open(&store_dir).last_transaction();
+    let away = dir.join("blob");
+    std::fs::rename(&blob, &away).unwrap();
+    let output = zoe(
+        &["rename-class", "--path", s(&store_dir), "--map", s(&map)],
+        &[],
+    );
+    assert_exit(&output, 1, "a rename without a blob file");
+    std::fs::rename(&away, &blob).unwrap();
+    {
+        let txns = after(&open(&store_dir), last);
+        let sizes: Vec<usize> = txns.iter().map(|txn| txn.records.len()).collect();
+        assert_eq!(sizes, [zoe_convert::RENAME_BATCH]);
+    }
+
+    // The second run renames only what the first one left. Then the other
+    // line runs, twice.
+    for (text, rewritten) in [
+        ("app.B app.C\n", 2),
+        ("app.B app.C\n", 0),
+        ("app.A app.B\n", 2),
+        ("app.A app.B\n", 0),
+    ] {
+        let (output, report) = rename(&store_dir, &map_file(&dir, text), &[]);
+        assert_exit(&output, 0, text);
+        assert_eq!(report["rewritten"], rewritten, "{text:?}: {report}");
+    }
+
+    // Each record of `app.A` is an `app.B`, and each record of `app.B` an
+    // `app.C`, as the two lines say.
+    let store = open(&store_dir);
+    for (oid, name) in names {
+        let new = if name == "A" { "B" } else { "C" };
+        assert_eq!(store.load(Oid(oid)).unwrap().0, class(new), "oid {oid}");
+    }
 }
 
 #[test]

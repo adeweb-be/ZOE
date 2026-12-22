@@ -310,6 +310,16 @@ export interface DryRun {
   blob: number | null;
   /** The BLAKE3 hash of the new blob file in hex, for a blob. */
   hash: string | null;
+  /**
+   * The objects that the new record refers to and the current record does
+   * not, and that have no current record. The commit stays possible.
+   */
+  dangling: string[];
+  /**
+   * Why the dry run cannot tell the objects of `dangling`, or null: the
+   * references of a record or an object did not read.
+   */
+  dangling_error: string | null;
   /** The catalog of the object, when the window has its path. */
   catalog: Catalogued | null;
   /**
@@ -975,6 +985,10 @@ export interface BackupState {
   marks: number;
   kept: number;
   differences: string[];
+  /** The current records that a revert of a pack gave back and the dumps lack. */
+  missing: number;
+  /** True when the dumps restore the store up to their last tid. */
+  same: boolean;
 }
 
 /** The report of a rename of classes, or of its dry run. */

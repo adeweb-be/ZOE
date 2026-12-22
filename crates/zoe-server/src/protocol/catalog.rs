@@ -43,8 +43,8 @@ use rmpv::Value;
 use zoe_catalog::counts::{Counters, LATENCY_BUCKETS};
 use zoe_catalog::text::{CallError, clause, engine};
 use zoe_catalog::{
-    Config, Fallback, Mirrors, NAMESPACE, Opener, PlanError, Reads, Reason, Wire, decode_ordered,
-    encode_reply, overlay, split_text, split_vector,
+    Config, Fallback, Mirrors, NAMESPACE, Opener, Query, Reads, Reason, Wire, encode_reply,
+    overlay, split,
 };
 use zoe_core::{Flavour, Store};
 
@@ -170,41 +170,25 @@ impl Catalog {
         plan: &Value,
         overlay: &Value,
     ) -> Result<Value, CallError> {
-        // The text clause comes apart from the plan.
         let plan = Wire::from_value(plan).map_err(CallError::Malformed)?;
-        let (rest, text) = split_text(&plan).map_err(|e| match e {
-            PlanError::Malformed(why) | PlanError::Unknown(why) => CallError::Malformed(why),
-        })?;
-        if text.is_some() && self.encrypted {
+        let plan = split(plan).map_err(CallError::Malformed)?;
+        if plan.text.is_some() && self.encrypted {
             return Err(CallError::Unsupported(engine::ENCRYPTED.to_owned()));
         }
-        // The vector clause comes apart from the plan too.
-        let (rest, vector) = split_vector(&rest, text.is_some());
-        if matches!(vector, Some(Ok(_))) && self.encrypted {
+        if matches!(plan.vector, Some(Ok(_))) && self.encrypted {
             if let Some(holder) = hub.follower().and_then(|m| m.vectors()) {
                 holder.failed("unsupported");
             }
             return Err(CallError::Unsupported(VECTORS_ENCRYPTED.to_owned()));
         }
-        let decoded = decode_ordered(&rest);
-        let records = match decoded {
-            Err(PlanError::Malformed(why)) => return Err(CallError::Malformed(why)),
-            _ => overlay::decode(overlay).map_err(CallError::Malformed)?,
-        };
-        let answer = match (decoded, hub.follower()) {
-            (Err(e), _) => {
-                self.counters.python(Reason::Plan, Duration::ZERO);
-                Err(e
-                    .fallback()
-                    .unwrap_or_else(|| Fallback::new(Reason::Plan, "")))
-            }
-            (Ok(_), _) if matches!(vector, Some(Err(_))) => {
-                self.counters.python(Reason::Plan, Duration::ZERO);
-                let why = match vector {
-                    Some(Err(why)) => why,
-                    _ => String::new(),
-                };
-                Err(Fallback::new(Reason::Plan, why))
+        let query = plan
+            .query(catalog, tid, None)
+            .map_err(CallError::Malformed)?;
+        let records = overlay::decode(overlay).map_err(CallError::Malformed)?;
+        let answer = match (query, hub.follower()) {
+            (Err(refused), _) => {
+                self.counters.python(refused.reason, Duration::ZERO);
+                Err(refused)
             }
             (Ok(_), None) => {
                 if let Some(records) = &records {
@@ -216,19 +200,11 @@ impl Catalog {
                     "the store has no registration key",
                 ))
             }
-            (Ok((plan, columns, kinds, order)), Some(mirrors)) => {
-                let vector = vector.and_then(Result::ok);
-                let answer = mirrors.query_with_clauses(
-                    catalog,
-                    tid,
-                    &plan,
-                    &columns,
-                    &kinds,
-                    records.as_deref(),
-                    text.as_ref(),
-                    vector.as_ref(),
-                    order.as_ref(),
-                );
+            (Ok(query), Some(mirrors)) => {
+                let answer = mirrors.answer(&Query {
+                    overlay: records,
+                    ..query
+                });
                 log(mirrors);
                 answer
             }

@@ -15,7 +15,7 @@ The tests check:
 - an entry at the old path of an object that traversal acquires counts as
   gone too;
 - an error of the store stops the walk, also the one that a folder gives as
-  a missing item;
+  a missing item, and the one that a mount point hides;
 - the walk frees the pickle cache, and loses no change that is not
   committed;
 - the import steps log the number of skipped entries.
@@ -32,9 +32,15 @@ from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
 from persistent.mapping import PersistentMapping
+from test_zoe_plone_indexing_failures import MountPoint
 from Testing.makerequest import makerequest
 from ZODB.Connection import Connection
-from ZODB.POSException import ConflictError, POSKeyError, StorageSystemError
+from ZODB.POSException import (
+    ConflictError,
+    POSKeyError,
+    StorageError,
+    StorageSystemError,
+)
 from zope.globalrequest import clearRequest, setRequest
 from zope.interface import Interface, alsoProvides
 
@@ -236,6 +242,21 @@ def test_a_folder_whose_tree_does_not_load_stops_the_walk(db, site):
     fill(db, ["/site/damaged/doc", "/site/good"])
     transaction.begin()
     with pytest.raises(POSKeyError):
+        history.restore_histories(site)
+
+
+@pytest.mark.parametrize("path", ["/site/archive", "/site/archive/doc"])
+def test_a_mount_point_that_fails_stops_the_walk(db, site, monkeypatch, path):
+    def fail(connection, name):
+        raise StorageSystemError("damage")
+
+    monkeypatch.setattr(Connection, "get_connection", fail)
+    with db.transaction() as conn:
+        root = conn.root()["Application"]["site"]
+        root._setObject("archive", MountPoint("/site/archive"), set_owner=False)
+    fill(db, [path, "/site/good"])
+    transaction.begin()
+    with pytest.raises(StorageError):
         history.restore_histories(site)
 
 

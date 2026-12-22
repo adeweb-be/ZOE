@@ -64,13 +64,12 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
 use tantivy::{Index, IndexReader, IndexWriter, Searcher, TantivyError, Term};
-use zoe_core::worker::Retry;
+use zoe_core::worker::{Next, Retry, Signal, Work, Worker};
 use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError};
 
 use crate::counts::TextCounts;
@@ -90,9 +89,6 @@ const COMMIT_DELTAS: usize = 10_000;
 
 /// The memory budget of the writer.
 const WRITER_BUDGET: usize = 256 << 20;
-
-/// The longest sleep of the thread between two passes.
-const TICK: Duration = Duration::from_secs(1);
 
 /// The keys that one scan of the deltas of a rebuild reads.
 const SCAN: usize = 1024;
@@ -203,11 +199,9 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
 struct Inner {
     entries: BTreeMap<u64, Entry>,
-    target: u64,
-    stop: bool,
-    dirty: bool,
     /// True after the first read of the registration and the settings.
     loaded: bool,
     /// The tids of the recent hand-offs, for the lag.
@@ -217,10 +211,9 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
-    changed: Condvar,
+    signal: Signal,
     open: Opener,
     config: TextConfig,
-    cancel: AtomicBool,
     /// The hook of the tests before a rebuild.
     before_build: Option<Hook>,
     /// The hook of the tests between the check of an open and the cap of
@@ -260,7 +253,8 @@ impl Shared {
 pub struct Texts {
     shared: Arc<Shared>,
     wait: Duration,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    /// `None` when the thread did not start.
+    worker: Option<Worker>,
 }
 
 impl Texts {
@@ -276,37 +270,27 @@ impl Texts {
         hooks: TextHooks,
     ) -> Texts {
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                entries: BTreeMap::new(),
-                target: published,
-                stop: false,
-                dirty: true,
-                loaded: false,
-                handed: VecDeque::new(),
-                generations: None,
-            }),
-            changed: Condvar::new(),
+            inner: Mutex::default(),
+            signal: Signal::new(published),
             open,
             config,
-            cancel: AtomicBool::new(false),
             before_build: hooks.before_build,
             before_cap: hooks.before_cap,
             before_check: hooks.before_check,
             before_follow: hooks.before_follow,
         });
-        let worker = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name("zoe-text".to_owned())
-            .spawn(move || run(&worker))
-            .ok();
-        if thread.is_none() {
-            let mut inner = shared.lock();
-            inner.loaded = true;
+        let passes = Passes {
+            shared: Arc::clone(&shared),
+            lives: HashMap::new(),
+        };
+        let worker = Worker::start("zoe-text", &shared.signal, passes);
+        if worker.is_none() {
+            shared.lock().loaded = true;
         }
         Texts {
             shared,
             wait,
-            thread: Mutex::new(thread),
+            worker,
         }
     }
 
@@ -314,14 +298,12 @@ impl Texts {
     /// never waits for the index.
     pub fn committed(&self, tid: u64) {
         let mut inner = self.shared.lock();
-        inner.target = inner.target.max(tid);
         inner.handed.push_back(tid);
         if inner.handed.len() > 100_000 {
             inner.handed.pop_front();
         }
-        inner.dirty = true;
         drop(inner);
-        self.shared.changed.notify_all();
+        self.shared.signal.committed(tid);
     }
 
     /// The longest wait of a query for an index that opens or builds.
@@ -344,43 +326,37 @@ impl Texts {
         at: Option<u64>,
         deadline: Instant,
     ) -> Result<Arc<Snap>, Failure> {
-        let mut inner = self.shared.lock();
-        loop {
-            if inner.loaded {
-                let Some(entry) = inner.entries.get(&catalog) else {
-                    return Err(Failure::unavailable(format!(
-                        "the catalog {catalog:#x} has no text index"
-                    )));
-                };
-                match &entry.state {
-                    TextState::Ready => {
-                        let snap = entry.snap.clone().expect("a ready index has a snap");
-                        if at.is_none_or(|at| snap.tid >= at) {
-                            return Ok(snap);
-                        }
-                    }
-                    TextState::Opening | TextState::Building => {}
-                    TextState::Unavailable(why) => return Err(Failure::unavailable(why.clone())),
-                    TextState::Corrupt(why) => {
-                        return Err(Failure::Text(TextError::new(
-                            TextErrorKind::Corrupt,
-                            why.clone(),
-                        )));
-                    }
-                }
+        let find = || self.find(catalog, at).transpose();
+        self.shared.signal.wait(deadline, find).unwrap_or_else(|| {
+            Err(Failure::unavailable(format!(
+                "the text index of {catalog:#x} opens or builds past catalog-wait"
+            )))
+        })
+    }
+
+    /// The index of `catalog` as `snap` gives it, with no wait. `None` for
+    /// an index that opens, builds or does not hold `at` yet.
+    fn find(&self, catalog: u64, at: Option<u64>) -> Result<Option<Arc<Snap>>, Failure> {
+        let inner = self.shared.lock();
+        if !inner.loaded {
+            return Ok(None);
+        }
+        let Some(entry) = inner.entries.get(&catalog) else {
+            return Err(Failure::unavailable(format!(
+                "the catalog {catalog:#x} has no text index"
+            )));
+        };
+        match &entry.state {
+            TextState::Ready => {
+                let snap = entry.snap.as_ref().expect("a ready index has a snap");
+                Ok(at.is_none_or(|at| snap.tid >= at).then(|| Arc::clone(snap)))
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Failure::unavailable(format!(
-                    "the text index of {catalog:#x} opens or builds past catalog-wait"
-                )));
-            }
-            inner = self
-                .shared
-                .changed
-                .wait_timeout(inner, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            TextState::Opening | TextState::Building => Ok(None),
+            TextState::Unavailable(why) => Err(Failure::unavailable(why.clone())),
+            TextState::Corrupt(why) => Err(Failure::Text(TextError::new(
+                TextErrorKind::Corrupt,
+                why.clone(),
+            ))),
         }
     }
 
@@ -402,22 +378,12 @@ impl Texts {
         timeout: Duration,
         test: impl Fn(Option<&TextCounts>) -> bool,
     ) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
+        let held = || {
             let counts = self.counts();
-            if test(counts.iter().find(|c| c.catalog == catalog)) {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let inner = self.shared.lock();
-            let _ = self
-                .shared
-                .changed
-                .wait_timeout(inner, (deadline - now).min(Duration::from_millis(20)));
-        }
+            test(counts.iter().find(|c| c.catalog == catalog)).then_some(())
+        };
+        let deadline = Instant::now() + timeout;
+        self.shared.signal.wait(deadline, held).is_some()
     }
 
     /// The counts of the text indexes. The lag of an index is the age of
@@ -458,30 +424,16 @@ impl Texts {
 
     /// Tell the thread to stop, and do not wait for it.
     pub fn signal_stop(&self) {
-        let mut inner = self.shared.lock();
-        inner.stop = true;
-        drop(inner);
-        self.shared.cancel.store(true, Ordering::Relaxed);
-        self.shared.changed.notify_all();
+        if let Some(worker) = &self.worker {
+            worker.signal_stop();
+        }
     }
 
     /// Stop the thread and wait for it.
     pub fn stop(&self) {
-        self.signal_stop();
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
+        if let Some(worker) = &self.worker {
+            worker.stop();
         }
-    }
-}
-
-impl Drop for Texts {
-    fn drop(&mut self) {
-        self.signal_stop();
     }
 }
 
@@ -564,56 +516,31 @@ struct Live {
 /// Why a query of an index gets `unavailable` after a panic.
 const PANICKED: &str = "the thread of the text index panicked";
 
-/// The thread of the text indexes.
-fn run(shared: &Arc<Shared>) {
-    let mut lives: HashMap<u64, Live> = HashMap::new();
-    let mut pause = Retry::default();
-    loop {
-        let timeout = lives
-            .values()
-            .filter_map(|l| l.first_pending)
-            .map(|t| COMMIT_EVERY.saturating_sub(t.elapsed()))
-            .min()
-            .unwrap_or(TICK)
-            .min(TICK);
-        // After a pass that panicked, no commit wakes the thread before its
-        // next try.
-        let rest = pause.rest(Instant::now());
-        {
-            let inner = shared.lock();
-            let (mut inner, _) = shared
-                .changed
-                .wait_timeout_while(inner, timeout.max(rest), |i| {
-                    !i.stop && (!i.dirty || !rest.is_zero())
-                })
-                .unwrap_or_else(PoisonError::into_inner);
-            if inner.stop {
-                break;
-            }
-            inner.dirty = false;
-        }
-        let Some(reads) = (shared.open)() else {
-            break;
+/// The work of the thread of the text indexes.
+struct Passes {
+    shared: Arc<Shared>,
+    /// The open indexes. The writers stop their threads at the drop.
+    lives: HashMap<u64, Live>,
+}
+
+impl Work for Passes {
+    fn pass(&mut self, _: u64) -> Next {
+        let Some(reads) = (self.shared.open)() else {
+            return Next::End;
         };
         let Some(store) = reads.store() else {
-            let mut inner = shared.lock();
-            inner.loaded = true;
-            drop(inner);
-            shared.changed.notify_all();
-            break;
+            self.shared.lock().loaded = true;
+            return Next::End;
         };
-        let started = Instant::now();
-        match catch_unwind(AssertUnwindSafe(|| pass(shared, store, &mut lives))) {
-            Ok(()) => pause = Retry::default(),
-            Err(_) => {
-                lives.clear();
-                stop_all(shared, &mut pause, started.elapsed());
-            }
-        }
-        drop(reads);
+        pass(&self.shared, store, &mut self.lives);
+        let pending = self.lives.values().filter_map(|l| l.first_pending).min();
+        pending.map_or(Next::Commit, |t| Next::By(t + COMMIT_EVERY))
     }
-    // The writers stop their threads at the drop.
-    drop(lives);
+
+    fn panicked(&mut self, pause: &mut Retry, took: Duration) {
+        self.lives.clear();
+        stop_all(&self.shared, pause, took);
+    }
 }
 
 /// Stop each index after a pass that panicked outside the work on one
@@ -636,7 +563,6 @@ fn stop_all(shared: &Shared, pause: &mut Retry, took: Duration) {
         "the thread of the text indexes panicked; the next try is in {:.1} s",
         wait.as_secs_f64()
     );
-    shared.changed.notify_all();
 }
 
 /// Why the work on an index stops.
@@ -703,7 +629,7 @@ fn pass(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
             .collect()
     };
     for catalog in opening {
-        if shared.cancel.load(Ordering::Relaxed) {
+        if shared.signal.stopping() {
             return;
         }
         let started = Instant::now();
@@ -718,6 +644,12 @@ fn pass(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         }
     }
     follow(shared, store, lives);
+    // Each way out of `follow` comes here: a writer that keeps an overdue
+    // delta makes the next pass due at once. After a stop, a writer can hold
+    // a part of a batch, so none commits.
+    if !shared.signal.stopping() {
+        commit_due(shared, store, lives);
+    }
 }
 
 /// Read the registration keys and the settings, when a commit wrote them
@@ -835,7 +767,7 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
     inner.generations = Some(generations);
     inner.loaded = true;
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
     for (catalog, why, wait) in unread {
         tracing::warn!(
             "the text index of {catalog:#x} stops: {why}; the next try is in {wait:.1} s"
@@ -918,7 +850,7 @@ fn set_state(shared: &Shared, catalog: u64, state: TextState) {
         e.set(state);
     }
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// Open the index of `catalog`, or rebuild it.
@@ -1576,7 +1508,8 @@ fn build_index(
         return Ok(());
     };
     let path = index::directory(dir, catalog);
-    let built = match build(store, catalog, &layout, &path, 1, &shared.cancel, &|_| {}) {
+    let stop = shared.signal.stop_flag();
+    let built = match build(store, catalog, &layout, &path, 1, &stop, &|_| {}) {
         Ok(built) => built,
         Err(Halt::Cancelled) => return Ok(()),
         Err(Halt::Packed) => return build_index(shared, store, lives, catalog, settings, serving),
@@ -1649,7 +1582,7 @@ fn publish(
     }
     prune_handed(&mut inner);
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
     Ok(())
 }
 
@@ -1686,7 +1619,7 @@ fn advance(shared: &Shared, catalog: u64, tid: u64) {
     }
     prune_handed(&mut inner);
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// The settings of the text indexes of `catalog`.
@@ -1713,8 +1646,8 @@ fn rebuild_after_pack(
     rebuild(shared, store, lives, catalog, &settings)
 }
 
-/// Apply the commits up to the last hand-off to each index, and commit the
-/// writers that are due. An index whose cap a pack passed rebuilds first.
+/// Apply the commits up to the last hand-off to each index. An index whose
+/// cap a pack passed rebuilds first.
 fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     let passed: Vec<u64> = lives
         .iter()
@@ -1733,14 +1666,12 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
             hook(catalog);
         }
     }
-    let target = shared.lock().target.min(store.last_transaction().0);
+    let target = shared.signal.target().min(store.last_transaction().0);
     // A commit wrote `zoe.catalog` or `zoe.text` after the read of the
     // settings: no index takes a new tid, and the next pass reads them
-    // first. The writers commit the deltas that they hold: a check of an
-    // earlier pass passed for those, and the commit clears the timer of
-    // the writer, so the thread keeps its wait.
+    // first. A writer can still commit the deltas that it holds: a check of
+    // an earlier pass passed for those.
     if !settings_hold(shared, store) {
-        commit_due(shared, store, lives);
         return;
     }
     replace_lagging(shared, store, lives, target);
@@ -1750,7 +1681,6 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         .map(|l| l.applied)
         .min()
     else {
-        commit_due(shared, store, lives);
         return;
     };
     let changes = match store.text_changed(Tid(from), Tid(target)) {
@@ -1762,14 +1692,13 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     };
     let catalogs: Vec<u64> = lives.keys().copied().collect();
     for catalog in catalogs {
-        if shared.cancel.load(Ordering::Relaxed) {
+        if shared.signal.stopping() {
             return;
         }
         guard(shared, lives, catalog, |lives| {
             follow_one(shared, store, lives, catalog, &changes, target)
         });
     }
-    commit_due(shared, store, lives);
 }
 
 /// Apply `changes`, the deltas of every catalog up to `target`, to the
@@ -1850,7 +1779,7 @@ fn replace_lagging(
         .map(|(c, _)| *c)
         .collect();
     for catalog in lagging {
-        if shared.cancel.load(Ordering::Relaxed) {
+        if shared.signal.stopping() {
             return;
         }
         if let Some(settings) = settings_of(shared, catalog) {
@@ -1933,7 +1862,7 @@ fn apply(
         let rids: BTreeSet<i32> = changes[start..end].iter().filter_map(|c| c.rid).collect();
         let writer = live.writer.as_ref().expect("a writer");
         for (n, rid) in rids.into_iter().enumerate() {
-            if n % 1000 == 999 && shared.cancel.load(Ordering::Relaxed) {
+            if n % 1000 == 999 && shared.signal.stopping() {
                 return Ok(false);
             }
             let texts = texts_of(store, catalog, &live.layout, rid, at + 1)?;
