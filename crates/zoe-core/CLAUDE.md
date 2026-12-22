@@ -1,10 +1,28 @@
 # zoe-core
 
-The storage core. It owns correctness: the data model, two-phase commit, per-OID locks, conflict handling, pack and blobs. Backends own bytes. Specification: "Storage core" and "Async and free-threading".
+The storage core. It owns correctness: the data model, two-phase commit, per-oid locks, conflict handling, pack and blobs. The backend owns the bytes. The crate is synchronous: no tokio and no Python. Specification: "Storage core" and "Async and free-threading".
 
-Red zones in this crate: `src/format/` and `src/pack/`. A change to the data model is a format change wherever its code lives.
+`src/format/` and `src/pack/` are red zones. A change of the data model is a change of the format wherever its code lives.
 
-Every test of this crate also runs under ThreadSanitizer with `just tsan`, once on `main` at the end of a phase (a phase gate, not a check of each pull request). A data race fails it. The ignored test in `tests/tsan_canary.rs` holds a deliberate race: `just tsan` runs it and passes only when ThreadSanitizer reports that race.
+The docs of a module hold its mechanics. This file holds the rules that a change can break.
+
+## Layout
+
+In `crates/zoe-core/src/`:
+
+- `store.rs`: `Store`, `Options`, the opens and the close. `read.rs`: the reads and the copy iterator. `guard.rs`: the size limits and the quota.
+- `types.rs`, `error.rs`: the oids, the tids and the errors.
+- `commit/`: a transaction, from its first call to its end. `stage.rs` and `staging.rs` hold the staged work, `vote.rs` the vote, `finish.rs` the end, `group.rs` the commit batch. `tier.rs`, `split.rs`, `order.rs`, `source.rs` and `log.rs` serve the merges in the vote. `intent.rs` holds the early locks, `keep.rs` the marks of a transaction, `encoded.rs` a pickle encoded before the finish, `observer.rs` the hook for the metrics.
+- `lock/`: the lock manager. `handoff.rs`: the lock hand-off.
+- `merge/`: tiers 1 and 2. `btrees.rs` holds the rules of ZODB, `posting.rs`, `split.rs` and `order.rs` the rules beyond them, `fields.rs` tier 2, `policy.rs` the merge policy.
+- `undo/`: the undo. `pack/`: the pack, its marks (`keep.rs`) and its retention window (`window.rs`). `mark.rs`: the marks and the kept revisions of a store.
+- `blob/`: the blob files, and their recovery at the open.
+- `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store.
+- `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `fork/`: the backend of a fork.
+- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects.
+- `crypt/`: the keys, the seals and the sealed dump. `scrub/`: the scrub.
+- `clock.rs`, `vfs/`: the time, the threads and the files, real and simulated. `worker/`: a thread that follows the commits, for the other crates.
+- `testing.rs`: the hooks that rewrite stored bytes, with the feature `testing`.
 
 ## Invariants
 
@@ -74,21 +92,6 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - A call that stages checks the thread, the order of the calls and the limits first.
 - It also checks that the value fits its frame. A finish cannot refuse it: an error in the write of a batch halts the store.
 
-### Lists that must stay equal: locks, commit and merges
-
-- The keys, the strategies and the options of the merge policy: `merge/policy.rs` and `python/zoedb/src/zoe/policy.py`. A policy with a key that the core does not know counts as no policy.
-
-### Known limits: locks, commit and merges
-
-- A failed write of `Store::kv_restore_durable` or `Store::restore_marks` does not halt the store.
-
-### Tests: locks, commit and merges
-
-- Only the acceptance tests `test_native_merges.py` and `test_posting_dicts.py` compare tier 1 with ZODB's resolver.
-- The tests of `commit::group` count the syncs of a batch. A new sync in the commit path fails them.
-
-- Every read verifies the record checksum. A mismatch raises `CorruptRecord` with the oid and the tid, never `POSKeyError`.
-
 ### The reads
 
 - A read of damaged data gives the corruption error of its key space, never an absent value, an older record or other bytes.
@@ -142,8 +145,6 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - The core logs at WARN. ERROR is for commits that can be lost.
 - The core keeps no metric and has no metrics or OpenTelemetry dependency: it calls the `Observer`.
 
-- Pack never blocks readers. A finish waits for at most one batch or step of a pack, and through that batch or `Store::sync`, which hold the commit sequencer and wait for the writer of redb, for at most one slice of the fold (ADR 0056): the pack holds the commit sequencer from its last read of the noted finishes to the backend commit of the batch. redb has one writer, so a batch write also waits for a finish, and the other way round.
-
 ### Blob files
 
 - A durable blob record always has its blob file. The check of the owner and the scrub rely on it.
@@ -152,7 +153,7 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - An intent file of the same tid can exist. Merge its oids and replace it by a rename, as `BlobStore::intend_removal` does.
 - An intent file names candidates: a pack writes it before it knows which records stay. Before you remove a file, look for its blob record in `blobs`, in `pack_kept` and in each window with a header. A row that does not read counts as a record.
 - Never write into a committed blob file. An undo links it or copies it. Always copy a blob from the base of a fork: a link changes the inode of the base.
-- After a failed sync, never try again and go on: the next sync can report no error for the lost bytes. The store halts (`Unplaced::halts`). When the placement of the waiting blobs fails, no later commit of the open store becomes durable.
+- A failed sync of a placement halts the store (`Unplaced::halts`).
 - Sync the parent of a directory also when it exists: a killed process can stop between a mkdir and its sync.
 - The layout file is durable before any other file of the blob directory. The open recovers only a directory that has one. It takes the locks and checks the layout and the owner before it removes anything.
 - In `blobs/tmp/`, remove only the names of `is_owned_name`. The ZEO clients of a shared blob directory keep uncommitted files there.
@@ -167,7 +168,7 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - Remove the records of an oid from the oldest. `records` then holds a suffix of each history, also after a crash. `loadBefore`, `history` and the object count rely on it.
 - Remove the clear deltas in the last step of the deltas. An earlier removal brings dead texts back.
 - Fold the log before the mark: the pack removes rows of the tables only.
-- An error of a backend write leaves its outcome unknown. Empty the sequencer, so the store halts.
+- An error of a backend write of a pack leaves its outcome unknown too. Empty the sequencer, so the store halts.
 - Each write that can remove a transaction row reads `feed_floor` in that write. The row at T stays.
 - The write that first removes or moves a row also writes the watermark (`stage_due`), except the removal of marks without a window. Only the last batch of a revert lowers the watermark. A pack takes the maximum with the stored one, because a restore can raise it during the pack.
 - A `PackCap` does not hold a pack that already runs: read the watermark again after you take one.
@@ -183,8 +184,6 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - Set `Txn::undone` before you stage. The vote compares it with the watermark, and the finish does so again under the sequencer: a pack between them can remove what the undo gives back.
 - Compare the blob records too: all revisions of a blob have one pickle.
 - The strategy `lww` refuses in an undo: it would drop the later change.
-
-- Every writable open syncs the store directory, also when `zoe.redb` exists, so a creation or a rename that an earlier open left unsynced becomes durable before the open acknowledges anything.
 
 ### The open
 
@@ -204,21 +203,6 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 ### The traits
 
 - A change of a signature of `Backend` or `WriteTxn` is a stop-and-ask. A new method is not, unless it changes the format.
-
-### Lists that must stay equal: reads, frames, format and open
-
-- A new key space goes into `KeySpace` and the head of `format/mod.rs`, `scrub::Table`, `scrub::Space`, `Walk::all`, `rows::count` and `testing::stored_frames`.
-- The corruption errors: `CorruptRecord` (`records`, `pack_kept`), `CorruptBlob` (`blobs` and the files), `CorruptTxn` (`txns`, `txn_oids`, the log), `CorruptSequence`, `CorruptKv`, `CorruptText`, `CorruptVector`, `CorruptMessage`, `CorruptConsumer`, `CorruptDerivation`, `CorruptMark`. A row of `pack_window` gives the error of the row that it holds, and its header `Format`. A new error goes into `crates/zoe-py/src/errors.rs` and `crates/zoe-server/src/protocol/session/fault.rs`.
-
-### Known limits: reads, frames, format and open
-
-- A flip in the pages of redb, outside the frames, is not detected. A probe of 116,928 such flips gave 0 wrong reads, about 1.6 % stale, 12 % hidden, 4.8 % panics and 11 aborts. A read can also hang.
-- After a crash, a damaged last entry of the log reads as a torn write, and the open cuts it (ADR 0056, section 12).
-- After a `fork()` of the process, parent and child give the same sequence values. Open the store after it.
-
-### Tests: reads, frames, format and open
-
-- A new kind of frame gets flips in `tests/bit_flip_harness.rs` and faults in `tests/scrub.rs`.
 
 ### The namespaces
 
@@ -251,7 +235,7 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 
 - Give messages up to `Store::published` only, and each transaction whole. A position is a tid: a read that ends inside a transaction loses its other messages.
 - A sweep step holds the mutex of the outbox from its first read of the consumers to its commit. A subscribe takes it too. Else the step removes messages after the new position.
-- A consumer row that does not read keeps every message of its topic.
+- A consumer row that does not read keeps every message of its topic. A consumer key that does not parse keeps every message.
 
 ### The write-ahead log
 
@@ -281,25 +265,6 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - Before a revert, check the store on a read-only database: redb writes into a database that it opens for writes, also when the store then refuses.
 - Run no revert during `restore_pack_watermark`: its last batch writes the watermark that its start read.
 
-### Lists that must stay equal: blobs and pack
-
-- The places of a blob record: `load_blob`, `Windows::hold_blob`, `check_revert` and the scrub. The next open can remove the blob files of a place that the recovery does not know.
-- The key spaces of a window: `TAGS`, `row_key_len`, `split_row_key`, `Windowed`, `Back` and `decode_inner`.
-- A method of `Vfs` with a default: `impl Vfs for Arc<V>` forwards it. The compiler does not find a missing forward.
-- A new name in `blobs/tmp/`: `is_owned_name` and `temp_name`.
-
-### Known limits: blobs and pack
-
-- A client can link an object from a reference that it read before T, after a step removed the object. No pack detects it, and ZODB has the same limit.
-- A pack can merge its intent into the kept intent file of a deferred commit. A durable commit can then remove the file too early, and a crash leaves orphan files. No data is lost.
-- The check of the owner passes a store without a blob record, and a copy of the other store. The recovery can then remove a committed blob file of a store that crashed.
-- The mark holds each reachable oid in memory.
-
-### Tests: blobs and pack
-
-- A change of an order above needs a test over every crash image of `MemVfs`.
-- A new kind of step calls `PackState::step`, so `testing::watch_pack_steps` counts its rows.
-
 ### Encryption at rest
 
 - No content reaches a file in plain bytes. Seal each new file that holds content, or refuse the call on an encrypted store, as `refuse_blob_paths` and `vector_put` do.
@@ -322,13 +287,28 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - Open and check the base before the log of the overlay: a refused fork gets no write.
 - The overlay of an encrypted base is encrypted, whatever key the options give.
 
-### Lists that must stay equal: namespaces, log and forks
+## Lists that must stay equal
 
+- The keys, the strategies and the options of the merge policy: `merge/policy.rs` and `python/zoedb/src/zoe/policy.py`. A policy with a key that the core does not know counts as no policy.
+- A new key space goes into `KeySpace` and the head of `format/mod.rs`, `scrub::Table`, `scrub::Space`, `Walk::all`, `rows::count` and `testing::stored_frames`.
+- The corruption errors: `CorruptRecord` (`records`, `pack_kept`), `CorruptBlob` (`blobs` and the files), `CorruptTxn` (`txns`, `txn_oids`, the log), `CorruptSequence`, `CorruptKv`, `CorruptText`, `CorruptVector`, `CorruptMessage`, `CorruptConsumer`, `CorruptDerivation`, `CorruptMark`. A row of `pack_window` gives the error of the row that it holds, and its header `Format`. A new error goes into `crates/zoe-py/src/errors.rs` and `crates/zoe-server/src/protocol/session/fault.rs`.
+- The places of a blob record: `load_blob`, `Windows::hold_blob`, `check_revert` and the scrub. The next open can remove the blob files of a place that the recovery does not know.
+- The key spaces of a window: `TAGS`, `row_key_len`, `split_row_key`, `Windowed`, `Back` and `decode_inner`.
+- A method of `Vfs` with a default: `impl Vfs for Arc<V>` forwards it. The compiler does not find a missing forward.
+- A new name in `blobs/tmp/`: `is_owned_name` and `temp_name`.
 - An op of the log: `format/wal.rs`, `LogWrite`, `check` and `write_commits` of `wal/fold.rs`, `rows_of`, `publish` and `remove_front` of `wal/table.rs`, the filter of `wal/scrub.rs`, `plan` of `commit/group.rs`.
 - A method with a default: `Logged` and `ForkBackend` for `Backend`, `LogWrite` and `ForkWrite` for `WriteTxn`. The compiler does not find a missing one.
 
-### Known limits: namespaces, log and forks
+## Known limits
 
+- A failed write of `Store::kv_restore_durable` or `Store::restore_marks` does not halt the store.
+- A flip in the pages of redb, outside the frames, is not detected. A probe of 116,928 such flips gave 0 wrong reads, about 1.6 % stale, 12 % hidden, 4.8 % panics and 11 aborts. A read can also hang.
+- After a crash, a damaged last entry of the log reads as a torn write, and the open cuts it (ADR 0056, section 12).
+- After a `fork()` of the process, parent and child give the same sequence values. Open the store after it.
+- A client can link an object from a reference that it read before T, after a step removed the object. No pack detects it, and ZODB has the same limit.
+- A pack can merge its intent into the kept intent file of a deferred commit. A durable commit can then remove the file too early, and a crash leaves orphan files. No data is lost.
+- The check of the owner passes a store without a blob record, and a copy of the other store. The recovery can then remove a committed blob file of a store that crashed.
+- The mark holds each reachable oid in memory.
 - A pack of the base that already runs when a fork takes its cap can pass F. The next open of the fork then fails with `Fork`.
 - A row of the base that does not decode, or a commit of the base during the copy of a namespace, halts the store of the fork. No acknowledged commit is lost.
 - `kv_restore_durable` on a fork writes no generation row that the dump does not hold. The reads of that namespace then go on to the base.
@@ -336,8 +316,14 @@ Every test of this crate also runs under ThreadSanitizer with `just tsan`, once 
 - `meta` has no frames. A read does not detect a flip in `object_count`, `last_tid` or `next_oid`. `zoe verify` compares the count.
 - redb has four faults with a damaged file. Do not file them from a card. redb verifies its page checksums only in `check_integrity`. The walk of `prepare_leaf` can loop, so a read hangs. The commit of the close can panic twice and abort the process. A lookup in `sequences` or `meta` panics on a `&str` key that is not UTF-8. Give a new table byte keys.
 
-### Tests: namespaces, log and forks
+## Tests
 
+- Each test of this crate also runs under ThreadSanitizer, with `just tsan`. `tests/tsan_canary.rs` holds a deliberate race: the recipe passes only when ThreadSanitizer reports it.
+- Only the acceptance tests `test_native_merges.py` and `test_posting_dicts.py` compare tier 1 with ZODB's resolver.
+- The tests of `commit::group` count the syncs of a batch. A new sync in the commit path fails them.
+- A new kind of frame gets flips in `tests/bit_flip_harness.rs` and faults in `tests/scrub.rs`.
+- A change of the order of the steps of a placement, a removal or a pack needs a test over every crash image of `MemVfs`.
+- A new kind of step calls `PackState::step`, so `testing::watch_pack_steps` counts its rows.
 - A new kind of content joins the writes of `tests/encryption.rs`, which scans every file for plain bytes.
 - A new write path of a fork joins a test that compares the bytes of every file of the base (`tests/forks.rs`, `tests/fork_key_spaces.rs`, `tests/fork_pack.rs`).
 - A test that copies or damages the files of a store includes `wal/`, or calls `Store::fold` first.
