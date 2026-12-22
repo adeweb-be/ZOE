@@ -290,13 +290,19 @@ mod tests {
     }
 
     /// Write `body` as an executable script in a new directory, and return
-    /// its path.
+    /// its path. A child process writes the file. A file that this process
+    /// opens for writing can stay open in a child that another test starts,
+    /// and Linux then refuses to run it.
     fn script(name: &str, body: &str) -> (crate::testing::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::testing::fresh_dir(name);
         let path = dir.path().join("key");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$0\" && chmod 700 \"$0\""])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .status()
+            .unwrap();
+        assert!(written.success(), "{written}");
         (dir, path)
     }
 
