@@ -340,11 +340,11 @@ A `HashMap<oid, LockState>` with a wait queue per oid, protected by one mutex (c
 
 ### Early write-intent locks (extension, ADR 0044)
 
-An intent owner takes exclusive locks before the vote of its transaction, before the transaction reads the oids: `lock_intent(oids)` takes the lock of each oid, in ascending order, and returns the current serial of each one when it holds them all. A competing request waits in the queue of the oid, as a vote waits, within `lock-timeout`; a longer wait, or the end of the connection, fails it with `ConflictError`, and the call keeps no lock that it took. An intent request never takes a lock hand-off: it waits until the store holds the last commit of the oid, so the serial that it returns is the serial of that commit.
+An early write-intent lock makes the second writer of a hot object wait before it reads, not conflict after its work (F7). The client asks for it for hot classes only, off by default, and a stock client never does (see "Lever 3: early write-intent locks (ADR 0044)").
 
-Intent locks come in oid order: a request for an oid at or below an oid that the owner holds fails with `LockOrder` (`StorageTransactionError` for the client) and takes nothing; the client releases its intent locks and asks again for the whole set in order. The next transaction of the owner adopts its locks: the vote counts them as its own and takes its other locks in oid order. When it must wait for an oid below an intent lock that it holds, it first releases the intent locks above that oid, then takes them again in order, and the serial check catches a commit that came in between. The locks are advisory: the vote still checks every serial.
-
-Through `zoe serve`, the session owns them: `lock_intent` and `unlock_intent()` run on the thread of the transaction of the session; the next `tpc_begin` adopts them, a session that holds them 60 s without a `tpc_begin` loses them, with one WARN event, and a `tpc_begin` that fails releases them. In-process mode calls the same core. "Lever 3: early write-intent locks (ADR 0044)" says how the client uses them.
+- [`lock_intent(oids)`](../reference/protocol.md#extensions) waits as a vote waits, and returns the current serials when it holds every lock. It takes no lock hand-off, so the store holds the commit of each serial.
+- The locks come in ascending oid order: a request at or below an oid that the owner holds fails with `LockOrder` and takes nothing. The next transaction of the owner adopts them. A vote that must wait for a lower oid first releases the intent locks above it, then takes them again.
+- The locks are advisory: the vote checks every serial. A lost lock, at the end of the connection or after 60 s without a `tpc_begin`, can cost a `ConflictError`, never a wrong commit.
 
 ### Conflict resolution dispatch
 
@@ -406,9 +406,11 @@ The vote fails with `ConflictError`, or the client raises it when the class does
 
 #### Modes and the resolution log
 
-The structural merges have a mode, `on`, `shadow` or `off`, for all their classes (`structural-merges`, `on` by default) and for each class (`structural-merge-class CLASS MODE`); `posting-dicts` is the mode of the posting-dict rule and the first-key rule (`off` by default); and `resolution-log FILE` names the resolution log, a file of JSON lines outside the store, one for each result of tier 1, with the user and the description of both transactions (ADR 0042). The keys are the same in `<zoe>` and in `zoe serve`. In shadow mode, tier 1 writes its result to the log and the conflict goes on as without it; the rules of ADR 0042 write their result in the field `shadow` of the line. A shadow mode without `resolution-log` raises `ValueError` at the open in-process, and is a usage error of `zoe serve`. The file of the records of conflicts (`conflict-log` and `conflict-log-size`, the same keys in `<zoe>` and in `zoe serve`) is another file beside the store: one record for each conflict of a vote, with the pickles of the transaction, for `zoe replay` (see "Commit forensics, `zoe replay`").
+Tier 1 is `on` (the default), `shadow` or `off`, for all its classes or for one. `<zoe>` and `zoe serve` take [the same keys](../reference/zope-conf.md#zoe).
 
-These keys are the defaults of the merge policy: a switch that the policy gives (`structural_merges`, `posting_dicts`, the `tier1` of a class) wins over its key. The mode of tier 1 for a class is the `tier1` of its entry, else `structural-merge-class`, else the `structural_merges` of the policy, else `structural-merges`. The switches `split_merges` and `folder_orders` have no key: only the policy sets them, so they are the same in both modes and a copy of the store keeps them. The lines of the order merge have the field `order`, `list` or `pos`. In shadow mode, the order merge and the split merge write their outcome in the field `shadow` of the line of each stale oid, and the conflict ends as with the switch off. Each record that a rule of the split merge writes gives a line with the field `split`, the rule, and a node that rule 1 lets through gives the outcome `passed`, which `zoe_structural_merges_total` counts as `merged`. A policy that sets a shadow mode on a store without `resolution-log` makes the store write a warning for that version of the policy.
+- **The policy wins.** A switch of the merge policy wins over the key of the same name. `split_merges` and `folder_orders` have no key, so a copy of the store keeps them.
+- **Shadow mode** runs a merge and logs its result, and the conflict goes on as without it. So a shadow mode of a key without `resolution-log` fails the open, and one of the policy gives a warning.
+- **[The resolution log](../reference/metrics.md#the-resolution-log)** is a file of JSON lines beside the store, one for each result of tiers 1 and 2. It holds users and descriptions, so it is off by default. The conflict log is another file (see "Commit forensics, `zoe replay`").
 
 ### The classes and the profile of `zoe.plone`
 
@@ -422,9 +424,9 @@ A client without `zoedb`, a stock ZEO client of `zoe serve` included, loads the 
 
 ### The merge policy
 
-The merge policy is a versioned object in the store, so it is transactional and the server reloads it on change (ADR 0046). It is `root['zoe.merge_policy']`, a `zoe.policy.MergePolicy` whose state holds plain values only: `version`, the optional `structural_merges`, `posting_dicts`, `split_merges` and `folder_orders`, and `classes`, a dict of `module.Class` to an entry with `tier1`, `tier2`, `default`, `fields`, `coupled` and `options`, whose only option is `{"append": {"state": KEY}}`. An entry with `"blocked": True` never merges in tier 2. `zoe.policy.validate(policy)` checks a policy and gives a copy of plain values, `zoe.policy.install(connection, policy)` writes it in the transaction of the caller and adds 1 to `version`, and `zoe.policy.read(connection)` gives it back. The core reads it only at a vote with a conflict, and at an undo that merges, and reads it again when the serial of oid 0 or of the policy changed, so a change applies from the next conflict in both modes. A policy that does not read counts as no policy, with a warning for each serial of it. `zoe.plone` generates it from Dexterity schemas plus a short overrides file, and Loupe shows and edits it.
+The merge policy is a versioned object in the store, so it is transactional and the server reloads it on change (F6, ADR 0046). It is `root['zoe.merge_policy']`, with a version, the switches and an entry for each class; [`zoe.policy`](../reference/python-api.md#zoepolicy) gives the keys and the functions. The core reads it only at a vote with a conflict, or at an undo that merges. A policy that does not read counts as no policy. `zoe.plone` derives it from the Dexterity schemas and an overrides file, and Loupe edits it.
 
-Shadow mode runs tiers 1 and 2 on every conflict but leaves the outcome of the conflict as without them, recording what would have been merged by class, tier and field. A class is switched on once a production run shows that its merges would have been right; the two stock container classes are the exception (see "The classes and the profile of `zoe.plone`"). Every resolution, merged or raised, is logged with oid, class, tier, the keys merged, both transactions' user and description, and `policy`, the version of the policy of the vote. A merge in shadow mode keeps the BLAKE3 digest of its record; when the client then resolves the oid and votes again, the second vote compares the record of the client with it and writes a second line with the outcome `verified` and `same`, true or false, which `zoe_shadow_verifications_total{tier, same}` counts. So shadow mode checks, on the conflicts of a site, that tier 1 gives the record of ZODB's resolver. The test suite replays the merges of tiers 1 and 2 through the Python resolvers, which must produce identical pickles, but for the rules of ADR 0042 and the split merge: their tests check the merged trees with `BTrees.check` and a lookup of every key.
+**Shadow first.** A derived entry starts in shadow mode, and a site switches its class on once its log shows that the merges are right. The classes of `zoe.plone` and the two stock container classes start on. When the client resolves a conflict that shadow mode merged, the second vote compares the two records and logs the result.
 
 ### Pack
 
@@ -758,7 +760,7 @@ A copy through the ZODB iterator, such as `zodbconvert` and `copyTransactionsFro
 | `--mcp-answers-memory BYTES` | `ZOE_MCP_ANSWERS_MEMORY` | 64 MiB | the bound of each answer cache of the listener, with the units of `--cache-size`; 0 turns the caches and their tools off (see "The answer cache") |
 | `--feed-connections N` | `ZOE_FEED_CONNECTIONS` | 32, at least 1 | the most streams of the feed at once, for all the storages together (see "Change feed") |
 | `--invalidation-queue-size N` | `ZOE_INVALIDATION_QUEUE_SIZE` | 100,000 transactions | the gap that `getInvalidations` covers |
-| `--invalidation-age SECONDS` | `ZOE_INVALIDATION_AGE` | 0, off | see `getInvalidations` in the protocol matrix |
+| `--invalidation-age SECONDS` | `ZOE_INVALIDATION_AGE` | 0, off | see `getInvalidations` in [Protocol](../reference/protocol.md#compatibility-matrix) |
 | `--client-queue-size N` | `ZOE_CLIENT_QUEUE_SIZE` | 1,000 messages, at least 1 | the hub queue of one connection (see "Invalidations") |
 | `--max-frame-size BYTES` | `ZOE_MAX_FRAME_SIZE` | 256 MiB | the longest frame that a client can send; a `storea` or `restorea` frame holds a whole record, so a copy through the server needs a limit above the largest record of its source |
 | `--lock-timeout SECONDS` | `ZOE_LOCK_TIMEOUT` | 10 s | the longest lock wait; whole seconds such as `10`, `10s` or `2m`, the syntax of each time option |
@@ -782,7 +784,7 @@ A copy through the ZODB iterator, such as `zodbconvert` and `copyTransactionsFro
 | `--catalog-rebase-rows N` | `ZOE_CATALOG_REBASE_ROWS` | 20,000, at least 1 | the rows of the overrides of the last tid past which a mirror rebases |
 | `--catalog-wait SECONDS` | `ZOE_CATALOG_WAIT` | 1 s | the longest wait of a `catalog_query` for the mirror to apply the commits of its snapshot; past it, the reply is `lag` |
 | `--blocking-threads N` | `ZOE_BLOCKING_THREADS` | the number of cores | the threads of the read pool (see "Connection handling") |
-| `--shared-blob-dir[=BOOL]` | `ZOE_SHARED_BLOB_DIR` | off | accepts `storeBlobShared` (see the row blobs of the protocol matrix) |
+| `--shared-blob-dir[=BOOL]` | `ZOE_SHARED_BLOB_DIR` | off | accepts `storeBlobShared` (see [Protocol](../reference/protocol.md#compatibility-matrix)) |
 | `--structural-merges`, `--structural-merge-class CLASS=MODE`, `--posting-dicts`, `--resolution-log FILE` | `ZOE_STRUCTURAL_MERGES`, `ZOE_STRUCTURAL_MERGE_CLASSES`, `ZOE_POSTING_DICTS`, `ZOE_RESOLUTION_LOG` | as in `<zoe>` | see "Modes and the resolution log"; the file takes a table `[structural-merge-classes]` |
 | `--conflict-log FILE`, `--conflict-log-size SIZE` | `ZOE_CONFLICT_LOG`, `ZOE_CONFLICT_LOG_SIZE` | off, 1 GiB | the file of the records of conflicts of every storage, and its bound with the units of `--cache-size` (see [The conflict log](../reference/cli.md#the-conflict-log)); a usage error with an encrypted store |
 | `--lock-warn SECONDS`, `--transaction-warn SECONDS`, `--log-format json` | `ZOE_LOCK_WARN`, `ZOE_TRANSACTION_WARN`, `ZOE_LOG_FORMAT` | off, off, text | see "Logs" |
@@ -814,44 +816,11 @@ One process serves any number of stores, as ZEO does: `zoe serve --storage main=
 
 ### Configuration file
 
-`--config FILE` reads a TOML file. Its top-level keys are the options of `zoe serve` without `--`, except `config` and `storage`, each with a string, an integer or a boolean in the syntax of its option: the five keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`, and the guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`; `quota`, `encryption-key-file` and `encryption-key-command` are for the store of `--path`. Each `[storages.NAME]` table adds a store under the storage name `NAME`, with the keys `path` (necessary), `blob-dir` (`<path>/blobs` by default), `read-only`, `pack-gc`, `pack-retention` (an integer; `--pack-retention` by default), `pack-step` and `pack-pause` (integers; `--pack-step` and `--pack-pause` by default), `quota` (a string or an integer with the syntax of `--quota`; no quota by default) and `outbox-max-age` (with the syntax of `--outbox-max-age`; `--outbox-max-age` by default), and `encryption-key-file` or `encryption-key-command`, one at most:
-
-```toml
-listen = "0.0.0.0:8100"
-lock-timeout = "10s"
-
-[storages.main]
-path = "/var/zoe/main"
-
-[storages.catalog]
-path = "/var/zoe/catalog"
-blob-dir = "/var/zoe/catalog-blobs"
-quota = "50GB"
-```
-
-The stores of the file add to the stores of `--path` and `--storage`, and a relative path is taken from the working directory. A file that does not read or parse, an unknown key, a value of the wrong type, a store without a path and a storage name that comes twice are usage errors (exit code 2), before the command opens or creates anything.
+`--config FILE` reads the options of `zoe serve` from [a TOML file](../reference/config-file.md), and each `[storages.NAME]` table adds a store. The command line wins over the variable, and the variable over the file; the encryption key sources have their own rule (ADR 0065, section 6). The command checks the whole file before it opens or creates anything, so a wrong file changes nothing on disk.
 
 ### The `<zoe-server>` section
 
-`python -m zoe.serve -C FILE` reads the `<zoe-server>` section of a ZConfig file, which `%import zoe` declares, and runs `zoe serve` with its settings, for buildout users (ADR 0028):
-
-```
-%import zoe
-<zoe-server>
-  listen 0.0.0.0:8100
-  lock-timeout 10s
-  <storage main>
-    path /var/zoe/main
-  </storage>
-  <storage catalog>
-    path /var/zoe/catalog
-    blob-dir /var/zoe/catalog-blobs
-    quota 50GB
-  </storage>
-</zoe-server>
-```
-
-The keys of the section are the top-level keys of the configuration file and `binary`. Each `<storage NAME>` subsection is a `[storages.NAME]` table, with its name in lower case, as for `runzeo`. A leading `~` in a path key is the home directory. The section wins over the twins: `zoe.serve` removes from the environment of the server the twin of each key that the section sets, and an empty value counts as not set. The twins of the key sources stay, because they give the key of each store that names none, and a source that the section names wins over them; so the key reaches `zoe serve` as a path, a command or a variable, never as an argument. The binary is the key `binary`, else `ZOE_BINARY`, else the `zoe` binary on the PATH that is not a script, because the wheel ships no server. `zoe.serve` writes the settings as a configuration file that has no name on disk, and replaces itself with `zoe serve --config` on that file (`execve`). So no Python stays in the process of the server, a supervisor stops it with SIGTERM, and no value of the section goes into the arguments of the process. An unknown key, a bad boolean, a storage without a path and a storage name that comes twice are usage errors (exit code 2) before anything starts; a missing binary exits with 1.
+`python -m zoe.serve -C FILE` runs `zoe serve` with [this section](../reference/zope-conf.md#zoe-server) of a ZConfig file, for buildout users (ADR 0028). The command replaces itself with the `zoe` binary, so no Python stays in the server process. The settings go through a file with no name on disk, so no value goes into the arguments. The section wins over the variables. Those of the key sources stay, for the stores that name none.
 
 ### Modes
 
@@ -895,24 +864,25 @@ The server sets no TCP keepalive, so a host that dies without a FIN or a reset, 
 
 ### Protocol compatibility matrix
 
-The methods that ZEO 6's `ZEOStorage` exposes, from the source, checked against the traces of a stock server in `docs/spikes/zeo-wire/`:
+`zoe serve` serves each method that an unmodified `ZEO.ClientStorage` of ZEO 6 calls, shared blob directories included, with the replies of a stock server (F2). The [compatibility matrix](../reference/protocol.md#compatibility-matrix) gives the methods.
 
-| Group | Methods | Status | Notes |
-| --- | --- | --- | --- |
-| handshake | `register`, `get_info`, `set_client_label`, `ping`, `server_status`, `lastTransaction` | required | `register(storage_id, read_only)` selects one of the named storages, and fails with `ReadOnlyError` when `read_only` is false and the store is read-only; a ZOE client adds a third argument, the extensions that it declares. `get_info` advertises `supportsUndo` true, the key `extensions` only for a connection that gave that third argument, `length` as the object count of the store (ADR 0033), `size` as the size of the files in the store directory, `name` as the store directory, `supports_record_iternext` true, and `interfaces` as the interfaces of `zoe.Storage` in `__iro__` order, `IStorageUndoable` and `IExternalGC` among them; the `info {length, size}` after a commit or a pack and `get_size_info` give the same numbers. `server_status` has the keys of ZEO 6's server in its order, with counters that all the connections of a storage share; `conflicts_resolved` counts the conflicts that the clients resolved through the vote; `lock_time` is nil and `waiting` 0, because the store has no storage-wide commit lock; `timeout-thread-is-alive` is true when `--idle-timeout` or `--transaction-timeout` is on, else `"stub"`; `start` is in UTC. `set_client_label` names the connection in the log lines and in the admin calls. `ruok` is a protocol payload in place of `M5`: the server answers it before any `register` with `{storage id: server_status map}` as JSON, and closes |
-| reads | `loadBefore`, `loadSerial`, `getTid`, `getInvalidations`, `history`, `record_iternext` | required | `getInvalidations(tid)` replays from the transaction index, so a restart keeps the answer: `[last published tid, oids]`, each oid once; `None` when more than `invalidation-queue-size` transactions that wrote records come after `tid`, which triggers client cache verification, unless the time of `tid` is less than `--invalidation-age` before the clock of the server, as the key `invalidation-age` of ZEO's `<zeo>` section does; the replay reads the index in slices, so no commit waits for it. `getTid(oid)` gives the serial of the current record as the reads of the connection see it, and fails with `POSKeyError`, a reply, for an oid without a record or whose record is a deletion. `history` gives the maps of FileStorage (`time`, `user_name`, `description`, `tid`, `size`), newest first; a bad oid fails it with `POSKeyError` and a size that is not an int with `TypeError`, as in ZEO. `record_iternext` past the last object fails with `ValueError`. `get_size_info`, which a stock ZEO server lacks, gives `{length, size}` |
-| commit | `tpc_begin`, `storea`, `vote`, `tpc_finish`, `tpc_abort`, `checkCurrentSerialInTransaction`, `deleteObject`, `new_oids` | required | a nil serial in `storea`, and in the `storeBlobEnd` of a stock `storeBlob`, is the serial of a new object, as ZODB's storage tests send it: an oid with a record then fails the vote with `ConflictError`, never handed back to the client. `vote` returns, as ZEO 6 does, the oid of each conflict that the server resolved (tiers 1 and 2) and, for every client with no negotiation, a map `{oid, serials: [committed, read], data}` for each conflict that the client resolves (tier 3); the client sends the resolved states and votes again, with the locks held between the two votes, and the second vote checks every serial again and returns `[]` or fails. A stale read-current serial fails the vote with `ReadConflictError` |
-| blobs | `storeBlobStart`, `storeBlobChunk`, `storeBlobEnd`, `storeBlobShared`, `sendBlob` | required | `storeBlobShared` is accepted only with `--shared-blob-dir`, a filesystem blob store mounted on both sides: its `filename` is a name in the directory of the oid, without `/` and ending in `.tmp` or `.tmp-`; the server syncs the directory and the file and takes the file by rename, and `tpc_finish` places it at the BushyLayout path of `(oid, tid)`, where the clients read it in place; otherwise the vote fails with an error that names the option or the name. The server and its clients trust each other as with ZEO: they run as the same user, and the check that refuses a symbolic link holds only at the moment of the check. The server writes the layout file of each blob directory at its start. Refused with a clear error on an S3 blob store. Required by the second configuration of the ZEO 6 test matrix |
-| copy / backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | required | needed by `zodbconvert`, `repozo`-style backup and `zodbverify`. The iterators belong to their connection, with ids from 0, as in ZEO; `iterator_gc` ignores an unknown id. A connection keeps at most 1,000 open iterators, past which a start fails with `StorageError`. An open iterator holds no pickle between two calls, and the connection keeps only the transaction that it read last (N6). A record that a pack removed after its iterator started is left out, and a record that is gone after the pack watermark fails `iterator_record_next` once with `CorruptTxn`. `iterator_next` gives `[tid, status, user, description, extension]`, with the status `"p"` for a transaction at or before the pack watermark and `" "` after it, and the extension as a msgpack map; an extension that msgpack cannot carry, or that shares a list or a dict through the pickle memo, fails the call with `ValueError` and leaves the iterator open. The records of a transaction come in oid order. `restorea` restores a record into a transaction that `tpc_begin` began with a tid; `tpc_begin` takes the status `" "` and the status `"p"` of a transaction at or before the last pack of the source, whose commit raises the pack watermark to its tid before the reply of `tpc_finish` |
-| maintenance | `pack` | required | online (see "Pack"); `pack(time, wait)` packs at the tid of `time` as FileStorage computes it, or at the last published tid when that is lower; the other calls go on while it runs on its own thread; after the pack, every registered client of the storage gets `info {length, size}`, the packing client before its reply, which comes after the pack also when `wait` is false; a read-only connection packs, as in ZEO, because `zeopack` connects read-only, and a read-only store refuses with `ReadOnlyError`; a record that fails its checksum or does not decode stops the pack with `StorageSystemError`; the pack runs in steps of `--pack-step` rows with a pause of `--pack-pause` after each, and a stop stops it between two steps |
-| undo | `undo`, `undoa`, `undoInfo`, `undoLog` | required | `undoa` queues the undo into the running transaction; the first `vote` stages it and runs tiers 1 and 2 for records that are no longer current, and its reply gives the oids of each undone transaction as bare oids; an undo that no tier merges fails the vote with `MultipleUndoErrors`; `undoLog` and `undoInfo` read the transaction rows after the last pack, and give the maps of FileStorage with the key `size` (see "Undo") |
-| extension | `sequence_next(name)` (extension `sequences`), `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete` (extension `kv`), `lock_intent(oids)`, `unlock_intent()` (extension `lock_intent`), `catalog_query(catalog, tid, plan, overlay)` (extension `catalog_query`, see "Catalog queries over the protocol"), `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info` (extension `text`, see "Text queries over the protocol"), `trace_context`, `server_writes` | new | only after the client declared the extension in `register`; another connection gets `ValueError`, and stays open. `trace_context` and `server_writes` add no method |
+It differs where that helps the client: it keeps the locks between the two votes of a client that resolves conflicts, the answer of `getInvalidations` survives a restart, and an error of `tpc_begin` fails the vote, not the connection.
+
+It refuses:
+
+- the protocol `Z5`, whose messages are pickles: it speaks only msgpack, `M5`;
+- a write on a read-only store or connection, with `ReadOnlyError`;
+- `storeBlobShared` without `--shared-blob-dir`, because both sides must mount the directory;
+- more than 1,000 open iterators of a connection (N6);
+- a method of an extension that the client did not declare (F13).
 
 ### Invalidations
 
-After each `tpc_finish`, every other client of the storage gets one `invalidateTransaction(tid, [oids])`, with the oids from the transaction index, also an empty list, as ZEO 6.2 does; the client that committed gets `info {length, size}`, then its reply, and no invalidation. Each client gets its replies and the invalidations in commit order, because the cache of a stock client refuses a tid that goes back: the commits pass through one hub per storage, which orders them by tid. A commit waits in the hub, never on a thread, and a finish that fails publishes nothing. `register` and `lastTransaction` give the last published tid, and `register` joins the hub at that tid.
+After each commit, every other client of the storage gets one `invalidateTransaction(tid, oids)`, also with an empty list, and the client that committed gets `info`, then its reply. This is the contract of ZEO:
 
-Each connection has two queues for its outgoing frames: the session queue of at most 4 replies, and the hub queue of at most `client-queue-size` messages. An invalidation is one message, and so are the `info` after a pack and, for the client that committed, its `info` and reply together, so a hub queue of one message lets a client commit. The hub never waits: on overflow the server closes that connection, and the client's reconnect path replays through `getInvalidations`. The writer sends the frames of both queues in the order in which they went in, so an invalidation can come between `receiveBlobStart` and `receiveBlobStop`, where a stock server never sends one; the stock client handles each message on its own, and a commit never waits for a download. A `loadBefore` reply shows only the commits that the hub published, and comes before the invalidation of any later commit, because the stock client caches a record without a next serial as current. The replies of `register`, `lastTransaction` and `getInvalidations` come after the invalidations of the commits up to their tid. This is the contract that ZEO keeps.
+- **Commit order.** The cache of a stock client refuses a tid that goes back, so one hub for each storage orders the commits by tid. A commit waits there without a thread.
+- **No early read.** A stock client caches a record without a next serial as current. So a `loadBefore` reply shows only the commits that the hub published, and goes out before the invalidation of any later one.
+- **A slow client stops no commit.** When the hub queue of a connection is full (`--client-queue-size`), the server closes the connection, and the client catches up through `getInvalidations`.
 
 ### Change feed
 
@@ -932,7 +902,13 @@ A `from` before the pack watermark W whose row a pack removed gets 410 `packed`,
 
 ### Blob streaming
 
-A client without a shared blob directory uploads a blob in chunks. `storeBlobStart` needs an open transaction, and creates one upload file in the blob temp directory of the store; `storeBlobChunk` appends to it, and `storeBlobEnd` stages it in the transaction, which takes the file by rename. An error of a blob upload call closes the connection, as in ZEO. Each end of the transaction removes a file that the transaction did not take, and the next writer open of the store removes a file that a crash left. On an encrypted store, the upload file is a sealed blob file from its first byte, and `storeBlobShared` fails (see "Record framing"). `sendBlob` first reads the whole file and checks its size and its BLAKE3 hash, then streams it in chunks of 64 KiB, the plain bytes of an encrypted store. On an encrypted store, it reads the sealed file twice: the check reads it once, checks its stored bytes and opens each chunk; the stream reads it once more, takes only a file with the head that the check read, and opens each chunk before it gives its bytes. The chunks go out as `receiveBlobStart`, one `receiveBlobChunk` per chunk, `receiveBlobStop`, then the reply. A blob that fails the check goes out as an error reply with no chunk, because a stock client keeps a partial file after a download that stops. A missing blob is a `POSKeyError`. An upload or a download holds a few chunks in memory, whatever the size of the blob. S3-backed stores upload at `tpc_finish` and keep a local cache for `sendBlob`.
+A client without a shared blob directory sends and gets a blob [in chunks](../reference/protocol.md#compatibility-matrix). The server holds a few chunks in memory (N6).
+
+- **Upload.** The transaction takes the file of the chunks. The end of a transaction removes a file that it did not take, and the next writer open one that a crash left.
+- **Download.** The server checks the size and the hash, then reads the file again and sends it. A blob that fails this check gives an error and no chunk, because a stock client keeps the partial file of a download that stops. A file that changes between the reads also gives an error, and the client does not take it.
+- A download runs on its own thread, so a commit of another client never waits for it.
+
+An S3 blob store (not built) uploads at `tpc_finish`.
 
 ### Health, metrics, shutdown
 
@@ -974,29 +950,30 @@ The logs go to stderr, as text or as one JSON object on each line (`--log-format
 
 #### Stop
 
-SIGTERM and SIGINT stop the server, and the command exits with 0. Each connection reads no more calls. The calls already received run, so a received `tpc_finish` commits and gets its reply. Then the open transactions abort, the connections send what waits and close, and the stores close cleanly.
+SIGTERM and SIGINT stop the server, and the command exits with 0. The calls received run, so a received `tpc_finish` commits and gets its reply. Then the open transactions abort, and the connections and the stores close.
 
-- **The bound.** `--shutdown-timeout` bounds the wait for the calls and the connections, not the close of the stores after it. One second before the timeout, or after half of a timeout under two seconds, the connections that remain close at once. A call that runs past the timeout keeps its store open: the process exits, and the next open repairs that store (ADR 0028).
-- **The start.** The command handles both signals before it creates anything on disk, and a signal during the start stops the server when the start ends. So a signal never leaves a store directory without a store. A SIGKILL, a power loss or a first open that fails can leave one, and a later writer open makes a store in it.
-- **A pack.** A running pack and the close of the retention windows stop between two steps, and the next one removes the rest (see "Pack"). The client of the pack gets `StorageError`. A stop during the mark waits for the mark and the first step (ADR 0025).
-- **The admin port.** `/feed` and the admin calls get 503 `stopping`, and each stream ends. The commits of the stop come in the replay after the restart.
-- **The last frames.** A connection drops the bytes that its client still sends, and closes when the client has every frame, so the client gets a clean close, not a reset. Without a send queue to read, as in the simulator, it closes at most 500 ms after its FIN, and a later byte can still reset it.
+- **The bound.** `--shutdown-timeout` bounds the wait for the calls and the connections, not the close of the stores after it. Shortly before its end, the connections left close at once. A call that still runs at its end keeps its store open, and the next open repairs it (ADR 0028).
+- **The start.** A signal during the start stops the server when the start ends, so it never leaves a store directory without a store. A SIGKILL or a power loss can: the next writer open then makes one.
+- **A pack** stops between two steps with `StorageError`, and the next pack removes the rest. A stop during its mark waits for the mark and the first step (ADR 0025).
+- **The admin port** answers `/feed` and the admin calls with 503 `stopping`, and each stream ends.
 
 ### Traces
 
-Every request, lock wait, fsync and pack step is an OpenTelemetry span, exported over OTLP when the variable `ZOE_OTLP_ENDPOINT` is set, with the protocol of `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` to the endpoint, or `http/protobuf`, the default, or `http/json` to `<endpoint>/v1/traces`), over plain HTTP; `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` change nothing, but the exporter still reads the headers (`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, else `OTEL_EXPORTER_OTLP_HEADERS`) and the timeout (`OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`), so a header that the host sets for another collector also goes to `ZOE_OTLP_ENDPOINT`. Each call is a span named after its method; a lock wait is a span `lock_wait` (with `oid`), the write and sync of a commit batch a span `fsync` (with `commits`) and each batch of a pack a span `pack_batch` (with `records`), each inside the span of the call that caused it, with the attribute `zoe.storage`. The traces take only the spans of the zoe crates, and no attribute holds pickle bytes, user or description. The server flushes its spans when it stops. The service name is `zoe`, unless `OTEL_SERVICE_NAME` gives one.
-
-A client that negotiated the extension `trace_context` sends its W3C traceparent with each request, as the fifth element of the message: a msgpack map whose key `traceparent` holds it; the server ignores its other keys. The span of that call takes the trace id of the traceparent and the span of the client as its parent, so a slow Plone request and the server work it caused, the core included, appear in one trace. A call without a valid traceparent is the root of its trace. A fifth element on a connection that did not get `trace_context`, or that is not a map, closes that connection. With the default sampler, the server samples a call as the client sampled its trace. `zoe.zeo.ClientStorage` declares `trace_context` when the package `opentelemetry` is installed, and each call made inside a span carries its traceparent. The client exports no span of its own: the application configures OpenTelemetry.
+With `ZOE_OTLP_ENDPOINT` set, `zoe serve` exports [its spans](../reference/metrics.md#traces) over OTLP, without TLS (N17). They hold method names, oids, counts and the storage name, and never pickle bytes, a user or a description. With `trace_context`, each call carries the traceparent of its client, so a slow Plone request and the work of the server show in one trace.
 
 ### TLS
 
-TLS uses rustls; ZEO's `ssl` client option works against it. `--tls-cert FILE` and `--tls-key FILE` (PEM, each needs the other) make the ZEO port and the MCP listener of `--mcp-listen` speak TLS; the admin port stays plain HTTP. The MCP listener checks the client certificates as the ZEO port does, and a certificate of the read-only CA gets the same tools there, because no tool writes the store. `--tls-client-ca FILE` requires a client certificate that chains to one of its CA certificates, as the `authenticate` key of ZEO's `<ssl>` section does; a client certificate that is byte for byte one of the certificates of that file is accepted too, also a CA certificate, within its validity period and with the proof of its key in the handshake, as OpenSSL accepts it for `authenticate`; no other CA certificate is accepted as a client certificate, and a certificate of `--tls-read-only-client-ca` never matches by its bytes. `--tls-read-only-client-ca FILE` also accepts the certificates of a second CA, whose holders can only register read-only, as on a read-only store, and get `ReadOnlyError` from `pack`, because a pack deletes data; a connection that registers read-only by its own choice still packs, as in ZEO. With either CA, a client certificate is necessary, and a certificate that chains to both CAs is read-write. This is how Loupe and the MCP server hold a read-write or a read-only certificate. Both CA options need `--tls-cert`. The handshake must end within the idle timeout, and a failed handshake closes only its connection. The server reads the files once, at its start, so a file that does not read fails the start with 1 and creates no store.
+[TLS](../guide/server.md#tls) covers the ZEO port, also for ZEO's `ssl` option, and the MCP listener. Without a client CA, it checks no client: each one that reaches the port can write.
+
+- `--tls-client-ca` makes a client certificate necessary. Its holder registers as it asks, on every storage.
+- `--tls-read-only-client-ca` does so too, but its holder registers read-only and cannot pack, because a pack deletes data. A certificate that chains to both CAs is read-write.
+- The admin port stays plain HTTP, with no authentication: [keep it on a private address](../guide/monitoring.md#the-admin-port).
 
 ### Extension negotiation
 
-A client declares the extensions that it wants as a third argument of `register`, a list of names: `register(storage_id, read_only, ["lock_intent"])`. The server accepts the names that it serves, once each, in order, and leaves out the others without an error; `get_info` gives the accepted names back under the key `extensions`. A third argument that is not a list of strings fails `register` with `TypeError`, and the connection stays open and unregistered. A declaration holds for its connection only. A stock ZEO client declares nothing, so its `get_info` has no `extensions` key, and it gets vote-time locking. A call of an extension that the connection did not declare fails with `ValueError`, and the connection stays open. The extensions are `sequences`, `lock_intent`, `kv`, `trace_context`, `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` and `marks`.
+ZOE adds to the protocol of ZEO only for a client that asks (F13). It declares [extensions](../reference/protocol.md#extensions) in the third argument of `register`, and `get_info` gives back the accepted names, for that connection. A stock client declares nothing, sees no extension, and gets vote-time locking. An undeclared call fails with `ValueError`.
 
-`server_writes` adds no method (ADR 0048, section B4): a connection that declares it promises that, when the reply of its `vote` lists an oid that its transaction did not store, the client ends the current entry of that oid in its cache and gives every Connection of its process one invalidation with every oid of the commit, before `lastTransaction()` gives the tid. Only then can the split merge write in its vote the new bucket of the other side (see "Conflict resolution dispatch"). The native mode of `zoe.zeo.ClientStorage` declares it, and takes the oids of its own commit from the invalidation of its listener; its asyncio mode and a stock client do not. `zoe.zeo.ClientStorage` declares `lock_intent`; the Plone-side piece is `zoe.zodb` (see "Lever 3: early write-intent locks (ADR 0044)").
+`server_writes` adds no call: it is a promise of the native client (ADR 0048, section B4). When a vote lists an oid that the transaction did not store, the client ends its cache entry, and gives every Connection of its process one invalidation with every oid of the commit, before `lastTransaction()` gives the tid. Only then can the split merge write the new bucket of the other side in the vote (see "Conflict resolution dispatch").
 
 ### Sequences over the protocol (F29)
 
@@ -1018,7 +995,11 @@ A plan can hold one vector clause, `{"k": "e", ...}` (ADR 0073, section 6; see "
 
 ### Text queries over the protocol (F18, ADR 0060)
 
-The extension `text` adds five calls. `text_set(catalog, index, rid, language, text, before)`, `text_unindex(catalog, index, rid, before)` and `text_clear(catalog, index)` have no reply and stage into the open transaction of the connection, in its lane, as `kv_set` does: an error fails the vote, and a rid outside the signed 32-bit range fails it with `ValueError`. `TextConflict` fails the vote with `ConflictError`, the oid of the catalog as its oid. `text_query(catalog, tid, clause, filter)` and `text_info(catalog, index, tid, rid)` run on the read pool, outside the transaction, also on a read-only connection or store. `catalog`, `before` and `tid` are 8 bytes; `filter` is nil or the rids as signed 32-bit big-endian ints in one bin. The reply of `text_query` is `{"tid", "r", "sc"}`, every hit in the filter in rid order with its integer score, both as bins of signed 32-bit big-endian ints; that of `text_info` is `{"tid", "docs", "words", "lang", "text"}`; each can be the error form `{"tid", "e", "why"}`, with `unavailable`, `packed`, `cleared`, `corrupt` or `too_large`. A clause of another form fails the call with `ValueError`, and the connection stays open. A plan of `catalog_query` holds the text clause with `"k": "t"`; its reply gets `sc` when the plan has no sort, and the error form `e` when the text clause fails. A reply holds at most 16 MiB: a larger one is `too_large`. The text indexes start with the mirrors of the store, and their threads follow the hub with the mirrors: a store without a registered catalog starts none, and an encrypted store none at all. On an encrypted store, `text_query`, `text_info` and a `catalog_query` whose plan holds a text clause fail with `Unsupported`, and the connection stays open.
+The extension [`text`](../reference/protocol.md#text) stages the texts of a catalog in the transaction of the connection, and searches them.
+
+- A text commits or aborts with the objects. When two transactions write one document with different texts, the vote of the second fails with `ConflictError`.
+- A query answers at the snapshot of the client, with its staged texts, or gives an error, never a partial result.
+- On an encrypted store, it fails with `Unsupported` (ADR 0065, section 10).
 
 ### Derivations over the protocol (F34, ADR 0064)
 
@@ -1030,7 +1011,10 @@ The extension `marks` adds two calls of the transaction, without a reply, in the
 
 ### The outbox over the protocol (F34, ADR 0064)
 
-The extension `outbox` adds five calls. `outbox_put(topic, payload)` has no reply and stages a message into the open transaction of the connection, in its lane, as `kv_set` does: without an open transaction it fails with `StorageTransactionError` and the connection closes, and its other errors fail the vote, the message past the bounds of a transaction (1,000 messages, 1 MiB of payloads) with `StorageError`. `outbox_subscribe(topic, consumer)` gives the position, 8 bytes; `outbox_read(topic, consumer, after, limit)` gives `[[tid, index, payload], ...]`, in whole transactions only, as "The outbox" says, with `after` nil or 8 bytes; `outbox_acknowledge(topic, consumer, tid)` gives the position; `outbox_unsubscribe(topic, consumer)` gives nil. These four run outside the transaction of the connection, also while a transaction is open: the read on the read pool, the three writes on a thread of their own, because each waits for the writer of the store. `topic`, `consumer` and `payload` are bin; a topic or a name that is not UTF-8, a bad topic or name, a limit below 1, an unknown consumer and a `tid` after the last published tid fail with `ValueError`; a dropped consumer fails with the class `zoe.storage.ConsumerDropped`, a `StorageError`, which names the topic and the consumer. A read-only connection or store fails the writes with `ReadOnlyError`. The connection stays open. A read gives only the commits that the hub published, so a consumer that loads an object after a message sees the commit of the message. The server counts the messages of the commits (`zoe_outbox_messages_total`). The native client declares the extension; the asyncio mode and a stock client have no outbox.
+The extension [`outbox`](../reference/protocol.md#outbox) gives the native client the calls of "The outbox".
+
+- A message commits or aborts with the transaction of the connection. The calls of a consumer run outside it, also while it is open.
+- A read gives only published commits, so a consumer that loads an object after a message sees the commit of the message.
 
 ### `zoe.zeo.ClientStorage`
 
@@ -1119,16 +1103,15 @@ The indexing queue of Products.CMFCore gives the catalog operations of a transac
 
 ### `zoe.plone` and the registry (F31, ADR 0043)
 
-`portal_registry` keeps its records in two `OOBTree`s. The opt-in backend `registry` moves them, on an explicit step, to a durable namespace. A write then writes a small registry object and the rows that change, and a request reads a cache of the process. ADR 0043, part B, gives the design, and the [guide](../guide/plone.md#the-registry-backend) the operations.
+The opt-in backend `registry` moves the records of `portal_registry` to a durable namespace, so a write writes a small object and the rows that change. Its steps are explicit: `move`, `move_back`, `copy_rows` and `reset`. See ADR 0043, part B, and the [guide](../guide/plone.md#the-registry-backend).
 
-- **The rows** (`zoe.plone.registry_rows`). The namespace is `zoe.plone.registry:` and a random id. It holds the pickles of the field (`f`) and of the value (`v`) of each record, and the marker `m`: the oid of the registry and the write counter. The registry keeps the id and the counter. The old trees stay until a garbage-collecting pack.
-- **The data decides.** A moved registry reads and writes in every process that has `zoedb`. The option only lets `move`, `copy_rows` and `reset` run.
-- **The check.** The first read of a transaction compares the marker with the registry. A copy without its rows raises `Unsupported`, and never reads as empty. When a move back committed after the snapshot, the read raises `ReadConflictError`.
-- **The cache** holds at most 16 namespaces for each storage. The rows are never older than the snapshot of the registry, but they can be newer.
-- **A write** raises the counter of the registry and of the marker once in a transaction, and a counter never repeats, also after an undo. So it writes the registry object: plone.protect sees it, and two writes of one registry conflict and retry. A read never writes a row.
-- **The steps.** `move` and `move_back` work in the transaction of the caller. `copy_rows` gives a copy the rows of its source. `reset` gives empty trees to a copy whose source is gone; the import of the step `plone.app.registry` of each profile then gives the default values back. It refuses a ZEO client without namespaces, also under a wrapper: the server can hold the rows.
-- **The guard.** Wherever `zoe.plone` loads, a stock registry in a store with namespaces calls `readCurrent` on the roots of its trees when code reads its records, and the move empties those roots. So a write that began before a move conflicts at its vote, also with the split merge on. The guard returns at once when its marks of the current transaction still hold.
-- **The way back.** `move_back` and a commit lose nothing. Do it before you leave ZOE, before a downgrade of zoedb, and before a copy or a delete of the site: a `Data.fs`, a zexp and a copy hold no row. `zoe convert` refuses a moved registry unless `--force`. `zoe backup` keeps the rows, and pack never reads them. An undo gives back no row: never undo a move back, nor the undo of a move.
+- **The rows** hold the pickles of each record, and a marker: the oid of the registry and its write counter.
+- **The data decides**, not the option: every process with `zoedb` reads a moved registry.
+- **The check.** The first read of a transaction compares the marker with the registry, so a copy without its rows raises `Unsupported`, and never reads as empty.
+- **The cache** of the process holds at most 16 namespaces for each storage. Its rows can be newer than the snapshot of the registry, never older.
+- **A write** raises the counter in the registry object, so plone.protect sees it, and two writes conflict and retry.
+- **The guard.** In a store with namespaces, a read of a stock registry calls `readCurrent` on the roots of its trees, which the move empties, so a write that began before a move conflicts. It returns at once when its marks of the current transaction still hold.
+- **The way back.** `move_back` loses nothing. Do it before you leave ZOE, downgrade `zoedb`, or copy or delete the site: a conversion, a zexp and a copy hold no row. Never undo a move back, nor the undo of a move: an undo gives back no row.
 
 ### `zoe.plone` and the scales (F34)
 
@@ -1223,9 +1206,10 @@ Zope logs the oid and class on every ConflictError it retries or raises. The con
 
 ### Lever 1: resolve in Rust, never in Python on the server
 
-A ZEO server resolves a conflict in Python, with every Plone egg installed. The tiers of "Conflict resolution dispatch" replace that, so two editors who change different fields of one item no longer conflict; the policy is strict by default, and loosened per class only after shadow mode has shown that the merge would have been right.
+A ZEO server needs every Plone egg to resolve a conflict in Python. The tiers of "Conflict resolution dispatch" replace that (F5, F6). The key `posting-dicts`, off by default, adds two rules for ZCTextIndex (ADR 0042):
 
-The posting dicts of ZCTextIndex (ADR 0042, `docs/spikes/posting-dicts.md`): ZCTextIndex keeps the postings of a word that 10 documents or fewer hold as a dict of document id to score, a value of the IOBTree `_wordinfo`, and ZODB's resolver refuses every bucket in which it must compare two dicts. With `posting-dicts on`, tier 1 compares posting dicts entry by entry and merges two changes of one dict against the old dict. It refuses an entry that both sides changed differently, or that one side changed and the other deleted, a dict against a tree, a dict of more than 10 entries on one side, and a merged dict of more than 10 entries or of none. A word that both sides add or that one side deletes stays a refusal of BTrees, so the `Length` of the words of an index stays exact. A word of more than 10 documents keeps its postings in an `IIBTree` of its own, which mostly holds its one bucket inline, and BTrees refuses the delete of the first key of a bucket (reason 13). The first-key rule, under the same key, lets that delete through when the committed transaction made it in the bucket that the tree holds inline and that bucket has no next bucket; a delete by the new transaction stays a refusal. ADR 0042 gives the reasons.
+- **The posting-dict rule** merges two changes of the postings of one word entry by entry. It refuses an entry that both sides changed differently, or that one side changed and the other deleted; a dict against a tree; a dict of more than 10 entries; and a merged dict of none. A word that both sides add, or that one side deletes, stays a refusal of BTrees, so the `Length` of the words stays exact.
+- **The first-key rule** lets the delete of the first key of a bucket through only when the committed transaction made it, in a bucket that a tree holds inline, with no next bucket.
 
 ### Lever 2: shrink the window
 
@@ -1251,13 +1235,13 @@ Costs and controls:
 
 ### Lever 4: structural, in Plone
 
-Counters as `Length`, queued indexing, shorter transactions in batch jobs, splitting hot BTrees by key range. Most of these stay application work; the metrics tell where. Queued indexing is the opt-in backend `indexing` of `zoe.plone` (ADR 0047, see "`zoe.plone` and queued indexing"): a save writes its catalog operations to a durable namespace, one key each, instead of the 85 objects of the catalog that an edit of the B5 fixture writes (163 for a creation), and one indexer for each site applies them in transactions of its own. The page after a save waits for its indexing, so the median latency of an operation rises while its p95 falls.
+Counters as `Length`, shorter batch transactions and hot BTrees split by key range stay the work of the application. ZOE gives queued indexing (ADR 0047): a save writes a few keys, not the 85 catalog objects of an edit in B5. The page after a save waits for its indexing, so the median latency rises and the p95 falls.
 
-The evidence, on the small fixture of B5, three repetitions of each stack in turn on one machine:
+The evidence: the `ConflictError`s of the small fixture of B5, at 4 and 16 users.
 
-- With queued indexing (`zoe-native-qi`), `edit` at 4 and 16 users had 100 % first-attempt successes and no conflict, against 80 to 85 % and 280 to 290 conflicts per 1,000 operations on `zeo`; the indexer applied each key within 0.53 s of its save. What `create-spread` still conflicted on were the splits of shared trees (`docs/spikes/concurrent-creations.md`), which the split merge targets.
-- The gate of phase 4, with the split merge on: `zoe-native-qi` raised 0 %, 0 %, 2.7 % and 3.0 % of the `ConflictError`s per 1,000 operations of `zeo` in `edit` and `create-spread` at 4 and 16 users, each under 10 %.
-- B6, on the logs of two B5 runs of `edit` replayed at 1×, 4× and 16× with the posting-dict rule on: the log of `zoe-native-qi` raised 9 `ConflictError`s at each speed on both stacks (6.7 per 1,000), on buckets and on the locks of plone.locking; the log of `zoe-native-qi-kv` (queued indexing, the locking backend and `PrincipalProperties`, ADR 0046, section 9) raised 0 at each speed.
+- **Queued indexing:** none in `edit`, against 280 to 290 per 1,000 operations on `zeo`.
+- **The split merge** with it, the gate of phase 4: 0 % of those of `zeo` in `edit`, 2.7 % and 3.0 % in `create-spread`, under 10 %.
+- **`PrincipalProperties`** and the locking backend with it, in B6 at 1×, 4× and 16×: none, against 6.7 per 1,000.
 
 ### What remains
 
