@@ -176,8 +176,8 @@ SELECT oid, title, count FROM 'var/items.parquet' WHERE count > 10 ORDER BY modi
 ```
 
 - `oid` and `tid` are unsigned 64-bit integers: the oid of the object and the tid of its current record.
-- A column of bools, ints, floats, strs or bytes keeps that type. A `datetime` or a Zope `DateTime` is a timestamp: adjusted to UTC when it has a time zone, as a `DateTime` always does. A persistent reference, such as `parent` here, is the oid of its target, so a join on `oid` follows it.
-- A list, a dict, an int past 64 bits, and a column whose values have several types, are text: the JSON that Loupe shows for each value. `None` and a missing attribute are null.
+- A column of bools, ints, floats, strs or bytes keeps that type. A `datetime` without a time zone is a timestamp that is not adjusted. A Zope `DateTime`, and a `datetime` with a time zone of `datetime.timezone` or `pytz`, is a timestamp adjusted to UTC. A persistent reference, such as `parent` here, is the oid of its target, so a join on `oid` follows it.
+- A list, a dict, an int past 64 bits, a `datetime` with another time zone, and a column whose values have several types, are text: the JSON that Loupe shows for each value. `None` and a missing attribute are null.
 - `--as-of TID` exports the objects as they were at that tid, back to the pack watermark of the store.
 
 The command changes no byte of a store that was closed cleanly. A record that does not decode is left out of the file: the report counts it on the line `not decoded`, and the command exits with 1. [The `zoe` command](../reference/cli.md#zoe-export) gives each option.

@@ -208,7 +208,7 @@ It computes the metadata `image_scales` of the catalog again for each object wit
 With `versioning` in each instance, import the profile `zoe.plone:versioning`, "ZOE versioning", on the site. The tools `portal_repository` and `portal_archivist` of the site then take the versions of an object from the history of its records in the store (ADR 0069). The history view, the compare view, a revert and `@history` of plone.restapi work as with CMFEditions.
 
 - A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit when the merge policy of the site has the class of the Document on (see [The merge policy](#the-merge-policy)). In shadow mode, one of them retries.
-- A pack keeps the records of each version and of the objects that it owns, such as its blobs. A retrieve after a pack gives the version as it was.
+- A pack keeps the records of each version and of the objects that it owns, such as its blobs, at most 1,000 of them. A retrieve after a pack gives the version as it was.
 - The purge policy of `portal_purgepolicy` purges the old versions. A purged version keeps its number. The next pack removes its records.
 - A delete of an object releases the records of its versions: the next pack removes them.
 - Two saves of one object in one transaction make one version. A save without a comment of an object that did not change since its last version makes no version.
@@ -304,7 +304,7 @@ Import the profile `zoe.plone:vectors`, "ZOE vectors", on the site. It writes th
 $ curl -H 'Accept: application/json' 'https://zoe.example.org/Plone/@search?SearchableText=garden+tools&mode=hybrid&return=passages'
 ```
 
-The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` or `bm25` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
+The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. So does the mode `bm25` with `return=passages` when the store cannot give the passages. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
 
 To go back, import `zoe.plone:vectors-uninstall`. It removes the policy and the browser layer: the store removes the vectors of the catalog, and `@search` is the stock service again.
 

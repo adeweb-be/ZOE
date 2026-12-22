@@ -32,6 +32,7 @@ pub(crate) mod metrics;
 pub(crate) mod negotiation;
 pub(crate) mod newcomer;
 mod pipeline;
+mod progress;
 mod resolution;
 pub(crate) mod scrub;
 mod send_queue;
@@ -66,6 +67,7 @@ use crate::runtime::{BoxFuture, Runtime, Tokio};
 use newcomer::Newcomer;
 use pipeline::Calls;
 pub(crate) use pipeline::{Pool, blocking_threads};
+pub(crate) use progress::{Counted, Taken};
 pub(crate) use resolution::ResolutionLog;
 use sending::{Closing, Sending};
 pub(crate) use session::maintenance;
@@ -262,12 +264,15 @@ pub(crate) async fn idle(runtime: &dyn Runtime, timeout: Option<Duration>) {
 /// frame while no call of the connection runs. A call runs from its ticket
 /// until it puts its reply, and a download until it ends. The time counts
 /// again from the later of the last frame and the end of the last call.
-/// The time also counts while the reader waits for room for a call, so a
-/// client that reads nothing is closed too. The time counts from the last
-/// whole frame, so a frame that takes longer than the timeout to arrive is
-/// cut. This close is an end of the connection, as a close of the
-/// hub is: the writer stops at once, and each call ends at the first reply
-/// that it cannot queue. `None` closes no idle connection.
+/// The time also counts while the reader waits for room for a call. The
+/// server also closes the connection when a frame waits for the client and
+/// the socket takes no byte for `idle_timeout`, also while a call runs and
+/// after the client closed its side (see `progress::stalled`). So a client
+/// that reads nothing is closed. The time without a frame counts from the
+/// last whole frame, so a frame that takes longer than the timeout to arrive
+/// is cut. This close is an end of the connection, as a close of the hub
+/// is: the writer stops at once, and each call ends at the first reply that
+/// it cannot queue. `None` closes no idle connection.
 ///
 /// `newcomer` bounds the connection until the frame of its `register`
 /// arrived: its time, its frames and its place among the connections of the
@@ -339,8 +344,9 @@ pub(crate) struct Connection {
     pub(crate) runtime: Arc<dyn Runtime>,
     /// The longest frame that the connection takes.
     pub(crate) max_frame_size: u32,
-    /// The longest time without a frame and without a call that runs, or
-    /// `None` for no limit.
+    /// The longest time without a frame and without a call that runs, and
+    /// the longest time that the socket takes no byte of a frame that
+    /// waits, or `None` for no limit.
     pub(crate) idle_timeout: Option<Duration>,
     /// True when the client may register read-only only, as the holder of
     /// a certificate of the read-only client CA.
@@ -356,7 +362,8 @@ impl Connection {
     /// The settings of a connection of `zoe serve` on the socket `socket`,
     /// whose client is `peer`. Its tasks, its threads and its timers run on
     /// tokio. It takes frames of at most `max_frame_size` bytes, and closes
-    /// after `idle_timeout` without a frame and without a call that runs.
+    /// after `idle_timeout` without a frame and without a call that runs, or
+    /// without a byte that the socket takes while a frame waits.
     pub(crate) fn tokio(
         peer: String,
         socket: RawFd,
@@ -395,12 +402,31 @@ pub(crate) async fn serve_stream(
     serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
 }
 
-/// Serve one client on the two halves of its stream, as
+/// Serve one client on the two halves of its socket, as
 /// `serve_connection` does, on the runtime of `connection`, with the bounds
 /// of `newcomer` until it registers.
 pub(crate) async fn serve_newcomer(
+    reader: impl AsyncRead + Unpin + Send,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+    connection: Connection,
+    newcomer: Newcomer,
+    storages: Arc<Storages>,
+    stopping: Stopping,
+) {
+    let writer = Counted::new(writer);
+    let taken = writer.taken();
+    serve_counted(
+        reader, writer, taken, connection, newcomer, storages, stopping,
+    )
+    .await;
+}
+
+/// Serve one client on the two halves of its stream, as `serve_newcomer`
+/// does. `taken` counts the bytes that the socket under the stream takes.
+pub(crate) async fn serve_counted(
     mut reader: impl AsyncRead + Unpin + Send,
     mut writer: impl AsyncWrite + Unpin + Send + 'static,
+    taken: Taken,
     connection: Connection,
     mut newcomer: Newcomer,
     storages: Arc<Storages>,
@@ -479,14 +505,23 @@ pub(crate) async fn serve_newcomer(
     )
     .read_only(read_only);
     let ended = calls.ended();
+    // When this task drops before the end of the connection, as a drain
+    // drops it, the writer stops too. At its end, the writer is gone.
+    let _closes = sending.closer().on_drop();
     // The receiver gets an error when the task of the writer ends, also
     // when the runtime drops it before it runs.
     let (writer_alive, writer_ended) = oneshot::channel::<()>();
     {
         let mut closing = closing.clone();
+        let closer = sending.closer();
         let clock = Arc::clone(&runtime);
+        let peer = peer.clone();
         runtime.spawn(Box::pin(async move {
             let _alive = writer_alive;
+            // The reader closes a client that sends nothing. This bound is
+            // for a client that reads nothing, also while a call runs and
+            // after the end of the reader.
+            let stalled = || progress::stalled(&taken, socket, &*clock, idle_timeout);
             // The writer stops at once when the server closes the
             // connection. Otherwise it sends every frame, until each call
             // ends. `closed` is false only after that end.
@@ -505,6 +540,11 @@ pub(crate) async fn serve_newcomer(
                     biased;
                     () = closing.wait() => break true,
                     written = frame::write_parts(&mut writer, &parts) => written,
+                    () = stalled() => {
+                        tracing::info!(client = peer.as_str(), "the client took no byte within the idle timeout: closing the connection");
+                        closer.close();
+                        break true;
+                    }
                 };
                 drop(parts);
                 if written.is_err() {
@@ -514,7 +554,11 @@ pub(crate) async fn serve_newcomer(
             };
             // A call that waits for room in the session queue stops.
             drop(inbox);
-            shut_down(&mut writer, closed.then_some(&*clock)).await;
+            if closed {
+                shut_down(&mut writer, async { clock.sleep(LINGER).await }).await;
+            } else {
+                shut_down(&mut writer, stalled()).await;
+            }
         }));
     }
 
@@ -694,24 +738,20 @@ pub(crate) async fn serve_newcomer(
     }
 }
 
-/// Shut down the side of the server of `writer`.
+/// Shut down the side of the server of `writer`, until `bound` ends at
+/// most.
 ///
 /// The shutdown of a TLS stream first writes the bytes that the stream
 /// still holds, up to 64 KiB. So it waits while the client reads nothing.
-/// `closed` is the runtime of a connection that the server closed: the
-/// shutdown then takes `LINGER` at most, and the drop of the stream loses
-/// the bytes that remain. The shutdown of a socket never waits.
-async fn shut_down(writer: &mut (impl AsyncWrite + Unpin), closed: Option<&dyn Runtime>) {
-    let shutdown = tokio::io::AsyncWriteExt::shutdown(writer);
-    let Some(runtime) = closed else {
-        let _ = shutdown.await;
-        return;
-    };
+/// `bound` is `LINGER` after the server closed the connection, and the idle
+/// timeout without progress after a normal end. After it, the drop of the
+/// stream loses the bytes that remain. The shutdown of a socket never
+/// waits, so it never polls `bound`.
+async fn shut_down(writer: &mut (impl AsyncWrite + Unpin), bound: impl Future<Output = ()>) {
     tokio::select! {
         biased;
-        _ = shutdown => {}
-        // The timer starts only when the shutdown waits.
-        () = async { runtime.sleep(LINGER).await } => {}
+        _ = tokio::io::AsyncWriteExt::shutdown(writer) => {}
+        () = bound => {}
     }
 }
 
