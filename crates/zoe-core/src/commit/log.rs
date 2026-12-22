@@ -97,7 +97,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// locks and passed, a new bucket of the other side that the split merge
     /// wrote among them. Their staged records hold the merged records, over
     /// the serial of the committed records. An oid that the split merge
-    /// resolved without a record has no staged record.
+    /// resolved without a record has no staged record. The merges of the
+    /// undos are not among them.
     pub fn natively_resolved(&self) -> Vec<Oid> {
         // A node that rule 1 of the split merge let through has no merged
         // record: the transaction did not store it.
