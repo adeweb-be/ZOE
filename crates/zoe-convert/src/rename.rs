@@ -232,7 +232,8 @@ impl RenameReport {
 /// `RENAME_USER` and the text `description`, over the serial of the record.
 /// A transaction holds at most `RENAME_BATCH` records. The changed record
 /// of a blob keeps its blob file, by a hard link, or a copy where the
-/// filesystem cannot link. A dry run writes nothing, and its report gives
+/// filesystem cannot link. On a fork, a blob of the base gets a copy, never
+/// a link (ADR 0063, section 6). A dry run writes nothing, and its report gives
 /// what the rename would change. A second rename with the same map finds
 /// only what the first one left.
 ///
@@ -344,9 +345,11 @@ impl Writer<'_> {
         };
         match store.load_blob(oid, serial)? {
             None => txn.store(oid, serial, data)?,
-            // An encrypted store takes no blob file by its path. The copy
-            // goes through a blob file of the store, which seals it.
-            Some(_) if store.is_encrypted() => {
+            // An encrypted store takes no blob file by its path, and a blob
+            // file of the base of a fork gets no link. The copy goes
+            // through a blob file of the store, which seals it on an
+            // encrypted store.
+            Some(_) if store.is_encrypted() || !own_blob(store, oid, serial)? => {
                 store.verify_blob(oid, serial)?;
                 let mut reader = store.open_blob(oid, serial)?;
                 let mut file = store.new_blob_file()?;
@@ -380,8 +383,17 @@ impl Writer<'_> {
     }
 }
 
+/// Tell if the file of the blob that `tid` wrote for `oid` is in the blob
+/// directory of `store` itself. On a fork, it can be in the one of a base.
+fn own_blob(store: &Store, oid: Oid, tid: Tid) -> Result<bool, Error> {
+    let temp = store.blob_temp_dir()?;
+    let path = store.blob_path(oid, tid)?;
+    Ok(temp.parent().is_some_and(|dir| path.starts_with(dir)))
+}
+
 /// Make a new file in the blob temporary directory of `store` with the
-/// blob that `tid` wrote for `oid`, and return its path. The file is a hard
+/// blob that `tid` wrote for `oid`, and return its path. The blob file must
+/// be one of `store` itself (`own_blob`). The new file is a hard
 /// link to the blob file, as an undo makes it. Where the filesystem cannot
 /// link, it is a copy through the reader of the store, which checks the
 /// size and the hash of the blob. A link first reads the whole blob with
