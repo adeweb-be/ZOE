@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Compression, Options, StructuralMerges};
+use zoe_core::{Options, StructuralMerges};
 
 use super::Error;
 use crate::defaults;
@@ -138,16 +138,6 @@ impl StorageOptions {
         self
     }
 
-    /// Bound the store to `bytes`: a vote that stores a record or a blob
-    /// while the store holds `bytes` or more fails with `StorageError`,
-    /// which names the storage and the key `quota`. The store gets
-    /// `Options::quota`. Without this call, the store has no quota.
-    #[must_use]
-    pub fn quota(mut self, bytes: u64) -> Self {
-        self.settings.quota = Some(bytes);
-        self
-    }
-
     /// Keep the blob files of the store in `dir`. Each open of the store
     /// must give the same directory.
     #[must_use]
@@ -184,34 +174,6 @@ impl StorageOptions {
     #[must_use]
     pub fn outbox_max_age(mut self, age: Duration) -> Self {
         self.settings.outbox_max_age = Some(age);
-        self
-    }
-
-    /// Keep the rows that a pack of the store removes in a retention
-    /// window of `days` days (ADR 0066): the store gets
-    /// `Options::pack_retention`. 0 opens no window. Without this call,
-    /// the store takes [`ServeOptions::pack_retention`].
-    #[must_use]
-    pub fn pack_retention(mut self, days: u64) -> Self {
-        self.settings.pack_retention = Some(days);
-        self
-    }
-
-    /// Run the packs of the store in steps of at most `rows` rows (ADR
-    /// 0066, section 8): the store gets `Options::pack_step`. Without this
-    /// call, the store takes [`ServeOptions::pack_step`].
-    #[must_use]
-    pub fn pack_step(mut self, rows: u64) -> Self {
-        self.settings.pack_step = Some(rows);
-        self
-    }
-
-    /// Pause `pause` after each step of a pack of the store: the store gets
-    /// `Options::pack_pause`. Without this call, the store takes
-    /// [`ServeOptions::pack_pause`].
-    #[must_use]
-    pub fn pack_pause(mut self, pause: Duration) -> Self {
-        self.settings.pack_pause = Some(pause);
         self
     }
 }
@@ -408,76 +370,6 @@ impl ServeOptions {
         self
     }
 
-    /// Let the page cache of each store hold at most `bytes`. Without this
-    /// call, each store keeps the default of the store, 1 GiB. The cache
-    /// does not grow with the size of the store.
-    #[must_use]
-    pub fn cache_size(mut self, bytes: usize) -> Self {
-        self.settings.cache_size = Some(bytes);
-        self
-    }
-
-    /// Write the new records of each store with `compression`. Without this
-    /// call, each store keeps the default of the store, none. A store reads
-    /// every compression, whatever this setting.
-    #[must_use]
-    pub fn compression(mut self, compression: Compression) -> Self {
-        self.settings.compression = Some(compression);
-        self
-    }
-
-    /// Refuse a pickle longer than `bytes` in each store, at the vote of its
-    /// transaction, with `StorageError`. Without this call, no limit.
-    #[must_use]
-    pub fn max_record_size(mut self, bytes: u64) -> Self {
-        self.settings.max_record_size = Some(bytes);
-        self
-    }
-
-    /// Refuse a transaction whose pickles hold more than `bytes`, at its
-    /// vote, with `StorageError`. Blob bytes do not count. Without this
-    /// call, no limit.
-    #[must_use]
-    pub fn max_transaction_size(mut self, bytes: u64) -> Self {
-        self.settings.max_transaction_size = Some(bytes);
-        self
-    }
-
-    /// Refuse a blob longer than `bytes` in each store, at the vote of its
-    /// transaction, with `StorageError`. Without this call, no limit.
-    #[must_use]
-    pub fn max_blob_size(mut self, bytes: u64) -> Self {
-        self.settings.max_blob_size = Some(bytes);
-        self
-    }
-
-    /// Let one transaction keep at most `bytes` of staged pickles in
-    /// memory. The other pickles go to a spill file of the store. Without
-    /// this call, each store keeps the default of the store, 16 MiB.
-    #[must_use]
-    pub fn staging_memory(mut self, bytes: usize) -> Self {
-        self.settings.staging_memory = Some(bytes);
-        self
-    }
-
-    /// Log each lock held longer than `threshold`, with its oid, its client
-    /// and its storage, when the lock is released. Without this call, the
-    /// server logs no lock.
-    #[must_use]
-    pub fn lock_warn(mut self, threshold: Duration) -> Self {
-        self.settings.lock_warn = Some(threshold);
-        self
-    }
-
-    /// Log each transaction open longer than `threshold`, with its client
-    /// and its storage, when it ends. Without this call, the server logs
-    /// no transaction.
-    #[must_use]
-    pub fn transaction_warn(mut self, threshold: Duration) -> Self {
-        self.settings.transaction_warn = Some(threshold);
-        self
-    }
-
     /// Close a connection that sends a frame longer than `bytes`, before
     /// the server reserves memory for the frame.
     #[must_use]
@@ -570,34 +462,6 @@ impl ServeOptions {
     #[must_use]
     pub fn outbox_max_age(mut self, age: Duration) -> Self {
         self.settings.outbox_max_age = Some(age);
-        self
-    }
-
-    /// Keep the rows that a pack removes in a retention window of `days`
-    /// days, in each store whose [`StorageOptions::pack_retention`] gives
-    /// no other number. Without this call, or with 0, a pack opens no
-    /// window.
-    #[must_use]
-    pub fn pack_retention(mut self, days: u64) -> Self {
-        self.settings.pack_retention = Some(days);
-        self
-    }
-
-    /// Run the packs of each store in steps of at most `rows` rows (ADR
-    /// 0066, section 8), in each store whose [`StorageOptions::pack_step`]
-    /// gives no other number. Without this call, a step holds 100 rows.
-    #[must_use]
-    pub fn pack_step(mut self, rows: u64) -> Self {
-        self.settings.pack_step = Some(rows);
-        self
-    }
-
-    /// Pause `pause` after each step of a pack of each store whose
-    /// [`StorageOptions::pack_pause`] gives no other time. Without this
-    /// call, the pause is 2 ms.
-    #[must_use]
-    pub fn pack_pause(mut self, pause: Duration) -> Self {
-        self.settings.pack_pause = Some(pause);
         self
     }
 

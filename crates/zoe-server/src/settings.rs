@@ -24,6 +24,7 @@ pub const TABLE_KEYS: [(&str, &str); 6] = [
 /// The settings of a server for its stores, or those of one store. Each
 /// field holds the key of its name, or `None` when the key is not given.
 /// The sizes are in bytes, `pack_retention` in days, `pack_step` in rows.
+/// The help of `zoe serve` says what each key does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreSettings {
     pub(crate) lock_timeout: Option<Duration>,
