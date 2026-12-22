@@ -114,7 +114,7 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 - The store of `--path` has the storage name `1`, the default of ZEO. `--storage NAME=PATH` adds a store, and so does each `[storages.NAME]` table of the [configuration file](config-file.md). The order is: `--path`, then `--storage`, then the tables of the file in the order of their names. One store at least is necessary. A storage name that comes twice is a usage error.
 - The server creates a store that does not exist, except a read-only store.
 - stdout carries only three lines: `admin <address>` when the server has an admin port, then `mcp <address>` when it has an MCP listener, then `listening <address>` once the server accepts connections. So a port of 0 gives a free port. The logs go to stderr (see [Admin port, metrics and logs](metrics.md)).
-- SIGTERM or SIGINT stops the server within `--shutdown-timeout`, and the command exits with 0. The command handles both signals before it creates anything on disk.
+- SIGTERM or SIGINT stops the server, and the command exits with 0. `--shutdown-timeout` bounds the wait for the calls and the connections, not the close of the stores after it. The command handles both signals before it creates anything on disk. A signal during the start stops the server when the start ends.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |

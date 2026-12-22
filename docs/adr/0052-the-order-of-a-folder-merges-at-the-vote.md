@@ -103,7 +103,7 @@ The switch keeps the name of the test, `folder_orders`. Both helpers install the
 
 ### 13. The tests
 
-Specification, "Performance and testing harness", "A. Conformance (correctness against ZODB's own definition)", the row of the order merge. The acceptance test is `zoe/plone/tests/test_creations_in_one_folder.py`.
+The [test plan](../spec/testing.md), "A. Conformance", the row of the order merge. The acceptance test is `zoe/plone/tests/test_creations_in_one_folder.py`.
 
 ### 14. The measure
 
