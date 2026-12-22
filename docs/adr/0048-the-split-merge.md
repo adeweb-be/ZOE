@@ -136,7 +136,7 @@ Section B1 is in `merge::split`, the lock of Y in `lock/`. Part B changes no `fo
 #### B10. The tests and the measure
 
 - Tests: `crates/zoe-core/tests/split_merges.rs`, the unit tests of `lock/` and `python/zoedb/tests/test_zoe_split_merge_keeps_the_bucket.py`.
-- The crash simulation `crates/zoe-server/tests/simulated_split_merges.rs` passes 1,000 seeds (specification, "Performance and testing harness", "C. Durability and crash consistency", item 6). The finish of a commit whose vote resolved oids hands off no more locks than the records of its commit, a general bound. The finish of a vote that wrote Y hands off no lock: in a tree of one node, every other writer of A or Y waits for the lock of the node, which the vote holds until its commit is durable. It does not cover a hand-off to or from a vote of rule 3, a split of a node, or an inline root.
+- The crash simulation `crates/zoe-server/tests/simulated_split_merges.rs` passes 1,000 seeds ([test plan](../spec/testing.md#c-durability-and-crash-consistency), C6). The finish of a commit whose vote resolved oids hands off no more locks than the records of its commit, a general bound. The finish of a vote that wrote Y hands off no lock: in a tree of one node, every other writer of A or Y waits for the lock of the node, which the vote holds until its commit is durable. It does not cover a hand-off to or from a vote of rule 3, a split of a node, or an inline root.
 - The measure (B5, one repetition, at 4 and 16 users): `create-spread` gives 106 and 107 `ConflictError`s on `zeo`, 0 and 4 on `zoe-native-qi`; `edit` gives 106 and 86, and 0 and 0. No read conflict "a path child that the other side replaced" is left.
 
 #### B11. No answer without the flag, and a replaced bucket in a store

@@ -67,7 +67,7 @@ The methods of `zoe.Storage` and `zoe.zeo.ClientStorage`, and `zoe.kv.Namespace`
 
 `zoe verify` reads every namespace row and checks the range and the order of the keys of each scan. Its report: specification, "Loupe: desktop inspector and editor", "`zoe verify`". Its findings: in `checksums`, a frame that fails its checksum, a name that runs past the key, is empty or is not UTF-8, and an ephemeral payload under 8 bytes; then an ephemeral row without its index key, a durable namespace without a generation row, and a generation after the last tid. A finding names the namespace and the xxh3-64 hash of the key (of the row, when the row gives no key), never the key. An index key without its row, or with another expiry, is no finding: writes leave such keys.
 
-The gate is `every_flipped_bit_of_a_namespace_frame_raises_corrupt_kv` of `crates/zoe-core/tests/kv_namespaces.rs` (specification, "Performance and testing harness", "Bit-flip injection"). `kv_expiry` has no frame, so it is outside the gate. A step removes only a row that passes its checksum, so a flip there never removes a live key.
+The gate is `every_flipped_bit_of_a_namespace_frame_raises_corrupt_kv` of `crates/zoe-core/tests/kv_namespaces.rs` ([test plan](../spec/testing.md#g-operations), "Bit-flip injection"). `kv_expiry` has no frame, so it is outside the gate. A step removes only a row that passes its checksum, so a flip there never removes a live key.
 
 #### A7. The other tools
 

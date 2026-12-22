@@ -17,12 +17,17 @@
 //! A drained storage keeps its store open and its lock held, and refuses
 //! `register` until a resume.
 //!
+//! Several calls can run one drain (`Drain`). They share its steps, and the
+//! first that ends it writes the report. A resume can come while another
+//! call still runs a step. So each step that changes the storage checks,
+//! under the mutex, that the storage is still in the drain of its call.
+//!
 //! The waits of a drain run on a `Runtime`, so the simulator runs them.
 //! A drain takes no lock that a vote, a finish or the hub takes: only the
 //! mutex of the maintenance state, for a few steps.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -76,6 +81,30 @@ pub(crate) struct Report {
     pub(crate) last_tid: Tid,
 }
 
+/// One drain of a storage. Each call that runs the drain holds it.
+#[derive(Debug, Clone)]
+pub(crate) struct Drain {
+    /// The number of the drain. Each drain of the storage has a higher
+    /// number than the drains before it.
+    number: u64,
+    /// The report, from the end of the drain on. A resume keeps it.
+    report: Arc<OnceLock<Report>>,
+}
+
+impl Drain {
+    /// Return the report of the drain, or `None` while the drain runs.
+    pub(crate) fn report(&self) -> Option<Report> {
+        self.report.get().cloned()
+    }
+
+    /// Return the report of a drain that does not run. Without a report,
+    /// fail: the storage serves.
+    fn outcome(&self) -> Result<Report, Unsettled> {
+        self.report()
+            .ok_or_else(|| Unsettled::Unavailable("the storage serves".to_owned()))
+    }
+}
+
 /// Why a drain gives no report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unsettled {
@@ -93,6 +122,8 @@ pub(crate) struct Busy;
 #[derive(Default)]
 struct State {
     mode: Mode,
+    /// The number of the last drain. It only goes forward.
+    drains: u64,
     /// The transactions whose first vote passed and that did not end.
     voted: usize,
     /// The registered connections of the storage, by their place, each
@@ -106,12 +137,13 @@ struct State {
 enum Mode {
     #[default]
     Serving,
-    Draining(Drain),
-    Drained(Report),
+    Draining(Running),
+    Drained(Drain, Report),
 }
 
 /// A drain that runs.
-struct Drain {
+struct Running {
+    drain: Drain,
     /// The time of the runtime at which the voted transactions stop
     /// finishing.
     deadline: Duration,
@@ -120,6 +152,16 @@ struct Drain {
     connections_closed: usize,
     transactions_finished: usize,
     transactions_aborted: usize,
+}
+
+impl State {
+    /// Return the state of `drain` while it runs, or `None` after its end.
+    fn running(&self, drain: &Drain) -> Option<&Running> {
+        match &self.mode {
+            Mode::Draining(running) if running.drain.number == drain.number => Some(running),
+            _ => None,
+        }
+    }
 }
 
 impl Maintenance {
@@ -154,7 +196,7 @@ impl Maintenance {
         match &self.lock().mode {
             Mode::Serving => Phase::Serving,
             Mode::Draining(_) => Phase::Draining,
-            Mode::Drained(report) => Phase::Drained(report.clone()),
+            Mode::Drained(_, report) => Phase::Drained(report.clone()),
         }
     }
 
@@ -191,17 +233,23 @@ impl Maintenance {
     }
 
     /// Start a drain at the time `now` of the runtime: the voted
-    /// transactions may finish until `now + timeout`. Return the report of
-    /// a storage that is drained already. A drain that runs keeps its
-    /// deadline.
-    pub(crate) fn enter(&self, now: Duration, timeout: Duration) -> Option<Report> {
+    /// transactions may finish until `now + timeout`. Return the drain. A
+    /// storage that is drained already gives its last drain, which has its
+    /// report. A drain that runs keeps its deadline.
+    pub(crate) fn enter(&self, now: Duration, timeout: Duration) -> Drain {
         let mut state = self.lock();
         match &state.mode {
-            Mode::Drained(report) => return Some(report.clone()),
-            Mode::Draining(_) => return None,
+            Mode::Drained(drain, _) => return drain.clone(),
+            Mode::Draining(running) => return running.drain.clone(),
             Mode::Serving => {}
         }
-        state.mode = Mode::Draining(Drain {
+        state.drains += 1;
+        let drain = Drain {
+            number: state.drains,
+            report: Arc::default(),
+        };
+        state.mode = Mode::Draining(Running {
+            drain: drain.clone(),
             deadline: now.saturating_add(timeout),
             closed_at: None,
             connections_closed: 0,
@@ -210,7 +258,7 @@ impl Maintenance {
         });
         drop(state);
         self.notify();
-        None
+        drain
     }
 
     /// End the maintenance mode of a drained storage. A storage that
@@ -219,7 +267,7 @@ impl Maintenance {
         let mut state = self.lock();
         match state.mode {
             Mode::Draining(_) => return Err(Busy),
-            Mode::Drained(_) => state.mode = Mode::Serving,
+            Mode::Drained(..) => state.mode = Mode::Serving,
             Mode::Serving => return Ok(()),
         }
         drop(state);
@@ -227,16 +275,19 @@ impl Maintenance {
         Ok(())
     }
 
-    /// Run the drain that `enter` started to its end: wait for the voted
-    /// transactions, close the connections, wait until no connection is
-    /// left, and check the store. Return the report. `store` is the store
-    /// of the storage, which `pool` reads on `runtime`. `stop` is the stop
-    /// signal of the server: from it on, the drain gives no report.
+    /// Run `drain` of `enter` to its end: wait for the voted transactions,
+    /// close the connections, wait until no connection is left, and check
+    /// the store. Return the report. `store` is the store of the storage,
+    /// which `pool` reads on `runtime`. `stop` is the stop signal of the
+    /// server: from it on, the drain gives no report.
     ///
     /// The steps change nothing that is done already, so concurrent calls
-    /// share one drain, and the first report stays.
+    /// share one drain, and the first report stays. When another call ended
+    /// the drain, this call changes nothing more and returns that report,
+    /// also after a resume and during a later drain.
     pub(crate) async fn settle(
         &self,
+        drain: &Drain,
         store: &Weak<Store>,
         pool: &Pool,
         runtime: &dyn Runtime,
@@ -244,30 +295,39 @@ impl Maintenance {
     ) -> Result<Report, Unsettled> {
         let mut changes = self.changed.subscribe();
         // The voted transactions finish, until the deadline.
-        let deadline = match &self.lock().mode {
-            Mode::Draining(drain) => drain.deadline,
-            Mode::Drained(report) => return Ok(report.clone()),
-            Mode::Serving => return Err(Unsettled::Unavailable("the storage serves".to_owned())),
+        let deadline = self.lock().running(drain).map(|running| running.deadline);
+        let Some(deadline) = deadline else {
+            return drain.outcome();
         };
-        let voted = |state: &State| state.voted == 0 || closed_at(state).is_some();
-        self.wait(&mut changes, runtime, stop, voted, Some(deadline))
+        let voted =
+            |state: &State, running: &Running| state.voted == 0 || running.closed_at.is_some();
+        self.wait(drain, &mut changes, runtime, stop, voted, Some(deadline))
             .await?;
         // Each connection closes as at a stop. A connection that did not end
         // after `GRACE` drops. A pack of a closed connection ends after its
         // step: the wake ends its pause.
-        let closed_at = self.close(runtime.now());
+        let Some(closed_at) = self.close(drain, runtime.now()) else {
+            return drain.outcome();
+        };
         if let Some(pack) = &self.pack {
             pack.wake();
         }
-        let ended = |state: &State| state.sessions.is_empty();
+        let ended = |state: &State, _: &Running| state.sessions.is_empty();
+        let grace = Some(closed_at + GRACE);
         if !self
-            .wait(&mut changes, runtime, stop, ended, Some(closed_at + GRACE))
+            .wait(drain, &mut changes, runtime, stop, ended, grace)
             .await?
         {
-            self.drop_tasks();
-            self.wait(&mut changes, runtime, stop, ended, None).await?;
+            self.drop_tasks(drain);
+            self.wait(drain, &mut changes, runtime, stop, ended, None)
+                .await?;
         }
         let last_tid = loop {
+            // Another call can end the drain. After a resume, the lock table
+            // can hold locks for ever.
+            if let Some(report) = drain.report() {
+                return Ok(report);
+            }
             let store = store.clone();
             let checked = pool.run(runtime, move || quiet(&store)).await;
             match checked {
@@ -281,11 +341,12 @@ impl Maintenance {
                         () = runtime.sleep(LOCK_PAUSE) => {}
                     }
                 }
-                Some(Err(error)) => return Err(Unsettled::Unavailable(error)),
+                Some(Err(error)) => {
+                    return drain.report().ok_or(Unsettled::Unavailable(error));
+                }
                 None => {
-                    return Err(Unsettled::Unavailable(
-                        "the check of the store did not run".to_owned(),
-                    ));
+                    let error = "the check of the store did not run".to_owned();
+                    return drain.report().ok_or(Unsettled::Unavailable(error));
                 }
             }
         };
@@ -294,17 +355,19 @@ impl Maintenance {
         if *stop.borrow() {
             return Err(Unsettled::Stopping);
         }
-        Ok(self.drained(last_tid))
+        self.drained(drain, last_tid)
     }
 
-    /// Wait until `done` holds for the state, until the time `until` of
-    /// `runtime`, or forever without it. Return whether `done` holds.
+    /// Wait until `done` holds for the state while `drain` runs, until the
+    /// end of `drain`, until the time `until` of `runtime`, or forever
+    /// without it. Return false when the time passed first.
     async fn wait(
         &self,
+        drain: &Drain,
         changes: &mut watch::Receiver<()>,
         runtime: &dyn Runtime,
         stop: &mut watch::Receiver<bool>,
-        done: impl Fn(&State) -> bool,
+        done: impl Fn(&State, &Running) -> bool,
         until: Option<Duration>,
     ) -> Result<bool, Unsettled> {
         loop {
@@ -315,8 +378,14 @@ impl Maintenance {
                 return Err(Unsettled::Stopping);
             }
             changes.borrow_and_update();
-            if done(&self.lock()) {
-                return Ok(true);
+            {
+                let state = self.lock();
+                if state
+                    .running(drain)
+                    .is_none_or(|running| done(&state, running))
+                {
+                    return Ok(true);
+                }
             }
             let left = until.map(|until| until.saturating_sub(runtime.now()));
             if left.is_some_and(|left| left.is_zero()) {
@@ -338,69 +407,60 @@ impl Maintenance {
     }
 
     /// Close each connection of the storage as at a stop, once. Return the
-    /// time of the close.
-    fn close(&self, now: Duration) -> Duration {
+    /// time of the close, or `None` when `drain` ended.
+    fn close(&self, drain: &Drain, now: Duration) -> Option<Duration> {
         let mut guard = self.lock();
         let state = &mut *guard;
-        let Mode::Draining(drain) = &mut state.mode else {
-            return now;
+        let running = match &mut state.mode {
+            Mode::Draining(running) if running.drain.number == drain.number => running,
+            _ => return None,
         };
-        if let Some(closed_at) = drain.closed_at {
-            return closed_at;
+        if running.closed_at.is_some() {
+            return running.closed_at;
         }
-        drain.closed_at = Some(now);
-        drain.connections_closed = state.sessions.len();
+        running.closed_at = Some(now);
+        running.connections_closed = state.sessions.len();
         for stopping in state.sessions.values() {
             stopping.close();
         }
-        now
+        Some(now)
     }
 
-    /// Drop the task of each connection that is left.
-    fn drop_tasks(&self) {
-        for stopping in self.lock().sessions.values() {
-            stopping.drop_task();
+    /// Drop the task of each connection that is left, while `drain` runs.
+    fn drop_tasks(&self, drain: &Drain) {
+        let state = self.lock();
+        if state.running(drain).is_some() {
+            for stopping in state.sessions.values() {
+                stopping.drop_task();
+            }
         }
     }
 
-    /// Mark the storage as drained, with the last tid `last_tid` of its
-    /// store. Return its report. The first report stays.
-    fn drained(&self, last_tid: Tid) -> Report {
+    /// Mark the storage as drained by `drain`, with the last tid `last_tid`
+    /// of its store. Return the report. When `drain` ended, change nothing
+    /// and return its first report.
+    fn drained(&self, drain: &Drain, last_tid: Tid) -> Result<Report, Unsettled> {
         let mut state = self.lock();
-        let report = match &state.mode {
-            Mode::Drained(report) => return report.clone(),
-            Mode::Draining(drain) => Report {
-                connections_closed: drain.connections_closed,
-                transactions_finished: drain.transactions_finished,
-                transactions_aborted: drain.transactions_aborted,
-                last_tid,
-            },
-            Mode::Serving => Report {
-                connections_closed: 0,
-                transactions_finished: 0,
-                transactions_aborted: 0,
-                last_tid,
-            },
+        let Some(running) = state.running(drain) else {
+            return drain.outcome();
         };
-        state.mode = Mode::Drained(report.clone());
+        let report = Report {
+            connections_closed: running.connections_closed,
+            transactions_finished: running.transactions_finished,
+            transactions_aborted: running.transactions_aborted,
+            last_tid,
+        };
+        let report = drain.report.get_or_init(|| report).clone();
+        state.mode = Mode::Drained(drain.clone(), report.clone());
         drop(state);
         self.notify();
-        report
+        Ok(report)
     }
 }
 
 impl Default for Maintenance {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Return the time of the close of the connections of the drain that
-/// runs, or `None`.
-fn closed_at(state: &State) -> Option<Duration> {
-    match &state.mode {
-        Mode::Draining(drain) => drain.closed_at,
-        _ => None,
     }
 }
 
@@ -479,11 +539,11 @@ impl Drop for Mark {
         if self.voted {
             state.voted -= 1;
         }
-        if let Mode::Draining(drain) = &mut state.mode {
+        if let Mode::Draining(running) = &mut state.mode {
             if self.committed {
-                drain.transactions_finished += 1;
+                running.transactions_finished += 1;
             } else {
-                drain.transactions_aborted += 1;
+                running.transactions_aborted += 1;
             }
         }
         drop(state);
@@ -493,8 +553,15 @@ impl Drop for Mark {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::num::NonZeroUsize;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
-    use crate::runtime::Tokio;
+    use crate::protocol::testing::{Fresh, fresh_dir};
+    use crate::runtime::{BoxFuture, Tokio};
 
     #[test]
     fn a_drain_refuses_new_connections_and_new_transactions_and_lets_a_voted_one_finish() {
@@ -505,10 +572,8 @@ mod tests {
         assert!(voted.vote());
         let mut late = maintenance.begin().unwrap();
 
-        assert_eq!(
-            maintenance.enter(Duration::ZERO, Duration::from_secs(5)),
-            None
-        );
+        let drain = maintenance.enter(Duration::ZERO, Duration::from_secs(5));
+        assert_eq!(drain.report(), None);
         assert_eq!(maintenance.phase(), Phase::Draining);
         assert!(maintenance.join(&stopping.connection()).is_none());
         assert!(maintenance.begin().is_none());
@@ -522,7 +587,7 @@ mod tests {
         drop(voted);
         drop(late);
         drop(joined);
-        let report = maintenance.drained(Tid(7));
+        let report = maintenance.drained(&drain, Tid(7)).unwrap();
         assert_eq!(
             report,
             Report {
@@ -534,7 +599,7 @@ mod tests {
         );
         // A second drain gives the same report.
         assert_eq!(
-            maintenance.enter(Duration::ZERO, Duration::ZERO),
+            maintenance.enter(Duration::ZERO, Duration::ZERO).report(),
             Some(report.clone())
         );
         assert!(maintenance.join(&stopping.connection()).is_none());
@@ -545,14 +610,15 @@ mod tests {
         assert_eq!(maintenance.resume(), Ok(()));
     }
 
-    /// Run `settle` of `maintenance` to its end on a new store, with the
-    /// stop signal of the server set when `stopped` is true.
+    /// Run `settle` of `drain` of `maintenance` to its end on a new store,
+    /// with the stop signal of the server set when `stopped` is true.
     fn settle_on_new_store(
         maintenance: &Maintenance,
+        drain: &Drain,
         name: &str,
         stopped: bool,
     ) -> Result<Report, Unsettled> {
-        let dir = crate::protocol::testing::fresh_dir(name);
+        let dir = fresh_dir(name);
         let store = Arc::new(Store::open(&dir).unwrap());
         let weak = Arc::downgrade(&store);
         let pool = Pool::new(std::num::NonZeroUsize::MIN);
@@ -561,7 +627,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(maintenance.settle(&weak, &pool, &Tokio, &mut stop))
+        runtime.block_on(maintenance.settle(drain, &weak, &pool, &Tokio, &mut stop))
     }
 
     #[test]
@@ -571,16 +637,14 @@ mod tests {
         let joined = maintenance.join(&stopping.connection()).unwrap();
         let mut voted = maintenance.begin().unwrap();
         assert!(voted.vote());
-        assert_eq!(
-            maintenance.enter(Tokio.now(), Duration::from_secs(60)),
-            None
-        );
+        let drain = maintenance.enter(Tokio.now(), Duration::from_secs(60));
+        assert_eq!(drain.report(), None);
         // The stop comes before the drain checks its first wait. The stop
         // of the server aborts the voted transaction and ends the
         // connection, so each wait of the drain is over already.
         drop(voted);
         drop(joined);
-        let settled = settle_on_new_store(&maintenance, "stop-before-wait", true);
+        let settled = settle_on_new_store(&maintenance, &drain, "stop-before-wait", true);
         assert_eq!(settled, Err(Unsettled::Stopping));
         assert_eq!(maintenance.phase(), Phase::Draining);
     }
@@ -588,9 +652,9 @@ mod tests {
     #[test]
     fn a_drain_that_ended_before_the_stop_keeps_its_report() {
         let maintenance = Maintenance::new();
-        maintenance.enter(Duration::ZERO, Duration::ZERO);
-        let report = maintenance.drained(Tid(7));
-        let settled = settle_on_new_store(&maintenance, "drained-then-stop", true);
+        let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
+        let report = maintenance.drained(&drain, Tid(7)).unwrap();
+        let settled = settle_on_new_store(&maintenance, &drain, "drained-then-stop", true);
         assert_eq!(settled, Ok(report));
     }
 
@@ -604,14 +668,197 @@ mod tests {
             maintenance.join(&two).unwrap(),
         ];
         assert!(!one.is_set() && !two.is_set());
-        maintenance.enter(Duration::ZERO, Duration::ZERO);
-        let closed_at = maintenance.close(Duration::from_secs(3));
-        assert_eq!(closed_at, Duration::from_secs(3));
+        let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
+        let closed_at = maintenance.close(&drain, Duration::from_secs(3));
+        assert_eq!(closed_at, Some(Duration::from_secs(3)));
         assert!(one.is_set() && two.is_set());
         // A second close keeps the time and the count of the first.
-        assert_eq!(maintenance.close(Duration::from_secs(9)), closed_at);
-        assert_eq!(maintenance.drained(Tid(1)).connections_closed, 2);
+        assert_eq!(maintenance.close(&drain, Duration::from_secs(9)), closed_at);
+        let report = maintenance.drained(&drain, Tid(1)).unwrap();
+        assert_eq!(report.connections_closed, 2);
         // The signal of the server does not stop.
         assert!(!stopping.is_set());
+    }
+
+    /// A simulated runtime. Its time moves, and the work of its threads
+    /// runs, only when the test says so.
+    struct Held {
+        now: watch::Sender<Duration>,
+        work: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Held {
+        fn new() -> Self {
+            Self {
+                now: watch::Sender::new(Duration::ZERO),
+                work: Mutex::default(),
+            }
+        }
+
+        fn advance(&self, by: Duration) {
+            self.now.send_modify(|now| *now += by);
+        }
+
+        /// Run the work that waits the longest. Panic when none waits.
+        fn run_work(&self) {
+            let work = self.work.lock().unwrap().pop_front();
+            work.expect("no work waits for a thread")();
+        }
+    }
+
+    impl Runtime for Held {
+        fn spawn(&self, _task: BoxFuture<()>) {
+            unreachable!("a drain starts no task");
+        }
+
+        fn spawn_blocking(&self, work: Box<dyn FnOnce() + Send>) {
+            self.work.lock().unwrap().push_back(work);
+        }
+
+        fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+            let until = self.now() + duration;
+            let mut time = self.now.subscribe();
+            Box::pin(async move {
+                if time.wait_for(|now| *now >= until).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })
+        }
+
+        fn now(&self) -> Duration {
+            *self.now.borrow()
+        }
+    }
+
+    /// Run `future` until it waits.
+    fn poll<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A storage on a new store, whose drains run on a `Held` runtime.
+    struct Drainable {
+        maintenance: Arc<Maintenance>,
+        runtime: Held,
+        store: Arc<Store>,
+        /// Two threads, so two calls can check the store at once.
+        pool: Pool,
+        stop: watch::Sender<bool>,
+        _dir: Fresh,
+    }
+
+    impl Drainable {
+        fn new(name: &str) -> Self {
+            let dir = fresh_dir(name);
+            Self {
+                maintenance: Arc::new(Maintenance::new()),
+                runtime: Held::new(),
+                store: Arc::new(Store::open(&dir).unwrap()),
+                pool: Pool::new(NonZeroUsize::new(2).unwrap()),
+                stop: watch::Sender::new(false),
+                _dir: dir,
+            }
+        }
+
+        /// Ask for a drain, and run it, as `POST /admin/drain` does.
+        fn drain(&self) -> impl Future<Output = Result<Report, Unsettled>> {
+            let timeout = Duration::from_secs(60);
+            let drain = self.maintenance.enter(self.runtime.now(), timeout);
+            async move {
+                let store = Arc::downgrade(&self.store);
+                let mut stop = self.stop.subscribe();
+                self.maintenance
+                    .settle(&drain, &store, &self.pool, &self.runtime, &mut stop)
+                    .await
+            }
+        }
+    }
+
+    #[test]
+    fn a_drain_that_checks_the_store_after_a_resume_leaves_the_storage_serving() {
+        let storage = Drainable::new("resume-during-check");
+        let mut first = pin!(storage.drain());
+        let mut second = pin!(storage.drain());
+        // Each call waits for its check of the store.
+        assert!(poll(&mut first).is_pending());
+        assert!(poll(&mut second).is_pending());
+        storage.runtime.run_work();
+        let Poll::Ready(Ok(report)) = poll(&mut first) else {
+            panic!("the first call gives no report");
+        };
+        assert_eq!(storage.maintenance.resume(), Ok(()));
+
+        storage.runtime.run_work();
+        let settled = poll(&mut second);
+        assert_eq!(storage.maintenance.phase(), Phase::Serving);
+        assert_eq!(settled, Poll::Ready(Ok(report)));
+    }
+
+    #[test]
+    fn a_drain_that_comes_to_its_close_after_a_resume_drops_no_new_connection() {
+        let storage = Drainable::new("resume-before-close");
+        let (_stop, stopping) = Stopping::new();
+        let mut voted = storage.maintenance.begin().unwrap();
+        assert!(voted.vote());
+        let mut first = pin!(storage.drain());
+        let mut second = pin!(storage.drain());
+        // Each call waits for the end of the voted transaction.
+        assert!(poll(&mut first).is_pending());
+        assert!(poll(&mut second).is_pending());
+        voted.commit();
+        drop(voted);
+        assert!(poll(&mut first).is_pending());
+        storage.runtime.run_work();
+        let Poll::Ready(Ok(report)) = poll(&mut first) else {
+            panic!("the first call gives no report");
+        };
+        assert_eq!(report.transactions_finished, 1);
+        assert_eq!(storage.maintenance.resume(), Ok(()));
+        let connection = stopping.connection();
+        let _joined = storage.maintenance.join(&connection).unwrap();
+
+        let mut settled = poll(&mut second);
+        if settled.is_pending() {
+            // The call waits for the new connection. Give it all the time
+            // that a connection has after a close.
+            storage.runtime.advance(GRACE);
+            settled = poll(&mut second);
+        }
+        assert!(!connection.is_set(), "the drain dropped a new connection");
+        assert_eq!(storage.maintenance.phase(), Phase::Serving);
+        assert_eq!(settled, Poll::Ready(Ok(report)));
+    }
+
+    #[test]
+    fn a_drain_that_ended_does_not_end_a_later_drain() {
+        let storage = Drainable::new("later-drain");
+        let (_stop, stopping) = Stopping::new();
+        let mut first = pin!(storage.drain());
+        let mut second = pin!(storage.drain());
+        assert!(poll(&mut first).is_pending());
+        assert!(poll(&mut second).is_pending());
+        storage.runtime.run_work();
+        let Poll::Ready(Ok(report)) = poll(&mut first) else {
+            panic!("the first call gives no report");
+        };
+        assert_eq!(storage.maintenance.resume(), Ok(()));
+        let connection = stopping.connection();
+        let joined = storage.maintenance.join(&connection).unwrap();
+        let mut later = pin!(storage.drain());
+        assert!(poll(&mut later).is_pending());
+
+        // The later drain still waits for the end of its connection.
+        storage.runtime.run_work();
+        let settled = poll(&mut second);
+        assert_eq!(storage.maintenance.phase(), Phase::Draining);
+        assert_eq!(settled, Poll::Ready(Ok(report)));
+        drop(joined);
+        assert!(poll(&mut later).is_pending());
+        storage.runtime.run_work();
+        let Poll::Ready(Ok(report)) = poll(&mut later) else {
+            panic!("the later drain gives no report");
+        };
+        assert_eq!(report.connections_closed, 1);
     }
 }

@@ -283,7 +283,8 @@ impl ServeOptions {
     /// ZEO. Listen on a free port of 127.0.0.1, with frames of at most
     /// [`DEFAULT_MAX_FRAME_SIZE`] bytes. The invalidation queue covers
     /// 100,000 transactions, and 1,000 invalidations can wait for one
-    /// client. A stop takes at most [`DEFAULT_SHUTDOWN_TIMEOUT`]. A
+    /// client. A stop waits at most [`DEFAULT_SHUTDOWN_TIMEOUT`] for the
+    /// calls and the connections, then closes the stores. A
     /// connection that sends no frame for [`DEFAULT_IDLE_TIMEOUT`], while
     /// no call of the connection runs, closes.
     /// The calls that read run on as many threads as the machine has
@@ -532,7 +533,8 @@ impl ServeOptions {
         self
     }
 
-    /// Let a stop of the server take at most `timeout`. A stop first waits
+    /// Let a stop of the server wait at most `timeout` for the calls and
+    /// the connections. The stores close after it. A stop first waits
     /// for each connection to end by itself. At the end of the timeout less
     /// 1 second, or less half the timeout when that is shorter, it drops
     /// the connections that remain. Then it waits for their sessions until

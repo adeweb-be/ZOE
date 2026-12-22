@@ -18,9 +18,10 @@ User=zoe
 Group=zoe
 ExecStart=/usr/local/bin/zoe serve --config /etc/zoe/zoe.toml
 # On SIGTERM, zoe serve completes the tpc_finish calls that it received,
-# aborts the other transactions, closes the stores and exits with 0. The
-# stop takes at most shutdown-timeout (30 seconds by default). Give systemd
-# a longer timeout. Else it sends SIGKILL before the stores close.
+# aborts the other transactions, closes the stores and exits with 0. It
+# waits at most shutdown-timeout (30 seconds by default) for the calls and
+# the connections. The stores close after it. Give systemd a longer
+# timeout. Else it sends SIGKILL before the stores close.
 KillSignal=SIGTERM
 TimeoutStopSec=45
 Restart=on-failure
