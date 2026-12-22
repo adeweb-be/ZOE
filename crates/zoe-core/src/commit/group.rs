@@ -191,6 +191,7 @@ impl GroupCommit {
                 drop(queue);
                 let mut lead = Lead {
                     group: self,
+                    store,
                     tickets: batch.iter().map(|(ticket, _)| *ticket).collect(),
                     commits: batch
                         .iter()
@@ -229,9 +230,12 @@ impl GroupCommit {
 /// ends the lead and wakes the waiting finishes. After a panic of the
 /// leader, the outcome of each member is unknown. The drop then also ends
 /// each commit in flight of the batch, because the finish of the leader
-/// unwinds and does not end its own commit.
+/// unwinds and does not end its own commit. And it halts the store: the
+/// batch can be durable, and no skin knows its tids. So no later commit
+/// names a commit that nobody publishes.
 struct Lead<'a> {
     group: &'a GroupCommit,
+    store: &'a Store,
     tickets: Vec<u64>,
     /// The commits in flight of the members.
     commits: Vec<Arc<InFlight>>,
@@ -242,6 +246,9 @@ impl Drop for Lead<'_> {
     fn drop(&mut self) {
         let outcomes = self.outcomes.take();
         let panicked = outcomes.is_none();
+        if panicked {
+            *self.store.lock_sequencer() = None;
+        }
         let mut queue = self.group.lock();
         match outcomes {
             Some(outcomes) => queue
@@ -1549,6 +1556,68 @@ pub(super) mod tests {
             assert_eq!(*conflict, oid);
             assert_eq!(record.tid, store.last_transaction());
         });
+    }
+
+    #[test]
+    fn a_panic_of_the_leader_after_its_write_halts_the_store() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let [first, second] = [(); 2].map(|()| store.new_oid().unwrap());
+        store.set_observer(Arc::new(Panics));
+        let leader = voted(&store, first, b"first");
+        thread::scope(|scope| {
+            assert!(scope.spawn(move || leader.finish()).join().is_err());
+        });
+        // The batch is visible, but its finish gave no tid. So no later
+        // commit can wait for its publication.
+        assert_eq!(store.load(first).unwrap().0, b"first");
+        let later = voted(&store, second, b"second").finish();
+        assert!(matches!(later, Err(ZoeError::Halted)), "{later:?}");
+        assert!(store.locks.is_empty());
+    }
+
+    /// An observer that panics after the commit, when the transaction
+    /// releases its locks or ends.
+    struct PanicsAtTheEnd;
+
+    impl Observer for PanicsAtTheEnd {
+        fn long_locks(&self, _: u64) {
+            panic!("the observer fails");
+        }
+
+        fn slow_transaction(&self) {
+            panic!("the observer fails");
+        }
+    }
+
+    #[test]
+    fn a_panic_after_the_commit_does_not_hide_the_commit() {
+        let warn = Some(Duration::from_secs(1));
+        let long_locks = crate::store::Options {
+            lock_warn: warn,
+            ..crate::store::Options::default()
+        };
+        let slow_transaction = crate::store::Options {
+            transaction_warn: warn,
+            ..crate::store::Options::default()
+        };
+        for options in [long_locks, slow_transaction] {
+            let (store, clock) = crate::testing::open_with_clock(options);
+            let oids = [(); 3].map(|()| store.new_oid().unwrap());
+            let first = voted(&store, oids[0], b"first").finish().unwrap();
+            store.set_observer(Arc::new(PanicsAtTheEnd));
+            let second = voted(&store, oids[1], b"second");
+            clock.advance(Duration::from_secs(2));
+            let second = second.finish_after().unwrap();
+            assert_eq!(second.previous, first);
+            assert_eq!(
+                store.load(oids[1]).unwrap(),
+                (b"second".to_vec(), second.tid)
+            );
+            assert!(store.locks.is_empty());
+            // The next commit names this one.
+            let third = voted(&store, oids[2], b"third").finish_after().unwrap();
+            assert_eq!(third.previous, second.tid);
+        }
     }
 
     /// Return a cancel that ends each wait at once: a request that must

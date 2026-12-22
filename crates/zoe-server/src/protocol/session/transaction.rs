@@ -130,7 +130,8 @@ pub(crate) struct Transaction {
     pub(super) session: Arc<Session>,
     pub(super) open: Option<Open>,
     /// The commit of the `tpc_finish` that runs, with its reply. `call`
-    /// publishes it after it counts the call.
+    /// publishes it after it counts the call. After a panic between the
+    /// commit and `call`, the drop publishes it.
     pub(super) committed: Option<(Finished, Option<Vec<u8>>)>,
     /// The early write-intent locks of the session (ADR 0045), from its
     /// first `lock_intent`. The next `tpc_begin` adopts them.
@@ -913,6 +914,8 @@ impl Transaction {
         let classes = of_get.then(|| classes_of(&txn));
         // The core returns only after the commit is durable.
         let finished = txn.finish_after()?;
+        // From here on, each path publishes the commit, a panic too.
+        self.committed = Some((finished, None));
         if let Some(mut mark) = mark {
             mark.commit();
         }
@@ -1060,7 +1063,12 @@ impl Transaction {
 impl Drop for Transaction {
     /// A transaction that is still open at the end of a connection counts
     /// as an abort, as in ZEO. The drop of the core transaction aborts it.
+    /// A commit that a panic left without its publication gets it here,
+    /// because each later commit waits for it.
     fn drop(&mut self) {
+        if let Some((finished, _)) = self.committed.take() {
+            drop(self.session.publication(finished, None));
+        }
         if let Some(open) = &self.open {
             if open.listed > 0 {
                 Stats::add(&self.session.storage.metrics.conflicts_raised);

@@ -2,6 +2,7 @@
 //! `abort` and a drop release its locks.
 
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -55,7 +56,24 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// Each commit names the commit before it, so a skin can run its
     /// post-commit work in commit order, without a lock across the
     /// commits.
-    pub fn finish_after(mut self) -> Result<Finished> {
+    ///
+    /// A step after the commit that panics, such as a call of the observer,
+    /// does not hide the commit: the call returns it, and the panic goes to
+    /// the panic hook only. So the skin always runs the work that the later
+    /// commits wait for. A panic before the outcome of the commit unwinds.
+    pub fn finish_after(self) -> Result<Finished> {
+        let mut committed = None;
+        let ended = catch_unwind(AssertUnwindSafe(|| self.commit(&mut committed)));
+        ended.unwrap_or_else(|panic| match committed {
+            Some(finished) => Ok(finished),
+            None => resume_unwind(panic),
+        })
+    }
+
+    /// Commit the transaction, then release what it holds, for
+    /// `finish_after`. Put the commit into `committed` before any step after
+    /// it.
+    fn commit(mut self, committed: &mut Option<Finished>) -> Result<Finished> {
         if !self.voted() {
             return Err(ZoeError::Protocol("finish before vote"));
         }
@@ -97,6 +115,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
             }
         });
         let (member, finished) = store.group.finish(store, member, queued);
+        if let Ok(finished) = &finished {
+            *committed = Some(*finished);
+            self.committed = Some(finished.tid);
+        }
         // The transaction takes its staged records and its blobs back, so
         // `Drop` removes its spill file and its unplaced blob files.
         if let Some(member) = member {
@@ -141,9 +163,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         if !own.is_empty() {
             store.log_released(&own);
         }
-        let finished = finished?;
-        self.committed = Some(finished.tid);
-        Ok(finished)
+        finished
     }
 
     /// Return the commit in flight of a finish that starts and the
