@@ -143,9 +143,9 @@ fn tool_error(error: zoe_convert::Error) -> Error {
 /// JSON of `Verification::to_json`, with the ids in ZODB form and at most
 /// `FINDING_LIMIT` findings of each kind.
 ///
-/// A store with blob records whose blob directory has no layout file
-/// fails with `Tool` and the text of `zoe verify`, before the check: that
-/// directory is not the one of the store.
+/// A store with blob records whose blob directory has no layout file, or
+/// is the one of another store, fails with `Tool` before the check. The
+/// text is the one of `zoe verify`.
 ///
 /// `progress` gets the transaction rows while the check reads them, then
 /// the records. When it gives `Break`, the check stops with `Stopped`.

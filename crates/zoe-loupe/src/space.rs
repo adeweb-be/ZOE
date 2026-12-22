@@ -364,6 +364,9 @@ pub(crate) fn blob_size(store: &Store, oid: Oid, tid: Tid) -> Result<Option<u64>
 /// owner is the index there. Each other object takes the owner of the
 /// object that the walk reached it from first. `read` runs after each
 /// object that the walk reads, and its error stops the walk.
+///
+/// The walk holds the set of the oids that it reached. So its memory grows
+/// with the number of objects.
 fn walk(
     view: &Snapshot<'_>,
     start: Oid,

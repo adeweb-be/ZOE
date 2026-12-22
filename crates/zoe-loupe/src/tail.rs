@@ -15,11 +15,11 @@
 //! order. It keeps the tid of the last commit that it holds. A pause
 //! closes the stream, and the resume connects again after that tid at
 //! once. So does the tail after a lost stream: the end of the stream, a
-//! read that fails, or no byte for 60 seconds, as at a restart of the
-//! server. It waits 500 ms before such a connect. It doubles the wait
-//! after each stream or connect that gives no commit, up to 10 seconds,
-//! and a commit sets it back to 500 ms. A commit comes once: the tail drops
-//! a message whose tid is not after its last tid.
+//! read that fails, a line that does not read, or no byte for 60 seconds,
+//! as at a restart of the server. It waits 500 ms before such a connect. It
+//! doubles the wait after each stream or connect that gives no commit, up
+//! to 10 seconds, and a commit sets it back to 500 ms. A commit comes once:
+//! the tail drops a message whose tid is not after its last tid.
 //!
 //! The tail connects to each address of the admin address in turn, until
 //! one takes the connect. A pause or a stop closes the stream from the
@@ -31,7 +31,7 @@
 //! the feed from `0x00` and drops each message up to its last tid, so it
 //! still shows each commit after it that the store holds. After a pause or
 //! a lost stream during that replay, the next stream starts after the last
-//! message of the replay, not at `0x00` again. A reply 400, 403 or 404
+//! message of the replay, not at `0x00` again. A reply 400, 403, 404 or 405
 //! stops the tail with the error, and a resume tries again.
 //!
 //! The tail also counts the writes on GET of its commits, as the report of
@@ -387,7 +387,7 @@ enum Outcome {
     /// The connect failed, or the server refused it for a time, as with
     /// 503. The tail tries again after a wait.
     Again(String),
-    /// The server refused the request for good, as with 400, 403 or 404.
+    /// The server refused the request for good: 400, 403, 404 or 405.
     Refused(String),
 }
 
