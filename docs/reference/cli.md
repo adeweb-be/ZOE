@@ -400,7 +400,7 @@ Columns:
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
-| `--parquet FILE` | `ZOE_PARQUET` | necessary | The Parquet file to write. The command replaces a file that exists, and removes the file when the export fails. |
+| `--parquet FILE` | `ZOE_PARQUET` | necessary | The Parquet file to write. The command replaces a file that exists, and removes the file when the export fails. A path in the directory of the store or in its blob directory, also through a symbolic link, fails the command with 1 before it writes. The command has no option for the blob directory, so it does not know a blob directory in another place. |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
 | `--class CLASS` | `ZOE_CLASS` | necessary | The class of the records, as `module.name`. |
 | `--attribute NAME...` | `ZOE_ATTRIBUTE` | necessary | The attributes, one column each: several names after one option, the option several times, or names separated by commas. An empty name, a name that comes twice, and the names `oid` and `tid` are usage errors. |
