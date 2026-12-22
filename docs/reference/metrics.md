@@ -137,6 +137,8 @@ Some lines that an operator looks for:
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |
+| WARN | `a sweep step dropped a consumer of the outbox: it fell behind by more than outbox-max-age`, once for each consumer | `storage`, `topic` (empty for a named consumer of the feed), `consumer` |
+| WARN | `a subscribe made a dropped consumer of the outbox live again` | `storage`, `topic`, `consumer` |
 | INFO | `the storage drains` | `storage`, `timeout_s` |
 | INFO | `the storage is drained` | `storage`, `connections_closed`, `transactions_finished`, `transactions_aborted`, `last_tid` |
 | WARN | `the drain cannot check the store:` and the error | `storage` |

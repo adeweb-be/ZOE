@@ -284,7 +284,7 @@ Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` put
 - `zoe admin resume` lets the storage serve again. It fails with 1 while a drain of the storage runs (`conflict`).
 - [Server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
-- `zoe admin subscribe --consumer NAME` creates a named consumer of the feed of a storage, at the last published tid or after `--after`, and prints its position. A live consumer keeps its position, and a dropped one becomes live again at the last published tid (ADR 0064, section 5).
+- `zoe admin subscribe --consumer NAME` creates a named consumer of the feed of a storage, at the last published tid or after `--after`, and prints its position. A live consumer keeps its position, and a dropped one becomes live again at the position that a new one gets (ADR 0064, section 5).
 - `zoe admin acknowledge --consumer NAME --tid TID` moves the position of the consumer to `TID`, never back, and prints it. `zoe admin unsubscribe --consumer NAME` removes the consumer.
 - `zoe admin consumers` lists each consumer of the outbox of a storage, the named consumers of the feed and the consumers of each topic, with their positions, their states and how far behind they are.
 
@@ -308,7 +308,7 @@ zoe admin locks --admin 127.0.0.1:8101 --storage-name 1
 | `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage; `1` for the calls of the consumers, `clients` and `locks` | The storage name, as a client gives it to `register`. Without it, a drain and a resume act on every storage of the server, and the calls of the consumers, `zoe admin clients` and `zoe admin locks` act on the storage `1`, the store of `zoe serve --path`. |
 | `--timeout SECONDS` | `ZOE_TIMEOUT` | the `--shutdown-timeout` of the server | `zoe admin drain` only: the time that the transactions whose vote passed have to finish. Then they abort. |
 | `--consumer NAME` | `ZOE_CONSUMER` | necessary | `subscribe`, `acknowledge` and `unsubscribe` only: the name of the named consumer of the feed. |
-| `--after TID` | `ZOE_AFTER` | the last published tid | `zoe admin subscribe` only: the position of a new consumer, in ZODB form. `0x00` gives every transaction that the store holds. |
+| `--after TID` | `ZOE_AFTER` | the last published tid | `zoe admin subscribe` only: the position of a new or a dropped consumer, in ZODB form. `0x00` gives every transaction that the store holds. |
 | `--tid TID` | `ZOE_TID` | necessary | `zoe admin acknowledge` only: the tid of the last transaction that the consumer handled. |
 
 ## `zoe verify`
