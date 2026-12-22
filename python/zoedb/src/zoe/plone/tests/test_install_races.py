@@ -323,7 +323,7 @@ class TestCatalog(unittest.TestCase):
         def stock(self, query, sort_index=None, reverse=False, limit=None, merge=True):
             return result
 
-        def native(catalog_, query, sort_index, reverse, limit, merge):
+        def native(catalog_, query, sort_index, reverse, limit, merge, vector=None):
             catalog.uninstall()
             return object(), None, {}
 
