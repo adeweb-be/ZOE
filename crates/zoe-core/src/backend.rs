@@ -188,9 +188,12 @@ pub trait Backend: Send + Sync {
         None
     }
 
-    /// Open a write transaction of the tables. A pack batch, `sync`, a
-    /// sequence reservation, a sweep step and a restore of durable rows
-    /// open one.
+    /// Open a write transaction of the tables. These use it: a direct
+    /// batch, a pack batch, a batch of a revert, a write of the close of
+    /// the retention windows, a sequence reservation, a sweep step, a write
+    /// of a consumer of the outbox, and a restore of durable rows, of marks,
+    /// of the end of a sequence or of the pack watermark. `sync`, a slice of
+    /// the fold, and a write of derivations or of vectors do not use it.
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>>;
 
     /// Return the write of the commit batch that `plan` describes. The
