@@ -24,8 +24,8 @@ mod catalog;
 mod common;
 
 use catalog::{
-    Hold, QUERY as DECLARED, TYPES, add_item, answer, get, kv_delete, kv_set, map, of_type,
-    options, plan_of as plan, query, rids_of_type, s,
+    Hold, QUERY as DECLARED, TYPES, add_item, answer, get, kv_delete, kv_set, map, options,
+    plan_of as plan, query, rids_of_type, s,
 };
 use common::admin::{metrics, sample};
 use common::{Conn, Value, fresh_dir, open_store, p64, u64_of};
@@ -86,6 +86,11 @@ fn prepare(path: &Path, catalogs: &mut [&mut Catalog]) -> u64 {
         keys.push(catalog.model.key());
     }
     testing::commit(&store, &records, &keys, &[]).unwrap()
+}
+
+/// The plan `portal_type == kind`.
+fn of_type(kind: &str) -> Value {
+    plan(catalog::of_type(kind))
 }
 
 /// Connect to `addr` and register with the storage `name`, declaring
