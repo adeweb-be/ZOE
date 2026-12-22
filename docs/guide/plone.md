@@ -280,6 +280,17 @@ The registration then stays at each start. A site inside a folder without a regi
 
 The delete of a site removes its registration. When an instance without the backend `catalog` deletes the site, the registration stays until the first start after a pack with garbage collection.
 
+### A site that does not load
+
+An error of the store can hide a site: a record that does not load, of an object at the top of the Zope root, of the catalog or of a container on the path to the site, or a mount point whose database gives no object. The other sites work. The logger `zoe.plone.sites` names what the search does not reach, once, at the level WARNING. Repair the store, or bring the database back (see [Verify a store](verify-repair.md#verify-a-store)). Until then:
+
+- `catalog` keeps the registration of the site, and registers the other sites. A site without a registration gets it at a later start.
+- `indexing` applies the queues of the other sites. A later look for the sites finds the site.
+- `security` puts the index into the other catalogs. The site gets the index at a later start.
+- `reindex` keeps the paths of the marker, and keeps each oid that is in no site that loads, because the object can be in the hidden site. The thread tries these oids again. It removes the oid of an object without a UID, which no catalog can hold.
+
+A registration whose catalog has no record in the store hides nothing: the site is gone, and the next start of an instance with `catalog` removes the registration. But `reindex` takes a site that it knows, and whose catalog has no record, as hidden.
+
 ### The vectors and `@search`
 
 With the text index in place, a site can also search by meaning: the store cuts the texts of `SearchableText` into passages, embeds them with the provider of the store, and `@search` of plone.restapi ranks by the vectors, or fuses them with the text search. It needs everything that the text index needs, a `ZoeTextIndex` for `SearchableText` (the profile `zoe.plone:text`), a store that is not encrypted, and a provider in the stanza of the store: `embed-provider`, with `embed-model` (see [Install](install.md)). Without a provider, the store embeds nothing, and the modes `vector` and `hybrid` cannot answer.
