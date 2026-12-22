@@ -33,7 +33,7 @@ use crate::edit::{self, Edit};
 use crate::ids::{deserialize_oid, deserialize_tid, serialize_oid, serialize_tid};
 use crate::inbound::ReverseIndex;
 use crate::reindex::ReindexQueue;
-use crate::snapshot::{Snapshot, strong_references};
+use crate::snapshot::{Snapshot, bounded_references};
 use crate::source::Source;
 use crate::write::{
     BLOB_CLASS, Editor, check_commit, current_record, is_blob, read_locks, read_queue,
@@ -686,7 +686,7 @@ impl<'e> Work<'e> {
         let mut queue = VecDeque::new();
         for &oid in &self.deletes {
             let record = self.read_deleted(oid)?;
-            queue.extend(strong_references(&record).unwrap_or_default());
+            queue.extend(bounded_references(&record).unwrap_or_default());
         }
         while let Some(candidate) = queue.pop_front() {
             if candidate == Oid(0)
@@ -704,7 +704,7 @@ impl<'e> Work<'e> {
             }
             self.serials.insert(candidate, serial);
             self.deletes.insert(candidate);
-            queue.extend(strong_references(&record).unwrap_or_default());
+            queue.extend(bounded_references(&record).unwrap_or_default());
         }
         Ok(())
     }
@@ -827,7 +827,7 @@ impl<'e> Work<'e> {
                     None => continue,
                 },
             };
-            let Ok(targets) = strong_references(&record) else {
+            let Ok(targets) = bounded_references(&record) else {
                 return Err(unknown());
             };
             for child in targets {
@@ -942,7 +942,7 @@ impl<'e> Work<'e> {
 
 /// Return the oids of the strong references of the record of `oid`.
 fn references(oid: Oid, record: &[u8]) -> Result<Vec<Oid>> {
-    strong_references(record).map_err(|reason| refused(format!("oid {}: {reason}", oid.repr())))
+    bounded_references(record).map_err(|reason| refused(format!("oid {}: {reason}", oid.repr())))
 }
 
 /// Return a new record of the class `module.name` with the state

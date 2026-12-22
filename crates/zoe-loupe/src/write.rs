@@ -67,7 +67,7 @@ use crate::diff::{self, Change};
 use crate::edit::{self, Edit, Field};
 use crate::ids::{serialize_oid, serialize_tid};
 use crate::reindex::{self, REINDEX_MARKER, REINDEX_NAMESPACE, ReindexQueue};
-use crate::snapshot::strong_references;
+use crate::snapshot::bounded_references;
 use crate::source::Source;
 use crate::undo::{UndoPreview, undo_description};
 use crate::{Error, Folder, Result, Server, path};
@@ -691,11 +691,7 @@ pub(crate) fn is_blob(record: &[u8]) -> bool {
 /// Return the oids of the strong references of `record`, or the refusal of
 /// zoe-pickle as text.
 fn references(record: &[u8]) -> std::result::Result<BTreeSet<Oid>, String> {
-    // `persistent_ids` runs only after `decode_record` accepts the record,
-    // so its own decode stays inside the default node budget. The tree of
-    // the first decode is dropped at once.
-    zoe_pickle::decode_record(record).map_err(|error| error.to_string())?;
-    Ok(strong_references(record)?.into_iter().collect())
+    Ok(bounded_references(record)?.into_iter().collect())
 }
 
 /// Return the number of bytes between the longest common start and the

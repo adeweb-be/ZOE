@@ -72,7 +72,7 @@ use std::path::Path;
 use zoe_core::{Oid, Tid, ZoeError};
 
 use crate::folder::Folder;
-use crate::snapshot::strong_references;
+use crate::snapshot::bounded_references;
 use crate::space::{Progress, Walk};
 use crate::{Error, Result};
 
@@ -379,13 +379,7 @@ fn parse(file: File) -> Option<ReverseIndex> {
 /// record or its references, return [`UNREADABLE`] alone: the index then
 /// holds the pair of `UNREADABLE` and the source.
 fn references(record: &[u8]) -> Vec<Oid> {
-    // `persistent_ids` runs only after `decode_record` accepts the record,
-    // so its own decode stays inside the default node budget. The tree of
-    // the first decode is dropped at once.
-    if zoe_pickle::decode_record(record).is_err() {
-        return vec![UNREADABLE];
-    }
-    strong_references(record).unwrap_or_else(|_| vec![UNREADABLE])
+    bounded_references(record).unwrap_or_else(|_| vec![UNREADABLE])
 }
 
 /// Call `progress` and turn a stop into the error `Stopped`.

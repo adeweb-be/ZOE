@@ -30,7 +30,7 @@ use zoe_core::{Oid, PackReport, Store, Tid, ZoeError};
 use zoe_pickle::decode_class_key;
 
 use crate::ids::{serialize_oid, serialize_oids, serialize_tid};
-use crate::snapshot::strong_references;
+use crate::snapshot::bounded_references;
 use crate::source::Source;
 use crate::{Error, Result, Snapshot};
 
@@ -393,13 +393,7 @@ fn walk(
 /// [`Object`](crate::Object) gives them: none when zoe-pickle refuses the
 /// record or its references.
 fn walk_references(record: &[u8]) -> Vec<Oid> {
-    // `persistent_ids` runs only after `decode_record` accepts the record,
-    // so its own decode stays inside the default node budget. The tree of
-    // the first decode is dropped at once.
-    if zoe_pickle::decode_record(record).is_err() {
-        return Vec::new();
-    }
-    strong_references(record).unwrap_or_default()
+    bounded_references(record).unwrap_or_default()
 }
 
 /// Return the size of the path `path` in the view `view`.
