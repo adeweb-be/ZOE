@@ -659,7 +659,10 @@ impl Call<'_> {
         Ok((self.ranked(&ranked)?, None))
     }
 
-    /// Answer a ranked plan of `search` or `similar`.
+    /// Answer a ranked plan of `search` or `similar`. In the modes `vector`
+    /// and `hybrid`, a row takes its first passage of the reply. A row
+    /// without one there takes `best_passage`, as each row in the mode
+    /// `bm25` does.
     fn ranked(&self, ranked: &Ranked<'_>) -> Result<Value, Fault> {
         let at = ranked.at;
         let k = usize::try_from(ranked.k).unwrap_or(0);

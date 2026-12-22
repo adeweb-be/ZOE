@@ -57,7 +57,7 @@ The user and the description of a transaction show at most 4 KiB of the record. 
 
 An edit writes to the store directly. It does not go through Plone: the catalog, the event handlers, the workflow and the `modified` date do not change. Use it to repair a value, not to edit content.
 
-When the instances of the site run the backend `reindex` of `zoe.plone` (see [Plone](plone.md#the-reindex-backend)), the store holds the marker of its reindex queue. Each commit of Loupe then puts each object that it writes in the queue, in the same transaction, and Plone reindexes the object in the catalog of its site within seconds. Without the backend, Loupe puts nothing in a queue, and you reindex by hand.
+When the instances of the site run the backend `reindex` of `zoe.plone` (see [Plone](plone.md#the-reindex-backend)), the store holds the marker of its reindex queue. Each commit of Loupe then puts each object that it writes in the queue, in the same transaction, and Plone reindexes the object in the catalog of its site within seconds. Without the backend, Loupe puts nothing in a queue, and you reindex by hand. After an edit that changes who can see an object, such as its local roles, also call `reindexObjectSecurity` on the object in Plone: the queue reindexes only the object itself, and the objects below it keep their old rights in the catalog.
 
 1. Check the box "Expert mode". The box is off each time that you open a folder or connect. A `read-only` connection and a classic ZEO server have no box.
 2. Open the object, and clear the field "As of": the editor works on the last transaction only. Open it by its path when you can, so that the commit dialog finds its catalog.

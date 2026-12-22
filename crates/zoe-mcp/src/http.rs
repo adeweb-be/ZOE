@@ -11,11 +11,11 @@
 //! role.
 //!
 //! With a principal and [`HttpSettings::answers_memory`] above 0, each
-//! storage with a catalog gets an answer cache in memory, and the sessions
-//! get its tools `answer_lookup` and `answer_store`. [`Http::follow`]
-//! starts the follower of each cache: it follows the watch of the last
-//! published tid of the storage and drops the entries that cite an object
-//! that a commit wrote, through the gate.
+//! storage with [`OpenStorage::catalogs`] gets an answer cache in memory,
+//! and the sessions get its tools `answer_lookup` and `answer_store`.
+//! [`Http::follow`] starts the follower of each cache: it follows the
+//! watch of the last published tid of the storage and drops the entries
+//! that cite an object that a commit wrote, through the gate.
 //!
 //! The tools, the prompts and the reads of the tail of all the sessions
 //! go through one gate: at most [`CALLS`](crate::CALLS) run at once, each
@@ -79,8 +79,9 @@ pub struct HttpSettings {
     /// The principal of every session, or `None` for the ops role.
     pub principal: Option<Principal>,
     /// The most bytes of the entries of each answer cache. With a
-    /// principal and a bound above 0, each storage with a catalog has a
-    /// cache, and the sessions get its tools. 0 turns the caches off.
+    /// principal and a bound above 0, each storage with
+    /// [`OpenStorage::catalogs`] has a cache, and the sessions get its
+    /// tools. 0 turns the caches off.
     pub answers_memory: usize,
 }
 

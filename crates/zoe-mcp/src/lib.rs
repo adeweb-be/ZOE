@@ -146,7 +146,9 @@ pub struct OpenStorage {
     pub name: String,
     /// The store. The tools hold it only while they read.
     pub store: Weak<Store>,
-    /// The catalog of the store for the content tools, or `None`.
+    /// The catalog of the store for the content tools, or `None`. `zoe
+    /// serve` gives it for each storage, also for one without a registered
+    /// catalog.
     pub catalogs: Option<Arc<dyn Catalogs>>,
 }
 

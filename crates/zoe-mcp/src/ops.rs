@@ -2,8 +2,9 @@
 //! `references`, `space`, `verify` and `explain_conflict`.
 //!
 //! Each tool gives its JSON as the structured content of the result, and
-//! as text too. Oids and tids are ZODB-form strings, as Loupe writes them:
-//! `0x00`.
+//! as text too. The structured content is a JSON object, so a list goes
+//! into an object. Oids and tids are ZODB-form strings, as Loupe writes
+//! them: `0x00`.
 //!
 //! - `object_get`, `history`, `diff`, `references` and `space` call
 //!   `zoe-loupe`. `object_get` gives the `Object` of Loupe. `history`,
@@ -23,15 +24,20 @@
 //! holds open. So a tool gives the same JSON on each for the same store
 //! and tid.
 //!
-//! Each list of a result has a limit, and the result gives its full
-//! count. No result holds a state or pickle bytes, except `object_get`
-//! and `diff`, which give Loupe's decoded state.
+//! The growth of `space`, the findings of `verify` and the objects of
+//! `explain_conflict` have a limit, and the result gives their full count.
+//! `history` gives the newest `HISTORY_LIMIT` revisions, without a count.
+//! The lists of `object_get`, `diff` and `references` are those of Loupe.
+//! No result holds pickle bytes. Only `object_get` and `diff` give a
+//! state, the decoded one of Loupe.
 //!
 //! A tool that fails gives a result with `isError` and a message. The
-//! session goes on. A lost connection to a server is such an error, and
-//! the next call connects again. Each tool runs on the blocking pool,
-//! because the reads of a source are synchronous, through the gate of the
-//! server: at most `CALLS` tools, prompts and reads of the tail at once.
+//! session goes on. Arguments that do not parse are such an error, because
+//! rmcp gives them as a result, and so is a panic in a tool. A lost
+//! connection to a server is such an error too, and the next call connects
+//! again. Each tool runs on the blocking pool, because the reads of a
+//! source are synchronous, through the gate of the server: at most `CALLS`
+//! tools, prompts and reads of the tail at once.
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -453,7 +459,8 @@ fn space_json(source: &dyn Source, args: &SpaceArgs) -> Result<Value, ToolError>
 
 /// Check `store` with `zoe_convert::verify`. A store with blob records
 /// whose blob directory has no layout file, or is the one of another store,
-/// is an error, as for `zoe verify`.
+/// is an error, as for `zoe verify`. The call names no known classes, so
+/// `unknown_classes` is empty.
 fn verify_json(store: &Store) -> Result<Value, ToolError> {
     store.check_blob_dir().map_err(|error| match error {
         ZoeError::MissingBlobDir { path } => {

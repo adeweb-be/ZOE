@@ -28,10 +28,15 @@
 //! inside `zoe serve`, with a bound above 0. A call of one of them in
 //! another session gets the error of an unknown tool.
 //!
-//! Over HTTP, the task also sends `ping` to the client once in each
-//! period of `Sessions::check`, and ends when the client does not answer
-//! within that period. rmcp ends a session after its keep-alive time
-//! without a message, but each notification is a message, and a
+//! rmcp answers the other errors of the protocol, and the session goes on
+//! after each: -32602 for an unknown tool, -32601 for a `tools/call`
+//! without params, -32600 for a message of the wrong shape. A line that is
+//! not JSON gets no reply.
+//!
+//! Over HTTP, the task of a subscription also sends `ping` to the client
+//! once in each period of `Sessions::check`, and ends when the client does
+//! not answer within that period. rmcp ends a session after its keep-alive
+//! time without a message, but each notification is a message, and a
 //! notification to a client that went away does not fail. So without the
 //! check, a session with a subscription never ends while commits come.
 

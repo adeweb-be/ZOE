@@ -8,7 +8,7 @@
 - Oids and tids are strings in ZODB form, such as `0x00` or `0x03f0b0c0d0e0f000`.
 - A path starts at `root["Application"]`, such as `/plone/folder/doc`.
 - Each tool gives its JSON as the structured content of the result, and as text.
-- Each list of a result has a limit, and the result gives the full count next to it. No result holds pickle bytes. Only `object_get` and `diff` give a decoded state.
+- The growth of `space`, the findings of `verify` and the objects of `explain_conflict` have a limit, and the result gives the full count next to them. `history` gives the newest 4,096 revisions, without a count. No result holds pickle bytes. Only `object_get` and `diff` give a decoded state.
 - An error of a tool is a result with `isError` and a message, and the session goes on.
 - With `zoe serve --mcp-listen` on a server with several storages, each tool and each prompt also takes the argument `storage`, which is necessary.
 
@@ -34,7 +34,7 @@ A principal is a set of tokens of `allowedRolesAndUsers`, as `_listAllowedRolesA
 
 ## The content tools
 
-The content tools read the catalog of a store as the principal of the session. Each plan starts with the clauses of the principal: its tokens on `allowedRolesAndUsers`, and `effectiveRange` at the time of the call unless it sees inactive content. The mirror runs them before the filters and the ranking, so a hidden row takes no part in the ranking. A row that waits in the indexing queue takes no part in it either, and `count` and `pending` leave it out. No result holds a score, or a path, a title, a column, a passage, a child, a count or a citation of a row that the principal does not see at the tid of the call, no longer sees at the last published tid, or whose path is at or below an operation of the indexing queue of the catalog. A path whose row the principal does not see gives the same error as a path with no row: `no document at PATH`.
+The content tools read the catalog of a store as the principal of the session. Each plan starts with the clauses of the principal: its tokens on `allowedRolesAndUsers`, and `effectiveRange` at the time of the call unless it sees inactive content. The mirror runs them before the filters and the ranking, so a hidden row takes no part in the ranking. A row that waits in the indexing queue takes no part in it either, and `count` and `pending` leave it out. No result holds a score, or a path, a title, a column, a passage, a child, a count or a citation of a row that the principal does not see at the tid of the call, no longer sees at the last published tid, or whose path is at or below an operation of the indexing queue of the catalog. A path whose row the principal does not see gives the same error as a path with no row: `no document at PATH`. The rights are those that the catalog holds. An edit in Loupe does not change the catalog: after an edit that takes a right away, the content tools give the row to the old principals until Plone reindexes the object (see [Loupe](../guide/loupe.md)).
 
 | Tool | Arguments | Result |
 | --- | --- | --- |

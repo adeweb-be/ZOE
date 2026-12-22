@@ -15,7 +15,8 @@
 //! The transactions come from `Source::commits`, so a folder and a server
 //! give the same JSON.
 //!
-//! Each list has a limit, and the JSON gives the full count next to it.
+//! Each list has a limit. The JSON gives the full count next to it, but for
+//! the transactions of a summary: `more` tells that the store has more.
 
 use std::collections::BTreeMap;
 
@@ -104,7 +105,10 @@ fn neighbours(revisions: &[Revision], tid: Tid, limit: usize) -> Neighbours {
 ///
 /// Loupe's history holds the newest [`HISTORY_LIMIT`] revisions only. When
 /// it does not reach the revision before `tid`, the object has
-/// `history_cut`, and a neighbour that is null is not known.
+/// `history_cut`, and a neighbour that is null is not known. Without
+/// `history_cut`, a null `before` means that the store holds no older
+/// revision: the transaction created the object, or a pack removed the
+/// revision before it.
 pub(crate) fn explain(source: &dyn Source, tid: Tid) -> Result<Value, ToolError> {
     let txn = transaction(source, tid)?;
     let mut objects = Vec::new();
