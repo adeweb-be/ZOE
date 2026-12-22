@@ -38,10 +38,13 @@
 //!
 //! A create, a delete, a move and a copy take the same path. The window
 //! sends the operation. `plan_dry_run` plans it with provisional oids, so
-//! it allocates no oid and works on a folder open for reads. `plan_commit`
-//! plans and checks it with the reader, then opens the folder for writes,
-//! plans it again with new oids of the store, and commits it. A delete
-//! reads the reverse-reference index of the open folder, and refuses with
+//! it allocates no oid and works on a folder open for reads. The window
+//! sends back the action, the oid and the serial of each object that it
+//! showed. `plan_commit` plans and checks the operation with the reader,
+//! then opens the folder for writes, plans it again with new oids of the
+//! store, and commits it. Each of the two plans must be the plan that the
+//! window showed, else the commit fails with `conflict`. A delete reads the
+//! reverse-reference index of the open folder, and refuses with
 //! `indexNotCurrent` while its job runs or on a server.
 //!
 //! The undo of a transaction takes the same path. The window shows the
@@ -61,8 +64,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use zoe_core::{Oid, Tid};
 use zoe_loupe::{
-    Draft, DryRun, Edit, Editor, Field, Folder, NewOids, Operation, PlanDryRun, Planned,
-    UndoPreview, Upload, oid_repr, parse_oid, parse_tid, tid_repr,
+    Draft, DryRun, Edit, Editor, Field, Folder, NewOids, Operation, Plan, PlanDryRun, Planned,
+    ReverseIndex, UndoPreview, Upload, oid_repr, parse_oid, parse_tid, tid_repr,
 };
 
 use crate::failure::Failure;
@@ -315,19 +318,33 @@ pub(crate) async fn plan_dry_run(
     .await
 }
 
+/// An object of the dry run of a plan, as the window showed it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ShownPlanned {
+    /// The action, as the JSON of the dry run names it.
+    action: String,
+    /// The oid, in ZODB form. The oid of a new object is provisional.
+    oid: String,
+    /// The serial that the plan read, in ZODB form, or null for a new
+    /// object.
+    serial: Option<String>,
+}
+
 /// Commit `operation` in one transaction with the description
-/// `description`. The command checks the plan with the reader first, as
-/// `commit` checks a draft: a refused operation and a changed object fail
-/// there. Then a folder opens for writes, and the command plans the
-/// operation again with new oids of the store and commits it. A change of
-/// an object since the pane read it fails with `conflict`, and the commit
-/// writes nothing.
+/// `description`. `shown` holds the objects of the dry run that the window
+/// showed. The command checks the plan with the reader first, as `commit`
+/// checks a draft: a refused operation and a changed object fail there.
+/// Then a folder opens for writes, and the command plans the operation
+/// again with new oids of the store and commits it. A change of an object
+/// since the pane or the dry run read it fails with `conflict`, and the
+/// commit writes nothing.
 #[tauri::command]
 pub(crate) async fn plan_commit(
     app: AppHandle,
     loupe: State<'_, Loupe>,
     indexes: State<'_, Indexes>,
     operation: Operation,
+    shown: Vec<ShownPlanned>,
     description: String,
 ) -> Result<Committed, Failure> {
     // The operation goes only to the source that plans and checks it: the
@@ -342,24 +359,15 @@ pub(crate) async fn plan_commit(
     let index = indexes.ready();
     // Plan and check before a folder opens for writes. The thread drops
     // this editor, so the switch can take the folder.
-    let (operation, index) = with(editor, move |editor| {
-        let plan = editor.plan(&operation, index.as_deref(), NewOids::Provisional)?;
-        let dry = editor.dry_run_plan(&plan)?;
-        if let Some(object) = dry.objects.iter().find(|object| stale(object)) {
-            return Err(Failure::Conflict {
-                oid: oid_repr(object.oid),
-                committed: object.current.map(tid_repr),
-                read: object.serial.map(tid_repr),
-            });
-        }
-        Ok((operation, index))
+    let (operation, index, shown) = with(editor, move |editor| {
+        check_plan(editor, &operation, index.as_deref(), &shown)?;
+        Ok((operation, index, shown))
     })
     .await?;
     let committed = match open_for_writes(&loupe, number).await {
         Ok(editor) => {
             with(editor, move |editor| {
-                let plan = editor.plan(&operation, index.as_deref(), NewOids::Allocate)?;
-                Ok(editor.commit_plan(&plan, &description)?)
+                commit_shown(editor, &operation, index.as_deref(), &shown, &description)
             })
             .await
         }
@@ -372,6 +380,93 @@ pub(crate) async fn plan_commit(
         tid: tid_repr(committed?),
         writer,
     })
+}
+
+/// Plan `operation` with provisional oids and check the plan. Fail with
+/// `conflict` when it is not the plan that the window showed, or when
+/// another transaction changed an object of it.
+fn check_plan(
+    editor: &dyn Editor,
+    operation: &Operation,
+    index: Option<&ReverseIndex>,
+    shown: &[ShownPlanned],
+) -> Result<(), Failure> {
+    let plan = editor.plan(operation, index, NewOids::Provisional)?;
+    compare_plan(&plan, shown)?;
+    let dry = editor.dry_run_plan(&plan)?;
+    match dry.objects.iter().find(|object| stale(object)) {
+        Some(object) => Err(Failure::Conflict {
+            oid: oid_repr(object.oid),
+            committed: object.current.map(tid_repr),
+            read: object.serial.map(tid_repr),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Plan `operation` with new oids of the store and commit the plan. A plan
+/// that is not the plan that the window showed fails with `conflict`, and
+/// the call writes nothing.
+fn commit_shown(
+    editor: &dyn Editor,
+    operation: &Operation,
+    index: Option<&ReverseIndex>,
+    shown: &[ShownPlanned],
+    description: &str,
+) -> Result<Tid, Failure> {
+    let plan = editor.plan(operation, index, NewOids::Allocate)?;
+    compare_plan(&plan, shown)?;
+    Ok(editor.commit_plan(&plan, description)?)
+}
+
+/// Fail with `conflict` when the objects of `plan` are not the objects
+/// that the window showed, each with the same action and the same serial.
+///
+/// The operation and the records that the plan read give the new records.
+/// So equal oids at equal serials give an equal plan. Only one read is not
+/// in the plan: the class of an object that the state of a new object
+/// refers to. The oid of a new object is provisional in the window, so a
+/// new object compares by its place and its action.
+fn compare_plan(plan: &Plan, shown: &[ShownPlanned]) -> Result<(), Failure> {
+    // The order of the objects of the dry run: the stores, the deletions,
+    // the marks. The new oids are the highest oids in both plans, so the
+    // new objects are the last stores.
+    let stores = plan.stores.iter().map(|stored| {
+        if stored.serial == Tid::ZERO {
+            ("create", stored.oid, None)
+        } else {
+            ("update", stored.oid, Some(stored.serial))
+        }
+    });
+    let deletes = plan.deletes.iter();
+    let deletes = deletes.map(|&(oid, serial)| ("delete", oid, Some(serial)));
+    let reads = plan.reads.iter();
+    let reads = reads.map(|&(oid, serial)| ("read", oid, Some(serial)));
+    let mut shown = shown.iter();
+    for (action, oid, serial) in stores.chain(deletes).chain(reads) {
+        let (oid, serial) = (oid_repr(oid), serial.map(tid_repr));
+        let seen = shown.next();
+        let same = seen.is_some_and(|seen| {
+            seen.action == action
+                && seen.serial == serial
+                && (action == "create" || seen.oid == oid)
+        });
+        if !same {
+            return Err(Failure::Conflict {
+                oid,
+                committed: serial,
+                read: seen.and_then(|seen| seen.serial.clone()),
+            });
+        }
+    }
+    match shown.next() {
+        Some(seen) => Err(Failure::Conflict {
+            oid: seen.oid.clone(),
+            committed: None,
+            read: seen.serial.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Tell if another transaction changed an object of a plan since the plan
@@ -724,7 +819,7 @@ pub(crate) fn index_again(app: &AppHandle, loupe: &Loupe, indexes: &Indexes, num
 #[cfg(test)]
 mod tests {
     use zoe_core::{Store, ZoeError};
-    use zoe_loupe::Error;
+    use zoe_loupe::{Error, Link, Place, Stored, Typed};
 
     use super::*;
 
@@ -895,6 +990,167 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// Create an object of the class `class` in one transaction, and
+    /// return its oid.
+    fn create(editor: &dyn Editor, class: &str, state: Typed, link: Option<Link>) -> Oid {
+        let class = class.into();
+        let operation = Operation::Create { class, state, link };
+        let plan = editor.plan(&operation, None, NewOids::Allocate).unwrap();
+        editor.commit_plan(&plan, "create an object").unwrap();
+        plan.created[0]
+    }
+
+    /// A typed dict with str keys.
+    fn dict(pairs: &[(&str, Typed)]) -> Typed {
+        let pairs = pairs
+            .iter()
+            .map(|(key, value)| (Typed::Str((*key).into()), value.clone()));
+        Typed::Dict(pairs.collect())
+    }
+
+    /// The objects that the window sends with the commit of `operation`,
+    /// from the JSON of its dry run.
+    fn shown_plan(editor: &dyn Editor, operation: &Operation) -> Vec<ShownPlanned> {
+        let plan = editor.plan(operation, None, NewOids::Provisional).unwrap();
+        let dry = serde_json::to_value(editor.dry_run_plan(&plan).unwrap()).unwrap();
+        serde_json::from_value(dry["objects"].clone()).unwrap()
+    }
+
+    #[test]
+    fn a_commit_of_an_operation_writes_only_the_plan_that_the_window_showed() {
+        let (_fixture, folder) = Fixture::new("plan");
+        let folder = Arc::into_inner(folder).unwrap().into_writer().unwrap();
+        folder.set_expert(true).unwrap();
+        let editor: &dyn Editor = &folder;
+
+        // A root, and an empty folder with the data structures of
+        // `BTreeFolder2`.
+        let root = "persistent.mapping.PersistentMapping";
+        create(editor, root, dict(&[("data", dict(&[]))]), None);
+        let tree = create(editor, "BTrees.OOBTree.OOBTree", Typed::None, None);
+        let zero = Typed::Int("0".into());
+        let count = create(editor, "BTrees.Length.Length", zero, None);
+        let index = create(editor, "BTrees.OOBTree.OOBTree", Typed::None, None);
+        let reference = |oid| Typed::Reference(oid_repr(oid));
+        let state = dict(&[
+            ("_tree", reference(tree)),
+            ("_count", reference(count)),
+            ("_mt_index", reference(index)),
+        ]);
+        let container = create(editor, "m.Folder", state, None);
+        let serial = folder.last_tid();
+        let item = |id: &str, meta_type: &str| Link {
+            container,
+            serial,
+            place: Place::Item {
+                id: id.into(),
+                meta_type: Some(meta_type.into()),
+            },
+        };
+        let operation = Operation::Create {
+            class: "m.Note".into(),
+            state: dict(&[("id", Typed::Str("note".into()))]),
+            link: Some(item("note", "Note")),
+        };
+
+        // Another client adds an item while the dialog is open. It changes
+        // the BTrees of the folder, and not the record of the folder.
+        let shown = shown_plan(editor, &operation);
+        let state = dict(&[("id", Typed::Str("doc".into()))]);
+        create(editor, "m.Doc", state, Some(item("doc", "Doc")));
+        let last = folder.last_tid();
+        // The check before the folder opens for writes, and the commit,
+        // both refuse the plan.
+        let checked = check_plan(editor, &operation, None, &shown);
+        assert!(
+            matches!(&checked, Err(Failure::Conflict { oid, .. }) if *oid == oid_repr(tree)),
+            "{checked:?}"
+        );
+        let committed = commit_shown(editor, &operation, None, &shown, "add a note");
+        assert!(
+            matches!(&committed, Err(Failure::Conflict { oid, .. }) if *oid == oid_repr(tree)),
+            "{committed:?}"
+        );
+        assert_eq!(folder.last_tid(), last);
+
+        // The same commit without a change in between. The note and the ids
+        // of its meta type are new, and the commit gives them oids that the
+        // window did not show.
+        let shown = shown_plan(editor, &operation);
+        let new = shown.iter().filter(|object| object.action == "create");
+        assert_eq!(new.count(), 2);
+        check_plan(editor, &operation, None, &shown).unwrap();
+        let tid = commit_shown(editor, &operation, None, &shown, "add a note").unwrap();
+        assert!(tid > last);
+        assert_eq!(folder.last_tid(), tid);
+    }
+
+    #[test]
+    fn a_plan_needs_the_actions_the_oids_and_the_serials_that_the_window_showed() {
+        let stored = |oid, serial| Stored {
+            oid: Oid(oid),
+            serial: Tid(serial),
+            record: Vec::new(),
+        };
+        let plan = Plan {
+            stores: vec![stored(1, 0x10), stored(8, 0)],
+            deletes: vec![(Oid(2), Tid(0x20))],
+            reads: vec![(Oid(3), Tid(0x30))],
+            created: vec![Oid(8)],
+            garbage: None,
+            rooted: false,
+            notes: Vec::new(),
+            provisional: false,
+        };
+        let objects = [
+            ("update", "0x01", Some("0x10")),
+            ("create", "0xfffffffffffffffe", None),
+            ("delete", "0x02", Some("0x20")),
+            ("read", "0x03", Some("0x30")),
+        ];
+        // Compare the plan with `objects` after the change of `change`, and
+        // return the oid of the conflict.
+        let conflict = |change: &dyn Fn(&mut Vec<ShownPlanned>)| {
+            let objects = objects.iter();
+            let mut shown: Vec<ShownPlanned> = objects
+                .map(|&(action, oid, serial)| ShownPlanned {
+                    action: action.into(),
+                    oid: oid.into(),
+                    serial: serial.map(String::from),
+                })
+                .collect();
+            change(&mut shown);
+            match compare_plan(&plan, &shown) {
+                Ok(()) => None,
+                Err(Failure::Conflict { oid, .. }) => Some(oid),
+                Err(failure) => panic!("{failure:?}"),
+            }
+        };
+        assert_eq!(conflict(&|_| {}), None);
+        let first = Some("0x01".to_owned());
+        assert_eq!(
+            conflict(&|shown| shown[0].serial = Some("0x0f".into())),
+            first
+        );
+        assert_eq!(conflict(&|shown| shown[0].oid = "0x04".into()), first);
+        assert_eq!(conflict(&|shown| shown[0].action = "read".into()), first);
+        // An object less or more than the window showed.
+        let last = Some("0x03".to_owned());
+        assert_eq!(conflict(&|shown| drop(shown.pop())), last);
+        assert_eq!(
+            conflict(&|shown| drop(shown.remove(1))),
+            Some("0x08".into())
+        );
+        let more = |shown: &mut Vec<ShownPlanned>| {
+            shown.push(ShownPlanned {
+                action: "read".into(),
+                oid: "0x05".into(),
+                serial: Some("0x10".into()),
+            });
+        };
+        assert_eq!(conflict(&more), Some("0x05".into()));
     }
 
     #[test]

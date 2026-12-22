@@ -833,11 +833,21 @@ export const planDryRun = (operation: Operation) =>
   invoke<PlanDryRun>("plan_dry_run", { operation });
 
 /**
- * Commit `operation` in one transaction with `description`. A change of
- * an object of the plan since the pane read it fails with `conflict`.
+ * Commit `operation` in one transaction with `description`. `shown` holds
+ * the objects of the dry run that the window showed. A plan with other
+ * objects, or a change of one of them since the dry run, fails with
+ * `conflict`.
  */
-export const planCommit = (operation: Operation, description: string) =>
-  invoke<Committed>("plan_commit", { operation, description });
+export const planCommit = (
+  operation: Operation,
+  shown: Planned[],
+  description: string,
+) =>
+  invoke<Committed>("plan_commit", {
+    operation,
+    shown: shown.map(({ action, oid, serial }) => ({ action, oid, serial })),
+    description,
+  });
 
 /**
  * Return the pack watermark of the open folder: a transaction at or

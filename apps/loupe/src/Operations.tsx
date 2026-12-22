@@ -406,10 +406,13 @@ export function PlanDialog({
   }, [operation]);
 
   const confirm = async () => {
+    if (dry === null) {
+      return;
+    }
     setBusy(true);
     setFailure(null);
     try {
-      onCommitted(await planCommit(operation, description));
+      onCommitted(await planCommit(operation, dry.objects, description));
     } catch (error) {
       if (isKind(error, "conflict")) {
         setConflict(true);
