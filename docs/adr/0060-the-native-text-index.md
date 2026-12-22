@@ -302,7 +302,7 @@ The finding gives the cost of each mechanism as a function of the documents.
 - `clear()` stages a clear delta. `Catalog.clear()` calls it, from `manage_catalogClear`, `clearFindAndRebuild` and `refreshCatalog`, and `manage_clearIndex` calls it too. The hook of `Catalog.delIndex` calls it for a `ZoeTextIndex`, so an index added again with the same id starts empty. After `Catalog.clear()` ZCatalog gives new random rids, and a rid that comes again finds only dead deltas.
 - `query_index` and `_apply_index` send the text clause: in a plan of `catalog_query` through the hook of ADR 0059, else with `text_query` (section 12).
 - `numObjects`, `indexSize` and `getEntryForObject` read the server with `text_info`. `getEntryForObject` splits the live text with the lexicon of the index. In a transaction, `numObjects` and `indexSize` do not count the staged texts; `getEntryForObject` reads the text that the transaction staged for the rid first.
-- The profile step `zoe.plone:text` refuses with `Unsupported` an instance without the backend `catalog` and a storage without the extension `text`. It replaces the three ZCTextIndex indexes of `portal_catalog`, `SearchableText`, `Title` and `Description`, with `ZoeTextIndex` indexes of the same ids. Then it indexes the catalog in batches, which writes the deltas.
+- The profile step `zoe.plone:text` refuses with `Unsupported` an instance without the backend `catalog` and a storage without the extension `text`. Amendment (ZOE-446): it writes the registration key of the catalog when it is missing (ADR 0059, section 1). It replaces the three ZCTextIndex indexes of `portal_catalog`, `SearchableText`, `Title` and `Description`, with `ZoeTextIndex` indexes of the same ids. Then it indexes the catalog in batches, which writes the deltas.
 - The way back is the step `zoe.plone:text-uninstall`. It stages a clear delta for each `ZoeTextIndex`, puts the ZCTextIndex indexes back and reindexes them in Python.
 
 ### 15. `zoe catalog rebuild-text`
@@ -383,3 +383,25 @@ The other names of this record: the calls `text_clear`, `text_query` and `text_i
 - The scorer of tantivy for the compatibility mode: its `idf`, its rounded norms and its `f32` scores give other scores and other ties.
 - `k1` and `b` as settings: a weight of their own, with bounds of their own for block-max WAND, for no need that F18 names.
 - A Rust port of the parser of ZCTextIndex: the parser in Python is the reference, and the plan keeps it.
+
+## Amendment (ZOE-445): the stop words of several languages
+
+It adds a rule to section 12 for the enhanced mode. It changes no format and no wire. The compatibility mode has no stop word, so it does not change.
+
+An index with several languages has one field for each language, and a query reads them all. A word can be a stop word in one language only: `le` in French, `the` in English. The field of the first language never holds that word.
+
+1. **The rule.** The analyzer of a field drops an atom or a phrase of an `AND` whole. Then each document with a word in that field does not need it. The documents of the other languages need it. So `le budget` finds the French documents with `budget`, and no English document that has no `le`. `the report` finds the English documents with `report`.
+2. **A document needs a word.** An `AND` finds only the documents that hold the words of one item at least. So `the` and `le` together do not find every document of a site in French and in English.
+3. **What reads only the documents that hold the word.** `OR`, the items after `NOT` and a word alone. So `the` alone finds no English document, and `report NOT the` keeps the English documents with `report`. An `AND` after `NOT` follows items 1 and 2.
+4. **A phrase.** Each language drops its own stop words from the phrase, then needs the words that stay in a row. So the phrase `the report` finds each English document with `report`. Item 1 applies to a phrase in an `AND` that a language drops whole.
+5. **A glob.** No analyzer drops a glob: each document needs it.
+6. **The score.** An item that a document does not need adds nothing to its score.
+7. **A word that every language of the query drops** leaves an `AND`, as before. An `AND` with no item left finds nothing. So the hits and the scores of an index with one language do not change.
+8. **One rule in the index and in the text overlay.** In the index, the norm of a field tells if a document has a word in it. The bound of the hits of an `AND` (section 12) comes from the items that each document needs. When a language drops each item, the bound is the sum of the items.
+
+The rule is on the document, and not on its language, because one document can have texts in several languages. Each delta names its own language, a reindex of one index can follow a change of the language of the object, and each index has its own list of languages. A language that is not in the list goes to the field of the first language, so the stop words of that language apply to it.
+
+### Alternatives of the amendment
+
+- One translation of the whole query for each language, joined with `OR`: right only when the texts of a document are all in one language. For a document with its title in French and its text in English, `NOT` would miss a word of the title, and an `AND` of a word of the title and a word of the text would find nothing.
+- A stop word that matches every document of its language, also alone, in an `OR` and after `NOT`: `the` would find every English document, and `report NOT the` none.

@@ -52,6 +52,8 @@ mod principal;
 mod prompts;
 mod service;
 mod target;
+#[cfg(test)]
+mod testing;
 mod txn;
 
 use std::io::Write;

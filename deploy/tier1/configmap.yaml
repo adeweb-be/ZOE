@@ -13,8 +13,11 @@ metadata:
     app.kubernetes.io/component: server
 data:
   zoe.toml: |
-    # The admin port: /healthz, /readyz and /metrics. Only the pod network
-    # reaches it. Never put it on a public address.
+    # The admin port: /healthz, /readyz and /metrics, the feed of the
+    # commits with their users and descriptions, and the admin calls, such
+    # as the drain of a storage. It has no authentication. The NetworkPolicy
+    # lets only Prometheus and the pods with the label zoe.dev/admin reach
+    # it. Never put it on a public address.
     admin-listen = "0.0.0.0:8101"
 
     # The stop on SIGTERM ends at this timeout. The StatefulSet gives the

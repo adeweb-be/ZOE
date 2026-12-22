@@ -15,7 +15,8 @@
 //! row stays only when the clauses of the principal and a clause on its
 //! UID give it back with the same UID, path and rid. A row whose path is
 //! at or below the path of an operation of the indexing queue of the
-//! catalog goes. No result holds a score.
+//! catalog goes. `Call::at` reads the queue as of the last published tid
+//! of the call. No result holds a score.
 //!
 //! The tools read the catalog through [`Catalogs`], which `zoe serve`
 //! implements on its mirrors and `zoe mcp --server` on a connection. A
@@ -26,7 +27,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use rmpv::Value as Mp;
@@ -69,6 +71,11 @@ pub trait Catalogs: Send + Sync + 'static {
     /// byte order of the keys, from `start` (included).
     fn kv_scan(&self, name: &str, start: Option<&[u8]>, limit: u64) -> Result<Pairs, String>;
 
+    /// Return the generation of the durable namespace `name`: the tid of
+    /// the last commit that wrote or deleted a key there, or the zero tid
+    /// before the first one.
+    fn kv_generation(&self, name: &str) -> Result<Tid, String>;
+
     /// Embed the question `text` with the query provider of the model
     /// `model` (ADR 0072, `Role::Query`), for the answer cache. Return
     /// `None` when the store has no provider of that model. An error is
@@ -103,6 +110,13 @@ const FAILED: &str = "zoe.plone.indexing.failed:";
 
 /// The most keys of the indexing queue of a call.
 const QUEUE_BOUND: usize = 10_000;
+
+/// The most reads of the indexing queue of a call, and the pause before the
+/// second one. Each later pause is twice the one before it, so a call waits
+/// 15 ms at most. A store shows a commit to a scan just before the server
+/// publishes its tid, and the pauses cover that time.
+pub(crate) const QUEUE_READS: u32 = 5;
+const QUEUE_PAUSE: Duration = Duration::from_millis(1);
 
 /// The most pairs of one scan of a namespace.
 const SCAN: u64 = 1_000;
@@ -1099,33 +1113,74 @@ impl Call<'_> {
     }
 
     /// Return the tids and the catalog of a call with `args`, and the
-    /// indexing queue of the catalog.
+    /// indexing queue of the catalog. Each tool that reads a row for the
+    /// principal takes them from here.
+    ///
+    /// The queue is the one of the last published tid `latest`, the tid at
+    /// which the call reads the rights. The order of the reads gives that:
+    /// `latest`, then the scan of both namespaces, then the generation of
+    /// both.
+    ///
+    /// - A read sees each commit up to `latest`, because the server
+    ///   publishes a tid after its commit is visible. A commit is visible
+    ///   whole, and after the commits before it.
+    /// - Each commit that writes or deletes a key of a namespace writes its
+    ///   tid in the generation of the namespace. A namespace without a
+    ///   generation has the zero tid: no commit wrote it.
+    /// - So a generation at or below `latest`, read after the scan, tells
+    ///   that no commit after `latest` changed the namespace before the end
+    ///   of its scan. Both scans then give the state at `latest`, also when
+    ///   a scan reads several slices.
+    ///
+    /// The indexer writes the new rights and deletes the key in one commit.
+    /// At `latest`, either the row has the new rights or the queue holds its
+    /// key. A key that moves between the two namespaces is in one of them.
+    ///
+    /// A generation above `latest` tells that a scan can miss a key. The
+    /// call then reads again, from the tid. After `QUEUE_READS` reads it
+    /// fails with the error of a queue that is behind.
     pub(crate) fn at(&self, args: &Args<'_>) -> Result<At, Fault> {
+        let mut tids = self.tids(args)?;
+        let catalog = self.catalog(args.string("site")?, tids.0)?;
+        let mut pause = QUEUE_PAUSE;
+        for read in 0..QUEUE_READS {
+            if read > 0 {
+                thread::sleep(pause);
+                pause *= 2;
+                tids = self.tids(args)?;
+            }
+            let (latest, tid) = tids;
+            let queue = self.queue(catalog)?;
+            if self.queue_generation(catalog)? <= latest {
+                return Ok(At {
+                    catalog,
+                    latest,
+                    tid,
+                    queue,
+                });
+            }
+        }
+        Err(Fault::from(QUEUE_BEHIND))
+    }
+
+    /// Return the last published tid and the tid of a call with `args`:
+    /// `as_of`, or the last published tid.
+    fn tids(&self, args: &Args<'_>) -> Result<(Tid, Tid), Fault> {
         let latest = self
             .catalogs
             .published()
             .map_err(|why| self.failed("call", &why, CATALOG_FAILED))?;
-        let tid = match args.string("as_of")? {
-            None => latest,
-            Some(text) => {
-                let tid = Tid::parse(&text).ok_or("as_of is a tid in ZODB form, such as 0x03")?;
-                if tid > latest {
-                    return Err(Fault::from(AFTER));
-                }
-                if tid < latest && !self.principal.reads_history() {
-                    return Err(Fault::from(HISTORY));
-                }
-                tid
-            }
+        let Some(text) = args.string("as_of")? else {
+            return Ok((latest, latest));
         };
-        let catalog = self.catalog(args.string("site")?, latest)?;
-        let queue = self.queue(catalog)?;
-        Ok(At {
-            catalog,
-            latest,
-            tid,
-            queue,
-        })
+        let tid = Tid::parse(&text).ok_or("as_of is a tid in ZODB form, such as 0x03")?;
+        if tid > latest {
+            return Err(Fault::from(AFTER));
+        }
+        if tid < latest && !self.principal.reads_history() {
+            return Err(Fault::from(HISTORY));
+        }
+        Ok((latest, tid))
     }
 
     /// Return the catalog of the call: the one registered catalog, or the
@@ -1161,8 +1216,7 @@ impl Call<'_> {
     fn queue(&self, catalog: Oid) -> Result<Vec<String>, Fault> {
         let mut paths = Vec::new();
         let mut keys = 0;
-        for prefix in [QUEUE, FAILED] {
-            let name = format!("{prefix}{:016x}", catalog.0);
+        for name in queue_names(catalog) {
             let mut start: Option<Vec<u8>> = None;
             loop {
                 let batch = self
@@ -1190,6 +1244,20 @@ impl Call<'_> {
             }
         }
         Ok(paths)
+    }
+
+    /// Return the later generation of the two namespaces of the indexing
+    /// queue of `catalog`.
+    fn queue_generation(&self, catalog: Oid) -> Result<Tid, Fault> {
+        let mut last = Tid::ZERO;
+        for name in queue_names(catalog) {
+            let generation = self
+                .catalogs
+                .kv_generation(&name)
+                .map_err(|why| self.failed("queue", &why, CATALOG_FAILED))?;
+            last = last.max(generation);
+        }
+        Ok(last)
     }
 
     /// Return the policy of the vectors of `catalog`, or `None`.
@@ -1422,6 +1490,12 @@ fn text_index(policy: Option<&Policy>) -> String {
         .unwrap_or_else(|| TEXT.to_owned())
 }
 
+/// The namespaces of the indexing queue of `catalog` and of its failed
+/// operations.
+fn queue_names(catalog: Oid) -> [String; 2] {
+    [QUEUE, FAILED].map(|prefix| format!("{prefix}{:016x}", catalog.0))
+}
+
 /// The path of an operation of the indexing queue: the JSON value of
 /// `zoe.plone.indexing`. A value without a path names no row.
 fn operation_path(value: &[u8]) -> Option<String> {
@@ -1624,6 +1698,163 @@ fn map(items: Vec<(&str, Mp)>) -> Mp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{CATALOG, FAILED, PAGE, PAGE_UID, Site, WAITING};
+
+    /// Call the tool `tool` with `arguments` on `site` as `principal`.
+    fn call(site: &Site, principal: &Principal, tool: &str, arguments: Value) -> Answer {
+        let Value::Object(arguments) = arguments else {
+            unreachable!("the arguments are an object")
+        };
+        let target = site.target();
+        let call = Call {
+            catalogs: site,
+            target: &target,
+            principal,
+            tool,
+        };
+        call.run(&arguments)
+    }
+
+    /// The paths of the rows that `search` and `list_children` give on
+    /// `site`, and the path or the error of `get_document`. `before` sets
+    /// the site before each call.
+    fn paths(site: &Site, before: impl Fn(&Site)) -> [Vec<String>; 3] {
+        let who = Principal::anonymous();
+        let listed = |tool: &str, arguments: Value, key: &str| {
+            before(site);
+            let found = call(site, &who, tool, arguments).result.unwrap();
+            let rows = found[key].as_array().unwrap().iter();
+            rows.map(|row| row["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let searched = listed(SEARCH, json!({"query": "budget"}), "results");
+        let children = listed(LIST_CHILDREN, json!({"path": "/"}), "children");
+        before(site);
+        let document = match call(site, &who, GET_DOCUMENT, json!({"path": PAGE})).result {
+            Ok(found) => found["path"].as_str().unwrap().to_owned(),
+            Err(text) => text,
+        };
+        [searched, children, vec![document]]
+    }
+
+    /// Give the row to the principal, and put the operation of its document
+    /// in the namespace `name`.
+    fn put(site: &Site, name: usize) {
+        let mut state = site.state();
+        state.restore();
+        state.put(name);
+        state.publish();
+    }
+
+    /// What `paths` gives when no tool gives the row of the document.
+    fn no_row() -> [Vec<String>; 3] {
+        [vec![], vec![], vec![format!("no document at {PAGE}")]]
+    }
+
+    #[test]
+    fn a_row_whose_rights_go_during_the_scans_is_in_no_result() {
+        let site = Site::new("rights-go");
+        let row = || vec![PAGE.to_owned()];
+        assert_eq!(paths(&site, |_| {}), [row(), row(), row()]);
+        // The queue names the row: no tool gives it.
+        put(&site, WAITING);
+        assert_eq!(paths(&site, |_| {}), no_row());
+        // The indexer commits after the call read the last published tid
+        // and before its first scan.
+        let given = paths(&Site::new("rights-go-commit"), |site| {
+            put(site, WAITING);
+            site.before_scans(|state, scan| {
+                if scan == 0 {
+                    state.index();
+                    state.publish();
+                }
+            });
+        });
+        assert_eq!(given, no_row());
+    }
+
+    #[test]
+    fn an_operation_that_moves_between_the_two_scans_hides_its_row() {
+        let given = paths(&Site::new("moves"), |site| {
+            put(site, FAILED);
+            // The scan of the queue gave no key. The key goes there before
+            // the scan of the failed operations.
+            site.before_scans(|state, scan| {
+                if scan == 1 {
+                    state.queue_again();
+                    state.publish();
+                }
+            });
+        });
+        assert_eq!(given, no_row());
+    }
+
+    #[test]
+    fn a_call_waits_for_the_publication_of_a_commit_that_it_sees() {
+        let site = Site::new("publication");
+        put(&site, WAITING);
+        // The scans see the commit of the indexer at once. The server
+        // publishes it during the third read of the queue.
+        site.before_scans(|state, scan| match scan {
+            0 => state.index(),
+            4 => state.publish(),
+            _ => {}
+        });
+        let who = Principal::anonymous();
+        let found = call(&site, &who, SEARCH, json!({"query": "budget"}));
+        let found = found.result.unwrap();
+        assert_eq!(found["results"], json!([]));
+        let state = site.state();
+        assert_eq!(found["tid"], json!(state.last.repr()));
+        assert_eq!(state.scans, 8);
+    }
+
+    #[test]
+    fn a_queue_that_changes_during_each_read_fails_the_call() {
+        let site = Site::new("busy");
+        site.before_scans(|state, _| {
+            state.put_other();
+            state.publish();
+        });
+        let who = Principal::anonymous();
+        let found = call(&site, &who, SEARCH, json!({"query": "budget"}));
+        assert_eq!(found.result, Err(QUEUE_BEHIND.to_owned()));
+        assert_eq!(found.denied, None);
+        assert_eq!(site.state().scans, 2 * QUEUE_READS as usize);
+    }
+
+    #[test]
+    fn a_call_as_of_an_older_tid_reads_the_queue_of_the_last_published_tid() {
+        let site = Site::new("as-of");
+        let who = Principal::parse("Anonymous", false, true).unwrap();
+        let older = json!({"query": "budget", "as_of": site.serial.repr()});
+        // A commit after the older tid wrote the queue. The queue does not
+        // change during the call, so the call reads it once.
+        {
+            let mut state = site.state();
+            state.put_other();
+            state.publish();
+        }
+        let found = call(&site, &who, SEARCH, older.clone()).result.unwrap();
+        assert_eq!(found["results"][0]["path"], json!(PAGE));
+        assert_eq!(found["results"][0]["citation"]["uid"], json!(PAGE_UID));
+        assert_eq!(
+            found["results"][0]["citation"]["catalog"],
+            json!(CATALOG.repr())
+        );
+        assert_eq!(site.state().scans, 2);
+        // The rights go during the scans. The check at the last published
+        // tid drops the row of the older tid.
+        put(&site, WAITING);
+        site.before_scans(|state, scan| {
+            if scan == 0 {
+                state.index();
+                state.publish();
+            }
+        });
+        let found = call(&site, &who, SEARCH, older).result.unwrap();
+        assert_eq!(found["results"], json!([]));
+    }
 
     #[test]
     fn a_date_reads_in_utc() {

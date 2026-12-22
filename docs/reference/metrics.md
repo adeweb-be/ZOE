@@ -124,8 +124,14 @@ Some lines that an operator looks for:
 | WARN | `transaction open past transaction-warn` | `duration_ms`, `oids`, and `oid` and `tid` when they are known |
 | WARN | the repair of a store that a writer left open, which holds `repaired the store` | `storage` |
 | ERROR | `the open cut the damaged last entry of the write-ahead log: the commits after previous_tid up to last_tid are lost` | `storage`, `previous_tid`, `last_tid` |
+| WARN | `the fold could not prepare a spare segment of the write-ahead log: the commits go on while the current segment has room`; the store halts when the segment is full and a new one still cannot be created | `error`, `retry_seconds` (the time to the next try) |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
+| INFO | `the limit of open files`, or `the limit of open files: raised`, once at the start | `limit`, and `before` when the server raised it |
+| WARN | `cannot raise the limit of open files:` and the error | `limit`, `wanted` |
+| WARN | `accept failed:` and the error; at most one line in 5 seconds for each port | `port` (`zeo`, `admin` or `mcp`), `failures` (the count since the last line) |
+| INFO | `no register in the time after the accept: closing the connection` | `client`, `seconds` |
+| WARN | `too many connections that did not register: closing the oldest`; at most one line in 5 seconds | `closed` (the count since the last line), `most` |
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |
@@ -138,10 +144,17 @@ Some lines that an operator looks for:
 | WARN | `the shutdown timeout ends: closing the connections that remain` | none |
 | INFO | `embedding provider endpoint for the model MODEL: host HOST:PORT, loopback` or `remote (embed-remote)`, once at the start for each store with an endpoint; never a path, a query or a token | `storage` |
 | WARN | `embedding provider stub for the model stub-DIMENSION: its vectors carry no meaning`, once at the start for each store with the stub | `storage` |
-| WARN | `the vector index does not load:` and the reason, such as the bytes that it needs past `vector-memory`; its queries fail with `unavailable` | `catalog`, `index`, `model` |
+| WARN | `the vector index does not load:` and the reason, such as the bytes that it needs past `vector-memory`, then `the next try is in SECONDS s` when it loads again by itself; its queries fail with `unavailable` | `catalog`, `index`, `model` |
+| INFO | `the vector index answers again`, after a load that failed; `the vector index steps again`, after a stop at its tid | `catalog`, `index`, `model` |
 | WARN | `the graph of the vector index needs BYTES bytes, past vector-memory`, once for each index | `catalog`, `index`, `model` |
-| WARN | `the vector index stops at its tid:` and the reason: an upsert past `vector-memory`, or a read of the store that failed | `catalog`, `index`, `model` |
+| WARN | `the vector index stops at its tid:` and the reason: an upsert past `vector-memory`, or a call or a read that failed, then `the next try is in SECONDS s` when it steps again by itself | `catalog`, `index`, `model` |
 | WARN | `a pack passed the vector index: it loads again from the store` | `catalog`, `index`, `model` |
+| ERROR | `the thread of the vector indexes panicked at the vector index`, then `the next try is in SECONDS s`; with no field when the panic is outside the work on one index | `catalog`, `index`, `model` |
+| ERROR | `the build of the graph of the vector index panicked`, then `the next try is in SECONDS s` | `catalog`, `index`, `model` |
+| WARN | `the text index of CATALOG stops:` and the reason, then `the next try is in SECONDS s`; its queries fail with `unavailable` | none |
+| INFO | `the text index of CATALOG answers again`, after a failure or a panic | none |
+| ERROR | `the thread of the text indexes panicked at the index of CATALOG`, or `the thread of the text indexes panicked` outside the work on one index, then `the next try is in SECONDS s` | none |
+| ERROR | `a text delta fails its checksum: the text index of the catalog stops`; its queries fail with `corrupt` | `catalog`, `index`, `rid`, `tid` |
 | INFO | `the graph of the vector index is built`; never a text, a vector or a token | `catalog`, `index`, `model`, `rows`, `graph_rows`, `seconds` |
 
 ## Traces

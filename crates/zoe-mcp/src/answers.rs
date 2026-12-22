@@ -1023,6 +1023,108 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{CATALOG, PAGE, PAGE_OID, PAGE_RID, PAGE_TEXT, PAGE_UID, Site, WAITING};
+
+    /// The question of the tests on a site.
+    const QUESTION: &str = "What is the budget?";
+
+    /// The citation of the document of `site`.
+    fn citation(site: &Site) -> Cited {
+        Cited {
+            path: PAGE.to_owned(),
+            uid: PAGE_UID.to_owned(),
+            oid: PAGE_OID,
+            serial: site.serial,
+            catalog: CATALOG,
+            index: TEXT.to_owned(),
+            rid: PAGE_RID,
+            start: 0,
+            end: PAGE_TEXT.len(),
+            passage: PAGE_TEXT.to_owned(),
+        }
+    }
+
+    /// Call the tool `tool` of the cache `cache` with `arguments` on
+    /// `site`, as Anonymous.
+    fn ask(site: &Site, cache: &Answers, tool: &str, arguments: Value) -> Result<Value, String> {
+        let target = site.target();
+        let principal = anonymous();
+        let ask = Ask {
+            call: Call {
+                catalogs: site,
+                target: &target,
+                principal: &principal,
+                tool,
+            },
+            cache,
+        };
+        ask.run(&schema(arguments)).result
+    }
+
+    /// Store the answer of the question with the citation of `site`.
+    fn store(site: &Site, cache: &Answers) -> Result<Value, String> {
+        let citations = [citation(site).json(site.serial)];
+        let arguments = json!({
+            "question": QUESTION, "answer": "an answer", "citations": citations
+        });
+        ask(site, cache, STORE, arguments)
+    }
+
+    /// Put the operation of the document in the queue. The indexer commits
+    /// after the next call read the last published tid and before its
+    /// first scan.
+    fn index_during_the_scans(site: &Site) {
+        let mut state = site.state();
+        state.put(WAITING);
+        state.publish();
+        drop(state);
+        site.before_scans(|state, scan| {
+            if scan == 0 {
+                state.index();
+                state.publish();
+            }
+        });
+    }
+
+    #[test]
+    fn a_lookup_gives_no_answer_when_the_rights_go_during_its_scans() {
+        let site = Site::new("lookup");
+        let cache = Answers::new("1".to_owned(), usize::MAX, None);
+        assert_eq!(store(&site, &cache).unwrap()["stored"], json!(true));
+        let question = json!({"question": QUESTION});
+        let found = ask(&site, &cache, LOOKUP, question.clone()).unwrap();
+        assert_eq!(found["answer"], json!("an answer"));
+        index_during_the_scans(&site);
+        let found = ask(&site, &cache, LOOKUP, question);
+        assert_eq!(found, Ok(json!({"hit": false})));
+        // The principal does not see the cited row, so the entry goes.
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn a_store_refuses_a_citation_whose_rights_go_during_its_scans() {
+        let site = Site::new("store");
+        let cache = Answers::new("1".to_owned(), usize::MAX, None);
+        index_during_the_scans(&site);
+        let refused = store(&site, &cache).unwrap_err();
+        assert!(refused.starts_with("citation 1 does not hold"), "{refused}");
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn a_queue_that_changes_during_each_read_keeps_the_entry_of_a_lookup() {
+        let site = Site::new("lookup-busy");
+        let cache = Answers::new("1".to_owned(), usize::MAX, None);
+        store(&site, &cache).unwrap();
+        site.before_scans(|state, _| {
+            state.put_other();
+            state.publish();
+        });
+        let found = ask(&site, &cache, LOOKUP, json!({"question": QUESTION}));
+        assert_eq!(found, Ok(json!({"hit": false})));
+        assert!(!cache.is_empty());
+        assert_eq!(store(&site, &cache), Err(QUEUE_BEHIND.to_owned()));
+    }
 
     /// An entry of `principal` on the catalog 7 and the model `m`, with
     /// the probe `probe` and one citation of the oid `oid`, stored at

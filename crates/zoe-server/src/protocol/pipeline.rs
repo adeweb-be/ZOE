@@ -563,6 +563,11 @@ impl Calls {
         self.ended.clone()
     }
 
+    /// Tell if a `register` of the connection passed.
+    pub(crate) fn is_registered(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// Tell if a call of the connection can have a trace context: the
     /// connection registered, and the server accepted `trace_context`.
     pub(crate) fn traces(&self) -> bool {
