@@ -68,6 +68,7 @@ use crate::protocol::maintenance::{Phase, Report, Unsettled};
 use crate::protocol::metrics::{self, Exported};
 use crate::protocol::{self, Pool};
 use crate::runtime::{Runtime, Tokio};
+use crate::serve::failures::AcceptFailures;
 
 /// The longest request head, in bytes, with the empty line at its end. A
 /// longer head gets 431.
@@ -1132,10 +1133,12 @@ fn scan(head: &[u8], from: usize) -> Scan {
     }
 }
 
-/// Serve the admin port on `listener` until the runtime stops.
+/// Serve the admin port on `listener` until the runtime stops. After an
+/// accept that fails, the loop waits (`AcceptFailures`).
 pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
     health.listens(&listener);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut failures = AcceptFailures::new("admin");
     let runtime: Arc<dyn Runtime> = Arc::new(Tokio);
     loop {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
@@ -1143,6 +1146,7 @@ pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
         };
         match listener.accept().await {
             Ok((stream, peer)) => {
+                failures.passed();
                 tokio::spawn(connection(
                     stream,
                     peer.to_string(),
@@ -1151,10 +1155,7 @@ pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
                     Some(permit),
                 ));
             }
-            Err(error) => {
-                tracing::warn!("admin accept failed: {error}");
-                tokio::task::yield_now().await;
-            }
+            Err(error) => failures.failed(&error).await,
         }
     }
 }

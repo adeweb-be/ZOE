@@ -42,7 +42,7 @@ On Apple systems, every sync of `OsVfs` calls `fsync(2)`: the sync of the databa
 
 - One protocol version and one set of conformance suites.
 - A site on Plone 6.0 upgrades Plone before it moves to ZOE.
-- The CI matrix has four interpreters and one platform: CI runs on Linux.
+- The CI matrix has four interpreters and one platform: CI runs on Linux. The amendment below says what each interpreter runs.
 - Free-threaded parallel commits in one process also need `persistent`, `BTrees` and `zodbpickle` to declare free-threading support upstream.
 - `just check`, the Rust tests, the Python tests, the benchmarks, `just tsan` and `just fuzz` run on macOS, and their results count. `just tsan` and `just fuzz` build for the target of the host. `just release binary` builds the static Linux binary and needs Linux, and so do the profiles `profiling` and `loupe`. `just release` builds in the Linux containers of Dagger.
 - On macOS, libFuzzer does not give the symbol `__sancov_lowest_stack`, so `just fuzz` traces the depth of the stack on Linux only. A ThreadSanitizer report on macOS names the functions by their v0 symbols, so `just tsan` finds the canary test by its name or by its symbol.
@@ -65,3 +65,27 @@ On Apple systems, every sync of `OsVfs` calls `fsync(2)`: the sync of the databa
 - ADR 0005, ZODB 6 and ZEO 6 only: Decision, "ZODB, ZEO and Plone".
 - ADR 0038, macOS is a target: Decision, "Platforms" and "What macOS changes"; its consequences are in Consequences.
 - ADR 0040, a sync on macOS is fsync(2): Decision, "A sync on macOS is fsync(2)"; its alternatives are in Alternatives.
+
+## Amendment (ZOE-468): the whole suite on two interpreters, a smoke set on the two others
+
+Status: accepted. It changes what a pull request runs on each interpreter. The targets stay the same.
+
+The four runs of the Python suite check mostly the same Rust code, one after the other, and they take nearly half of the time of `just test`.
+
+1. **The matrix.** `just test` runs the whole Python suite on 3.13 and 3.14t, and a smoke set on 3.12 and 3.14. 3.13 stands for the builds with the GIL, and 3.14t is the free-threaded build. Of the two, only 3.13 runs the test of `zoe export --parquet` that needs DuckDB, which the lock file holds for 3.12 and 3.13, and the storage suites on encrypted stores.
+2. **The build.** `just test` builds the wheel for each of the four interpreters, so code that does not compile for one of them fails the pull request.
+3. **The smoke set.** The variable `smoke` of the `justfile` lists its files:
+   - `test_package.py`: the import of the extension and of the modules of `zoe`, and the version of the wheel;
+   - `acceptance/test_storage.py`: `zoe.Storage` opens, commits, reads and raises the errors of ZODB, also from several threads;
+   - `test_zoe_reader.py`: the reader of ZOE, which builds the objects of a record through the C API of each version;
+   - `acceptance/test_config.py`: the `<zoe>` stanza, the `zoe://` URI and the environment twins;
+   - `client/test_native_skeleton.py`: the native client opens, commits, reads and gets invalidations, against `zoe serve` and against a stock ZEO server.
+4. **The four on demand.** `just test-python` runs the whole suite on the four interpreters, and `just test-python 3.12` on one. `just conformance` still runs on the four.
+
+What only a whole run on 3.12 and 3.14 finds:
+
+- A fault of one version in a part that the smoke set does not run: blobs; conflict resolution; pack and undo; the catalog, the text and the vector queries; the outbox and the derivations; the signal handlers; the persistent cache and the reconnection of the native client; the `zoe` command of the wheel; and `zoe.plone`, of which the smoke set imports some modules and runs nothing.
+- In these parts, a function of the standard library that 3.12 does not have, or that 3.14 removed or changed.
+- In these parts, a fault that a dependency (`persistent`, `BTrees`, `zodbpickle`, ZODB, ZEO) shows on 3.12 or on 3.14 with the GIL only.
+
+Such a fault passes a pull request, and the next run of `just test-python` finds it.

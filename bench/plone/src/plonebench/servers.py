@@ -12,15 +12,6 @@ from __future__ import annotations
 import re
 import urllib.request
 
-STATUS_COUNTERS = (
-    "loads",
-    "stores",
-    "commits",
-    "aborts",
-    "conflicts",
-    "conflicts_resolved",
-)
-
 
 def server_status(port: int, timeout: float = 30.0) -> dict | None:
     """Return `server_status` of the server, through a stock read-only

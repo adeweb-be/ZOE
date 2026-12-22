@@ -213,7 +213,8 @@ class Ci:
 
     @function
     async def test(self, source: Source) -> str:
-        """Run the Rust tests and the Python tests on every interpreter."""
+        """Run the Rust tests, then the whole Python suite on two
+        interpreters and a smoke set on the two others."""
         # The Python tests run the blob suite of ZODB, which opens a
         # committed blob for writing and expects a PermissionError. Root
         # gets none unless file modes apply. The tests of the backend

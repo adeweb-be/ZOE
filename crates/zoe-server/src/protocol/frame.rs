@@ -1,7 +1,7 @@
 //! The read and the write of the frames of the ZEO protocol on a stream.
 //! `zoe_wire::frame` holds the bytes of a frame: a 4-byte big-endian
-//! length, then the payload. The read of a frame has a limit, the option
-//! `--max-frame-size` of `zoe serve`.
+//! length, then the payload. The read of a frame has a limit: the option
+//! `--max-frame-size` of `zoe serve`, or less before `register`.
 
 use std::io::{self, IoSlice};
 
@@ -36,7 +36,7 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
     if len > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("a frame of {len} bytes is longer than --max-frame-size, {max} bytes"),
+            format!("a frame of {len} bytes is longer than the limit of {max} bytes"),
         ));
     }
     let len = len as usize;

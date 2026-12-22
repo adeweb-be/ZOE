@@ -49,12 +49,12 @@ from Products.ZCatalog.Catalog import Catalog
 from ZODB.POSException import ConflictError
 
 import zoe.kv
+from zoe.plone._sites import candidates
 
 __all__ = ["ZoeSecurityIndex", "install", "installed", "uninstall"]
 
 logger = logging.getLogger("zoe.plone.security")
 
-PERMISSION = "Access contents information"
 ATTRIBUTE = "_Access_contents_information_Permission"
 INDEX = "allowedRolesAndUsers"
 
@@ -964,29 +964,16 @@ def _install_all(db):
 
 
 def _sites(db):
-    """Return the paths of the sites of the root database `db` whose
-    catalog is in a writable database with KV namespaces: at the top of
-    the Zope root, and at or just below each mount point."""
+    """Return the paths of the sites of the root database `db` that
+    `zoe.plone._sites` finds and whose catalog is in a writable database
+    with KV namespaces."""
     from Products.CMFCore.interfaces import ISiteRoot
-
-    from zoe.plone.indexing import _mount_paths
 
     manager = transaction.TransactionManager()
     connection = db.open(transaction_manager=manager)
     try:
-        app = connection.root()["Application"]
-        candidates = list(app.objectValues())
-        for path, _ in _mount_paths():
-            try:
-                mounted = app.unrestrictedTraverse(path)
-            except (KeyError, AttributeError):
-                continue
-            candidates.append(mounted)
-            values = getattr(mounted, "objectValues", None)
-            if values is not None:
-                candidates.extend(values())
         out = []
-        for obj in candidates:
+        for obj in candidates(connection.root()["Application"]):
             base = aq_base(obj)
             if not ISiteRoot.providedBy(base):
                 continue

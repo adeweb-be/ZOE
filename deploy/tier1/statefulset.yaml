@@ -43,6 +43,10 @@ spec:
           # Set the tag to a release version.
           image: ghcr.io/adeweb-be/zoe:latest
           imagePullPolicy: IfNotPresent
+          # Each connection takes a file descriptor. A pod has no field for
+          # the limit of open files: the container runtime of the node sets
+          # it. The server raises its soft limit to the hard limit at its
+          # start and logs `the limit of open files`. Give 65536 or more.
           args: ["serve"]
           env:
             - name: ZOE_CONFIG

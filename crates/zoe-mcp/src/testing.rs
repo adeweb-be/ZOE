@@ -44,8 +44,11 @@ pub(crate) struct State {
     generations: [Tid; 2],
     /// The commit that took the row from every principal.
     withdrawn: Option<Tid>,
-    /// The scans of the two namespaces that the calls made.
+    /// The scans of the two namespaces that the calls made. The pages of
+    /// one namespace are one scan.
     pub(crate) scans: usize,
+    /// The most pairs of a page.
+    page: usize,
 }
 
 impl State {
@@ -88,6 +91,15 @@ impl State {
         self.queues[FAILED].remove(KEY);
         self.queues[WAITING].insert(KEY.to_vec(), PAGE.to_owned());
         self.commit(&[WAITING, FAILED]);
+    }
+
+    /// Commit an operation of another path in the namespace `name`, with a
+    /// key before that of the document. From then on, each page ends after
+    /// one pair, as a page with large values ends early.
+    pub(crate) fn put_before(&mut self, name: usize) {
+        self.queues[name].insert(b"before".to_vec(), "/other".to_owned());
+        self.page = 1;
+        self.commit(&[name]);
     }
 
     /// Commit an operation of another path.
@@ -144,6 +156,7 @@ impl Site {
                 generations: [Tid::ZERO; 2],
                 withdrawn: None,
                 scans: 0,
+                page: usize::MAX,
             }),
             step: Mutex::new(Box::new(|_, _| {})),
             store: Arc::new(store),
@@ -234,17 +247,20 @@ impl Catalogs for Site {
         Ok(None)
     }
 
-    fn kv_scan(&self, name: &str, start: Option<&[u8]>, _: u64) -> Result<Pairs, String> {
+    fn kv_scan(&self, name: &str, start: Option<&[u8]>, limit: u64) -> Result<Pairs, String> {
         let Some(place) = place(name) else {
             return Ok(vec![(CATALOG.0.to_be_bytes().to_vec(), Vec::new())]);
         };
         let mut state = self.state();
-        let scan = state.scans;
-        state.scans += 1;
-        (self.step.lock().unwrap())(&mut state, scan);
+        if start.is_none() {
+            let scan = state.scans;
+            state.scans += 1;
+            (self.step.lock().unwrap())(&mut state, scan);
+        }
         Ok(state.queues[place]
             .iter()
             .filter(|(key, _)| start.is_none_or(|start| key.as_slice() >= start))
+            .take(state.page.min(limit as usize))
             .map(|(key, path)| (key.clone(), json!({"path": path}).to_string().into_bytes()))
             .collect())
     }
