@@ -358,7 +358,8 @@ fn to_data_fs(
     // store. A wrong blob directory fails here, before the conversion
     // writes anything.
     let store = open_with_blobs(path, options)?;
-    // The guard runs before the conversion, so a refusal writes nothing.
+    // Both guards run before the conversion, so a refusal writes nothing.
+    // The guard of the classes reads each current record once more.
     let moved = moved_registries(&store).map_err(|e| store_failure(path, e))?;
     let classes = records_of_classes(&store, |class| class.starts_with(PLONE_PACKAGE))
         .map(|records| PloneClass::of(&records))

@@ -1,8 +1,9 @@
 //! The `zoe` command line.
 //!
-//! [`main`] parses the arguments, runs one subcommand and returns the exit
-//! code. The binary `zoe` and the console script of the `zoedb` wheel both
-//! call it, so both run the same code.
+//! [`main_with`] parses the arguments, runs one subcommand and returns the
+//! exit code. The binary `zoe` calls it through [`main`]. The console
+//! script of the `zoedb` wheel calls it with the resolver of Python of
+//! `zoe replay --python`. So both run the same code.
 //!
 //! Every option has a `ZOE_*` environment twin, and the help of the option
 //! names it. An option on the command line wins over its twin.
@@ -369,8 +370,8 @@ fn closed_by_reader(error: &io::Error) -> bool {
 /// Run the `zoe` command with `args`, the program name first, and return
 /// the exit code.
 ///
-/// The binary `zoe` and the console script of the `zoedb` wheel call this
-/// function. `zoe pack --days` reads the time of the system clock.
+/// The binary `zoe` calls this function. `zoe pack --days` reads the time
+/// of the system clock.
 pub fn main(args: Vec<OsString>) -> i32 {
     main_with(args, None)
 }

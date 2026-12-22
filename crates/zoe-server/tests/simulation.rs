@@ -1,9 +1,8 @@
 //! Acceptance test of the deterministic simulator (N18).
 //!
 //! The server and `zoe-client` run their own code on a simulated network
-//! and a simulated clock, with the store on the `MemVfs` of the core, in
-//! the way that the spike on deterministic simulation recommends. A seed
-//! decides the whole schedule. The simulator injects faults on the
+//! and a simulated clock, with the store on the `MemVfs` of the core. A
+//! seed decides the whole schedule. The simulator injects faults on the
 //! network: lost and late messages, partitions between a client and the
 //! server, and connections that close. Clients reconnect, as
 //! `ZEO.ClientStorage` does.
@@ -18,8 +17,7 @@
 //!   that the client knew to be committed before the load.
 //!
 //! A failing run prints `ZOE_SIM_SEED=<seed>`, and `ZOE_SIM_SEED` runs that
-//! seed alone. If the spike recommends another shape, the planner updates
-//! this skeleton before the card moves to Ready.
+//! seed alone.
 
 use std::time::{Duration, Instant};
 
