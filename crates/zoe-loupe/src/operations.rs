@@ -631,6 +631,11 @@ pub struct BackupState {
     pub marks: u64,
     /// The kept revisions of the copy.
     pub kept: u64,
+    /// The rows of vectors of the copy.
+    pub vectors: u64,
+    /// The rows of vectors of the dumps that the copy leaves out, because
+    /// an encrypted store holds no vector.
+    pub vectors_left_out: u64,
     /// Each difference between the copy and the store.
     pub differences: Vec<String>,
     /// The current records of the store that the dumps lack, because a
@@ -657,6 +662,8 @@ impl From<BackupCheck> for BackupState {
             deltas: restored.deltas,
             marks: restored.marks,
             kept: restored.kept,
+            vectors: restored.vectors,
+            vectors_left_out: restored.vectors_left_out,
             same: check.differences.is_empty() && check.missing == 0,
             differences: check.differences,
             missing: check.missing,
