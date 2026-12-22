@@ -720,8 +720,16 @@ fn tantivy_threads_child() {
     }
     #[cfg(target_os = "linux")]
     {
-        let names = threads();
-        let tantivy = names.iter().any(|n| n.starts_with("thrd-tantivy"));
+        let has_tantivy = |names: &[String]| names.iter().any(|n| n.starts_with("thrd-tantivy"));
+        // A commit of the index writer ends its thread and starts a new one,
+        // which sets its name after its start. So wait for the name.
+        let deadline = Instant::now() + WAIT;
+        let mut names = threads();
+        while registered && !has_tantivy(&names) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            names = threads();
+        }
+        let tantivy = has_tantivy(&names);
         let text = names.iter().any(|n| n == "zoe-text");
         assert_eq!(tantivy, registered, "{names:?}");
         assert_eq!(text, registered, "{names:?}");
