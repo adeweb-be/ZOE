@@ -142,21 +142,21 @@ Connected with an admin address, the screen "Live tail" shows each commit of the
 
 - Click a row to list every object of the commit. Click an object to open it in the object browser as of the tid of the commit. The field "As of" then holds that tid.
 - "User" hides the commits whose user does not hold the text. "Class" hides the commits without an object whose class holds the text, and shows only those objects. It reads the classes of every object of a commit, also of the objects past the first 100. The tail holds the first 64 classes of a commit, by name: a commit with more classes always stays, and its list of objects says so. "Path" takes a path from the Zope application, such as `/Plone/news`: press Enter, and Loupe reads the objects that the path reaches as of the last transaction, at most 100,000. The line under the filters gives that tid. The filter then hides the commits without one of them among their first 100 objects, and shows only those objects. An object that a later commit adds under the path shows only when the commit also changes an object of the path, as its container: press Enter in the field again to read the objects of the path again. Clear the field to remove the filter.
-- "Pause" stops the tail. A commit during the pause does not show. "Resume" reads the commits after the last one that the tail holds, so the pause loses no commit. When the stream of the feed ends, for example at a restart of the server, the tail connects again by itself and loses no commit either. The line above the buttons says what the tail does.
+- "Pause" stops the tail. A commit during the pause does not show. "Resume" reads the commits after the last one that the tail holds, so the pause loses no commit. When the stream of the feed ends, for example at a restart of the server, the tail connects again by itself and loses no commit either. When the server refuses the tail, for example for a storage that it does not serve, the tail stops: "Resume" tries again. The line above the buttons says what the tail does.
 - When the connection to the server is lost, the tail goes on by itself. "Reconnect", or a connect with the same admin address and storage, keeps the tail and its commits. When the last transaction of the server is before the last commit of the tail, as after the restore of a backup, the connect starts a new tail. Another connect, an open of a folder and "Disconnect" stop it.
 
 The tail holds the newest 10,000 commits, and the first 100 objects of each commit with the count of its objects. It does not show the lock waits, the conflicts or the size of a commit: the feed does not carry them.
 
 ## Writes on GET
 
-A GET or a HEAD request of Plone should not write. With `zoe.plone`, the transaction of a GET or a HEAD request holds the method of that request, and the screen "Writes on GET" counts the records that the transactions of GET and HEAD requests wrote, by class, as the metric `zoe_writes_on_get_total` of the server counts them (see [Metrics](monitoring.md#metrics)). A deletion and a write of a namespace count nothing.
+A GET or a HEAD request of Plone should not write. With `zoe.plone`, the transaction of a GET or a HEAD request holds the method of that request, and the screen "Writes on GET" counts the records that the transactions of GET and HEAD requests wrote, by class, as the metric `zoe_writes_on_get_total` of the server counts them (see [Metrics](monitoring.md#metrics)). A deletion, a record whose class does not decode and a write of a namespace count nothing.
 
-- "Since the connect" counts the commits of the live tail, from the change feed. It needs the admin address.
+- "Since the connect" counts the commits of the live tail, from the change feed, also those that the tail no longer holds. It needs the admin address. The feed gives the extension as JSON, so a method that is bytes and not a str counts here, and not in the metric or in a range.
 - "A range of transactions" reads the transactions from the tid in "From" to the tid in "To", both included, on a store folder and on a server. An empty "From" is the first transaction, and an empty "To" the last one. "Count" starts the walk, which shows its progress, and "Stop" stops it.
 
 A transaction whose extension the server or the folder cannot read counts as a transaction without the mark, and the report says how many there are. A server cannot give an extension that holds a value that msgpack cannot carry, such as an int of more than 64 bits; a folder reads it and counts its mark.
 
-Click a class to list its newest 20 transactions: the tid, the time, the method, the user, the number of records and the oids. Click an oid to open the object in the object browser as of the tid of its transaction.
+Click a class to list its newest 20 transactions: the tid, the time, the method, the user, the number of records and the first 100 oids. Click an oid to open the object in the object browser as of the tid of its transaction.
 
 ## The operations screen
 
