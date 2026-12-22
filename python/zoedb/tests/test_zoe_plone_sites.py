@@ -28,6 +28,10 @@ Plone do.
   and logs each one once. A catalog that is gone is not one of them.
 - `uninstall()` also refuses while a site that does not load holds a
   `ZoeTextIndex`.
+- While one site does not load, the catalog mirror registers the other one,
+  the indexer of a new process serves it, and the backend `security` puts
+  its index into it. The uninstall of `security` changes it and names the
+  site that does not load; after the repair, a second call does the rest.
 """
 
 import atexit
@@ -37,12 +41,15 @@ import sys
 import time
 import types
 
+import Products
 import pytest
 import transaction
 import ZODB
 from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
+from Products.PluginIndexes.interfaces import IPluggableIndex
+from Products.PluginIndexes.KeywordIndex.KeywordIndex import KeywordIndex
 from Products.ZCatalog.ZCatalog import ZCatalog
 from Products.ZCTextIndex.Lexicon import CaseNormalizer, Splitter
 from Products.ZCTextIndex.ZCTextIndex import PLexicon, ZCTextIndex
@@ -56,6 +63,7 @@ from ZODB.POSException import (
     Unsupported,
 )
 from ZODB.utils import oid_repr, u64
+from zope.component import getGlobalSiteManager
 from zope.component.interfaces import ISite
 from zope.interface import Interface, implementer
 from zope.lifecycleevent import ObjectAddedEvent, ObjectRemovedEvent
@@ -457,3 +465,163 @@ def test_the_uninstall_sees_the_text_index_of_a_site_that_does_not_load(db, lost
         backend.uninstall()
     assert backend.installed()
     assert keys(db) == {oid}
+
+
+ERRORS = [POSKeyError, StorageSystemError]
+
+
+class LocalSite(Site):
+    """A site that can be the local site of zope.component."""
+
+    def getSiteManager(self):
+        return getGlobalSiteManager()
+
+    def setSiteManager(self, manager):
+        raise NotImplementedError
+
+
+def lose(db, lost, error, *names):
+    """Make the record of an object at the top of the Zope root, or below
+    it, not load, with `error`. Return its oid."""
+    with application(db) as app:
+        obj = app
+        for name in names:
+            obj = getattr(obj, name)
+        oid = obj._p_oid
+    lost[oid] = error(oid)
+    db.cacheMinimize()
+    return oid
+
+
+@pytest.mark.parametrize("error", ERRORS)
+def test_a_start_registers_the_sites_that_load(db, lost, error):
+    oids = {name: add_site(db, f"/{name}", kind=None) for name in ("other", "site")}
+    commit_kv(
+        db.storage,
+        *(("delete", "durable", backend.NAMESPACE, oid) for oid in oids.values()),
+    )
+    lose(db, lost, error, "other")
+    backend.register(db)
+    assert keys(db) == {oids["site"]}
+    # The site loads again: the next start registers it.
+    lost.clear()
+    backend.register(db)
+    assert keys(db) == set(oids.values())
+
+
+@pytest.mark.parametrize("error", ERRORS)
+def test_a_new_indexer_serves_the_sites_that_load(db, lost, monkeypatch, error):
+    # `_uid` needs plone.uuid.
+    monkeypatch.setattr(indexing, "_uid", lambda obj: None)
+    # The indexer makes the site the local site.
+    manager = LocalSite.getSiteManager
+    monkeypatch.setattr(Site, "getSiteManager", manager, raising=False)
+    add_site(db, "/other", kind=None)
+    add_site(db, "/site", kind=None)
+    # A save deleted the object, and the process stopped.
+    with application(db) as app:
+        app.site._delObject("doc")
+        name = indexing.queue_name(app.site.portal_catalog._p_oid)
+        queue = zoe.kv.Namespace(app._p_jar, "durable", name)
+        operation = indexing.encode("unindex", "/site/doc", (), True)
+        queue.set(indexing.make_key(1, b"\0" * 8, 0), operation)
+        transaction.commit()
+    lose(db, lost, error, "other")
+    service = indexing._Service(db, db)
+    atexit.unregister(service.stop)
+    monkeypatch.setitem(indexing._services, id(db), service)
+    service._find_sites()
+    assert service._sites == {("", "site")}
+    service._serve(("", "site"))
+    with application(db) as app:
+        assert not zoe.kv.Namespace(app._p_jar, "durable", name).scan()
+        assert not list(app.site.portal_catalog._catalog.uids)
+    # The site loads again: the next search finds it.
+    lost.clear()
+    service._find_sites()
+    assert service._sites == {("", "site"), ("", "other")}
+
+
+@pytest.fixture
+def secured(db, lost, monkeypatch):
+    """The sites `site` and `other` at the top of the Zope root, each with
+    the stock index of the security. Stand-ins of the modules of CMFCore
+    give the methods that the backend `security` replaces."""
+
+    class CatalogAware:
+        def reindexObjectSecurity(self, skip_self=False):
+            raise NotImplementedError
+
+    class MembershipTool:
+        def deleteLocalRoles(self, obj, member_ids, REQUEST=None):
+            raise NotImplementedError
+
+    for kind in (CatalogAware, MembershipTool):
+        name = {"CatalogAware": "CMFCatalogAware"}.get(kind.__name__, kind.__name__)
+        module = types.ModuleType(f"Products.CMFCore.{name}")
+        setattr(module, kind.__name__, kind)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    stock = {
+        "name": "KeywordIndex",
+        "interfaces": (IPluggableIndex,),
+        "instance": KeywordIndex,
+    }
+    monkeypatch.setattr(Products, "meta_types", (stock,), raising=False)
+    monkeypatch.setattr(security, "_root", {"db": db})
+    with application(db) as app:
+        for name in ("site", "other"):
+            app._setObject(name, LocalSite(name), set_owner=False)
+            tool = ZCatalog("portal_catalog")
+            app[name]._setObject("portal_catalog", tool, set_owner=False)
+            app[name].portal_catalog.addIndex(security.INDEX, "KeywordIndex")
+        transaction.commit()
+    yield CatalogAware
+    lost.clear()
+    security.uninstall()
+
+
+def index_of(db, name):
+    """Return the class of the security index of the site `name`."""
+    with application(db) as app:
+        catalog = app[name].portal_catalog._catalog
+        return type(catalog.indexes[security.INDEX])
+
+
+@pytest.mark.parametrize("error", ERRORS)
+def test_the_security_index_goes_into_the_sites_that_load(db, lost, secured, error):
+    lose(db, lost, error, "other")
+    security.install()
+    security._join()
+    assert index_of(db, "site") is security.ZoeSecurityIndex
+    lost.clear()
+    assert index_of(db, "other") is KeywordIndex
+
+
+@pytest.mark.parametrize("error", ERRORS)
+@pytest.mark.parametrize("damaged", ["site", "catalog"])
+def test_the_security_uninstall_names_a_site_that_does_not_load(
+    db, lost, secured, error, damaged
+):
+    stock = secured.reindexObjectSecurity
+    security.install()
+    security._join()
+    assert index_of(db, "site") is security.ZoeSecurityIndex
+    assert index_of(db, "other") is security.ZoeSecurityIndex
+    if damaged == "site":
+        name = oid_repr(lose(db, lost, error, "other"))
+    else:
+        # The search finds the site, and the change of the index fails.
+        lose(db, lost, error, "other", "portal_catalog", "_catalog")
+        name = "/other"
+    for _ in range(2):
+        with pytest.raises(StorageError, match=name) as raised:
+            security.uninstall()
+        assert "/site" not in str(raised.value)
+        assert not security.installed()
+        assert secured.reindexObjectSecurity is stock
+        assert index_of(db, "site") is KeywordIndex
+    # The site loads again: the next call does the rest.
+    lost.clear()
+    assert index_of(db, "other") is security.ZoeSecurityIndex
+    security.uninstall()
+    assert index_of(db, "other") is KeywordIndex

@@ -7,22 +7,29 @@ catalog (`zoe.plone.catalog`). The paths of the catalog give the place of
 the site. So a site in a folder whose catalog has no key, or holds no
 path, is not found.
 
-A record that does not load can hide a site from the search. The search
-logs this once for each catalog, and tells it to a caller that asks.
+An error of the store can hide a site from the search. The search finds
+the other sites all the same. It logs once what it does not reach, and
+tells it to a caller that asks.
 """
 
+import contextlib
 import logging
 import weakref
 
 from transaction.interfaces import TransientError
-from ZODB.POSException import POSKeyError, StorageError, Unsupported
+from ZODB.POSException import (
+    MountedStorageError,
+    POSKeyError,
+    StorageError,
+    Unsupported,
+)
 from ZODB.utils import oid_repr
 
 import zoe.kv
 
 logger = logging.getLogger("zoe.plone.sites")
 
-# The oids that `_missed` logged, by their database.
+# The places that `_skipping` logged, by their root database.
 _logged = weakref.WeakKeyDictionary()
 
 
@@ -35,50 +42,39 @@ def candidates(app, database=None, unreached=None):
     mount points, and its registered catalogs. The caller checks that an
     object is a site. An object can come twice.
 
-    An error of the store can hide the site of a registered catalog, or an
-    object at the top of the root. With the dict `unreached`, the search
-    skips it, and adds the error to the dict by the name of the database
-    and the oid of the catalog or the object. Without the dict, the search
-    skips only the site of a catalog, and only for a `POSKeyError`. Another
-    error goes to the caller. A catalog without a record is gone: it is not
-    in the dict."""
+    The search skips an object, a mount point and the site of a registered
+    catalog that an error of the store hides. The dict `unreached`, if any,
+    gets the error, by the name of the database and the oid of the object or
+    the catalog, or the path of the mount point. A `TransientError` goes to
+    the caller. A catalog without a record is gone: it is not in the
+    dict."""
     from Acquisition import aq_base
 
     from zoe.plone.indexing import _mount_paths
 
     jar = aq_base(app)._p_jar
     root = jar.db()
+    if unreached is None:
+        unreached = {}
     found = []
     if database is None or database == root.database_name:
         found.extend(app.objectValues())
     for path, name in _mount_paths():
         if database is not None and database != name:
             continue
-        try:
-            mounted = app.unrestrictedTraverse(path)
-        except (KeyError, AttributeError):
-            continue
-        found.append(mounted)
-        values = getattr(mounted, "objectValues", None)
-        if values is not None:
-            found.extend(values())
+        with _skipping(root, (name, path), unreached):
+            found.extend(_mounted(app, path))
     known = set()
     loaded = []
     for obj in found:
-        try:
+        with _skipping(root, _place_of(aq_base(obj)), unreached):
             known.add(_place_of(catalog_of(obj)))
-        except (POSKeyError, StorageError) as error:
-            if unreached is None or isinstance(error, TransientError):
-                raise
-            base = aq_base(obj)
-            _missed(base._p_jar.db(), base._p_oid, error, unreached)
-            continue
-        loaded.append(obj)
+            loaded.append(obj)
     names = list(root.databases) if database is None else [database]
     for name in names:
         if _has_keys(root.databases.get(name)):
             connection = jar.get_connection(name)
-            loaded.extend(_registered(app, connection, known, unreached))
+            loaded.extend(_registered(app, root, connection, known, unreached))
     return loaded
 
 
@@ -112,11 +108,20 @@ def load_catalog(connection, oid):
     return catalog
 
 
-def _place_of(catalog):
-    """Return the name of the database of `catalog` and its oid, or None
-    for a catalog that is in no database."""
-    jar = getattr(catalog, "_p_jar", None)
-    return None if jar is None else (jar.db().database_name, catalog._p_oid)
+def text_of(place):
+    """Return the text for the place `place`, a key of the dict `unreached`
+    of `candidates`."""
+    database, where = place
+    if isinstance(where, bytes):
+        where = oid_repr(where)
+    return f"{where} of the database {database!r}"
+
+
+def _place_of(obj):
+    """Return the name of the database of `obj` and its oid, or None for an
+    object that is in no database."""
+    jar = getattr(obj, "_p_jar", None)
+    return None if jar is None else (jar.db().database_name, obj._p_oid)
 
 
 def _has_keys(db):
@@ -130,30 +135,69 @@ def _has_keys(db):
     return True
 
 
-def _missed(db, oid, error, unreached):
-    """Add to the dict `unreached`, if any, the error of the store that
-    hides the catalog or the object `oid` of the database `db`. Log it the
-    first time."""
-    logged = _logged.setdefault(db, set())
-    if oid not in logged:
-        logged.add(oid)
-        logger.warning(
-            "sites: a record does not load, so the search does not reach the site"
-            " of %s in the database %r: %s: %s",
-            oid_repr(oid),
-            db.database_name,
-            type(error).__name__,
-            error,
-        )
-    if unreached is not None:
+@contextlib.contextmanager
+def _skipping(root, place, unreached):
+    """Run a block that reads the object at `place`. At an error of the
+    store, skip the rest of the block, add the error to the dict `unreached`,
+    and log it the first time for the root database `root`. A
+    `TransientError` goes to the caller."""
+    try:
+        yield
+    except TransientError:
+        raise
+    except (POSKeyError, StorageError) as error:
         # The traceback holds the objects of the connection.
-        unreached[db.database_name, oid] = error.with_traceback(None)
+        unreached[place] = error.with_traceback(None)
+        logged = _logged.setdefault(root, set())
+        if place not in logged:
+            logged.add(place)
+            logger.warning(
+                "sites: the search does not reach %s: %s: %s",
+                text_of(place),
+                type(error).__name__,
+                error,
+            )
 
 
-def _registered(app, connection, known, unreached):
+def _mounted(app, path):
+    """Return the object at the mount point `path` and the objects just
+    below it, or nothing when no object is there."""
+    from zoe.plone.indexing import _held_object
+
+    mounted = _held_object(app, path)
+    if mounted is not None:
+        mounted = _through_mount(mounted)
+    if mounted is None:
+        return []
+    values = getattr(mounted, "objectValues", None)
+    return [mounted, *(values() if values is not None else ())]
+
+
+def _through_mount(obj):
+    """Return `obj`, an item of a container. When its database gives no
+    object, a mount point of Products.ZODBMountPoint hides the error, and
+    is itself the item. Then return None when the database holds no object
+    there, and raise `MountedStorageError` for another error."""
+    from Acquisition import aq_base
+    from zExceptions import NotFound
+
+    base = aq_base(obj)
+    if not getattr(type(base), "_isMountedObject", False):
+        return obj
+    _type, error, _traceback = base._v_connect_error or (None, None, None)
+    missing = isinstance(error, (KeyError, AttributeError, NotFound))
+    if missing and not isinstance(error, POSKeyError):
+        return None
+    raise MountedStorageError(
+        f"the mount point {base.getId()} gives no object:"
+        f" {type(error).__name__}: {error}"
+    )
+
+
+def _registered(app, root, connection, known, unreached):
     """Yield the site of each registered catalog of the database of
-    `connection` whose place is not in `known`. `candidates` tells what
-    `unreached` gets."""
+    `connection` whose place is not in `known`. `root` is the root database.
+    An error that hides a site goes to the dict `unreached`."""
     from zoe.plone.catalog import NAMESPACE
 
     name = connection.db().database_name
@@ -162,16 +206,11 @@ def _registered(app, connection, known, unreached):
         oid = bytes(key)
         if (name, oid) in known:
             continue
-        try:
+        site = None
+        with _skipping(root, (name, oid), unreached):
             catalog = load_catalog(connection, oid)
-            site = None if catalog is None else _site_of(app, catalog)
-        except TransientError:
-            raise
-        except (POSKeyError, StorageError) as error:
-            if unreached is None and not isinstance(error, POSKeyError):
-                raise
-            _missed(connection.db(), oid, error, unreached)
-            continue
+            if catalog is not None:
+                site = _site_of(app, catalog)
         if site is not None:
             yield site
 
@@ -194,7 +233,9 @@ def _site_of(app, catalog):
         if has is None or not has(name):
             return None
         # `_getOb` takes no object by acquisition.
-        found = found._getOb(name)
+        found = _through_mount(found._getOb(name))
+        if found is None:
+            return None
         if catalog_of(found) is catalog:
             return found
     return None
