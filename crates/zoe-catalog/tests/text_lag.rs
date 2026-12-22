@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zoe_catalog::testing::{self, TextOp};
-use zoe_catalog::text::{CatalogSettings, TextConfig};
-use zoe_catalog::{Config, Mirrors, Opener, Reads};
+use zoe_catalog::text::CatalogSettings;
+use zoe_catalog::{Hooks, Mirrors};
 use zoe_core::testing::fresh_dir;
 use zoe_core::{Flavour, Store};
+
+mod common;
 
 /// The catalog whose settings name no text index.
 const NONE: u64 = 0x100;
@@ -20,17 +22,8 @@ const NONE: u64 = 0x100;
 const BROKEN: u64 = 0x200;
 
 fn start(store: &Arc<Store>, dir: &Path) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let config = Config {
-        wait: Duration::from_millis(200),
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only: false,
-        },
-        ..Config::default()
-    };
-    Mirrors::start(open, store.last_transaction().0, config)
+    let wait = Duration::from_millis(200);
+    common::text::start(store, dir, false, wait, Hooks::default())
 }
 
 #[test]

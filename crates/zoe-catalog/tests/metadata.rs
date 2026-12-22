@@ -9,8 +9,6 @@
 //! it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value as Json;
 use zoe_catalog::build::build;
@@ -21,59 +19,15 @@ use zoe_catalog::query::View;
 use zoe_catalog::read::{Node, Record, node};
 use zoe_catalog::testing;
 use zoe_catalog::value::Val;
-use zoe_catalog::{
-    Columns, Config, Mirrors, Opener, Reads, Reply, Wire, decode_plan, decode_request, encode_reply,
-};
-use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
+use zoe_catalog::{Columns, Config, Reply, Wire, decode_plan, decode_request, encode_reply};
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
+
+use common::data::{catalog_of, hex, records, rids, wire};
+use common::mirrors::{WAIT, mirrors, store};
 
 fn data() -> Json {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/metadata.json"
-    ))
-    .expect("the test data");
-    serde_json::from_str(&text).expect("JSON")
-}
-
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len() / 2)
-        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect()
-}
-
-fn records(json: &Json) -> Vec<(u64, Vec<u8>)> {
-    json.as_object()
-        .expect("records")
-        .iter()
-        .map(|(oid, data)| {
-            (
-                u64::from_str_radix(oid, 16).expect("an oid"),
-                hex(data.as_str().expect("hex")),
-            )
-        })
-        .collect()
-}
-
-/// The plan as the client sends it.
-fn wire(json: &Json) -> Wire {
-    match json {
-        Json::Null => Wire::Nil,
-        Json::Bool(b) => Wire::Bool(*b),
-        Json::Number(n) => match n.as_i64() {
-            Some(i) => Wire::Int(i),
-            None => Wire::Float(n.as_f64().expect("a number")),
-        },
-        Json::String(s) => Wire::Str(s.clone()),
-        Json::Array(items) => Wire::Array(items.iter().map(wire).collect()),
-        Json::Object(map) => Wire::Map(
-            map.iter()
-                .map(|(k, v)| (Wire::Str(k.clone()), wire(v)))
-                .collect(),
-        ),
-    }
+    common::data::data("metadata.json")
 }
 
 /// The msgpack value of a cell of the test data, with the arguments of a
@@ -155,28 +109,6 @@ fn expected_row(version: &Json, rid: i32) -> Option<Wire> {
         Json::Null => None,
         row => Some(cell_of(row)),
     }
-}
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>, config: Config) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-fn catalog_of(data: &Json) -> u64 {
-    u64::from_str_radix(data["catalog"].as_str().unwrap(), 16).unwrap()
-}
-
-fn rids(json: &Json) -> Vec<i32> {
-    json.as_array()
-        .expect("rids")
-        .iter()
-        .map(|r| r.as_i64().expect("a rid") as i32)
-        .collect()
 }
 
 /// Checks the rows and the paths of `reply` against the brains of `version`.

@@ -20,13 +20,14 @@ use zoe_catalog::overlay::{PROVISIONAL, is_provisional};
 use zoe_catalog::query::View;
 use zoe_catalog::testing::{self, CatalogModel, IO, IndexKind, TreeRecord, tree_record};
 use zoe_catalog::value::Val;
-use zoe_catalog::{
-    Columns, Config, Mirrors, Opener, Plan, Reads, Reason, Reply, Status, Wire, decode_request,
-};
+use zoe_catalog::{Columns, Config, Mirrors, Plan, Reason, Reply, Status, decode_request};
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
+
+use common::data::wire;
+use common::mirrors::{WAIT, mirrors as mirrors_with, ready_at, store};
+use common::model::{COLUMNS, TYPES, s, strip};
 
 const KINDS: [(&str, IndexKind); 8] = [
     ("portal_type", IndexKind::Field),
@@ -42,36 +43,10 @@ const KINDS: [(&str, IndexKind); 8] = [
     ("getId", IndexKind::Field),
 ];
 
-const COLUMNS: [&str; 2] = ["getId", "Title"];
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
 const WORDS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, Config::default())
-}
-
 fn commit(store: &Store, mirrors: Option<&Mirrors>, records: &[(u64, Vec<u8>)]) -> u64 {
-    let tid = testing::commit(store, records, &[], &[]).expect("a commit");
-    if let Some(mirrors) = mirrors {
-        mirrors.committed(tid);
-    }
-    tid
-}
-
-fn ready_at(mirrors: &Mirrors, catalog: u64, tid: u64) -> bool {
-    mirrors.wait_for(catalog, WAIT, |s| {
-        s.is_some_and(|s| s.state == "ready" && s.applied >= Some(tid))
-    })
-}
-
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
+    common::mirrors::commit(store, mirrors, records, &[])
 }
 
 /// The path of the entry `i`, in one of four folders.
@@ -107,22 +82,6 @@ fn add_at(m: &mut CatalogModel, i: i32, turn: i32, path: &str) {
 
 fn add(m: &mut CatalogModel, i: i32, turn: i32) {
     add_at(m, i, turn, &path_of(i));
-}
-
-/// A plan in the form of section 8, from JSON.
-fn wire(json: &Json) -> Wire {
-    match json {
-        Json::Null => Wire::Nil,
-        Json::Bool(b) => Wire::Bool(*b),
-        Json::Number(n) => Wire::Int(n.as_i64().expect("an int")),
-        Json::String(s) => Wire::Str(s.clone()),
-        Json::Array(items) => Wire::Array(items.iter().map(wire).collect()),
-        Json::Object(map) => Wire::Map(
-            map.iter()
-                .map(|(k, v)| (Wire::Str(k.clone()), wire(v)))
-                .collect(),
-        ),
-    }
 }
 
 fn keys(index: &str, values: Json) -> Json {
@@ -190,15 +149,6 @@ fn plans() -> Vec<(Plan, Columns)> {
     ]
 }
 
-fn strip(answer: Result<Reply, zoe_catalog::Fallback>) -> Result<Reply, Reason> {
-    answer
-        .map(|mut reply| {
-            reply.trace = Default::default();
-            reply
-        })
-        .map_err(|f| f.reason)
-}
-
 fn answers(mirrors: &Mirrors, catalog: u64, tid: u64) -> Vec<Result<Reply, Reason>> {
     plans()
         .iter()
@@ -238,7 +188,7 @@ fn prepared() -> (Arc<Store>, Mirrors, CatalogModel, u64) {
         add(&mut m, i, 0);
     }
     let tid = testing::commit(&store, &m.records(), &[m.key()], &[]).expect("a commit");
-    let mirrors = mirrors(&store);
+    let mirrors = mirrors_with(&store, Config::default());
     assert!(ready_at(&mirrors, m.oid(), tid));
     (store, mirrors, m, tid)
 }
@@ -367,12 +317,6 @@ fn a_node_whose_shape_a_later_commit_changed_gives_overlay() {
     let found = mirrors.query_overlay(catalog, first + 1, plan, columns, &records);
     assert_eq!(found.map_err(|f| f.reason), Err(Reason::Overlay));
     mirrors.stop();
-}
-
-fn mirrors_with(store: &Arc<Store>, config: Config) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, config)
 }
 
 #[test]

@@ -13,11 +13,11 @@ use zoe_catalog::value::Val;
 use zoe_core::Store;
 use zoe_core::vfs::MemVfs;
 
-const ROWS: i32 = 20_000;
+mod common;
 
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
-}
+use common::model::s;
+
+const ROWS: i32 = 20_000;
 
 /// The keys of the row `i`: four shared keys, one of them twice, and a
 /// key of its own. So the KeywordIndex holds 100,000 pairs.

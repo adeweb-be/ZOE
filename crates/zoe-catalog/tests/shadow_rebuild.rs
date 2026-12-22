@@ -18,17 +18,18 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 use zoe_catalog::build::build;
 use zoe_catalog::query::View;
-use zoe_catalog::testing::{self, CatalogModel, IndexKind};
+use zoe_catalog::testing::{CatalogModel, IndexKind};
 use zoe_catalog::value::Val;
-use zoe_catalog::{Clause, Columns, Config, Hooks, Mirrors, Opener, Plan, Reads, Reason, Reply};
+use zoe_catalog::{Clause, Columns, Config, Hooks, Mirrors, Plan, Reason, Reply};
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
+
+use common::mirrors::{WAIT, commit, mirrors, store};
+use common::model::{self, COLUMNS, TYPES, strip};
 
 /// One test at a time: a hook that holds a build or a shadow rebuild holds
 /// the one-build lock of the process, so it holds the builds of the other
@@ -48,35 +49,8 @@ const KINDS: [(&str, IndexKind); 4] = [
     ("created", IndexKind::Date),
 ];
 
-const COLUMNS: [&str; 2] = ["getId", "Title"];
-
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
-
 /// The entries of a new catalog.
 const ENTRIES: usize = 200;
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>, config: Config) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-fn commit(
-    store: &Store,
-    mirrors: Option<&Mirrors>,
-    records: &[(u64, Vec<u8>)],
-    keys: &[[u8; 8]],
-) -> u64 {
-    let tid = testing::commit(store, records, keys, &[]).expect("a commit");
-    if let Some(mirrors) = mirrors {
-        mirrors.committed(tid);
-    }
-    tid
-}
 
 /// Catalogs the entry `i` as of the turn `turn`: its state and its title
 /// follow the turn.
@@ -119,13 +93,7 @@ fn edit(m: &mut CatalogModel, turn: usize) {
 }
 
 fn clause(index: &str, key: &str) -> Clause {
-    Clause {
-        index: index.into(),
-        keys: vec![Val::Str(key.into())],
-        and: false,
-        range: None,
-        not: Vec::new(),
-    }
+    model::clause(index, vec![model::s(key)])
 }
 
 fn plan(clauses: Vec<Clause>, sort: Option<&str>) -> Plan {
@@ -193,13 +161,6 @@ fn plans() -> Vec<(&'static str, Plan, Columns)> {
     ]
 }
 
-fn strip(found: Result<Reply, Reason>) -> Result<Reply, Reason> {
-    found.map(|mut reply| {
-        reply.trace = Default::default();
-        reply
-    })
-}
-
 /// The answer of a mirror built from scratch at `tid`.
 fn fresh(
     store: &Store,
@@ -210,11 +171,7 @@ fn fresh(
 ) -> Result<Reply, Reason> {
     let built = build(store, catalog, tid, 2, &|_| true).expect("a build");
     let over = Default::default();
-    strip(
-        View::new(&built.base, &over)
-            .query_rows(plan, columns)
-            .map_err(|f| f.reason),
-    )
+    strip(View::new(&built.base, &over).query_rows(plan, columns))
 }
 
 fn answer(
@@ -224,11 +181,7 @@ fn answer(
     plan: &Plan,
     columns: &Columns,
 ) -> Result<Reply, Reason> {
-    strip(
-        mirrors
-            .query_rows(catalog, tid + 1, plan, columns)
-            .map_err(|f| f.reason),
-    )
+    strip(mirrors.query_rows(catalog, tid + 1, plan, columns))
 }
 
 /// A hook that holds its caller while it is on, and tells each call.

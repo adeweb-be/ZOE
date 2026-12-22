@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value as Json;
 use zoe_catalog::testing::{
@@ -20,13 +19,14 @@ use zoe_catalog::testing::{
 };
 use zoe_catalog::value::Val;
 use zoe_catalog::{
-    Config, Fallback, Mirrors, Opener, PlanError, Reads, Reason, Reply, Wire, decode_ordered,
-    decode_typed,
+    Config, Fallback, Mirrors, PlanError, Reason, Reply, Wire, decode_ordered, decode_typed,
 };
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
+
+use common::data::{hex, same_answer, wire};
+use common::mirrors::{mirrors, ready_at, store};
 
 const GOPIP: &str = "getObjPositionInParent";
 
@@ -45,46 +45,7 @@ const COLUMNS: [&str; 1] = ["getId"];
 const FOLDERS: [&str; 4] = ["/site", "/site/f0", "/site/f1", "/site/f0/sub"];
 
 fn data() -> Json {
-    let path = format!("{}/tests/data/order.json", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(path).expect("the test data");
-    serde_json::from_str(&text).expect("JSON")
-}
-
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len() / 2)
-        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect()
-}
-
-fn wire(json: &Json) -> Wire {
-    match json {
-        Json::Null => Wire::Nil,
-        Json::Bool(b) => Wire::Bool(*b),
-        Json::Number(n) => Wire::Int(n.as_i64().expect("an int")),
-        Json::String(s) => Wire::Str(s.clone()),
-        Json::Array(items) => Wire::Array(items.iter().map(wire).collect()),
-        Json::Object(map) => Wire::Map(
-            map.iter()
-                .map(|(k, v)| (Wire::Str(k.clone()), wire(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, Config::default())
-}
-
-fn ready_at(mirrors: &Mirrors, catalog: u64, tid: u64) -> bool {
-    mirrors.wait_for(catalog, WAIT, |s| {
-        s.is_some_and(|s| s.state == "ready" && s.applied >= Some(tid))
-    })
+    common::data::data("order.json")
 }
 
 /// The oids of the annotations, the order and the positions of a folder.
@@ -229,34 +190,6 @@ fn answer(
         .map_err(|f: Fallback| f.reason)
 }
 
-/// Checks a reply, or a refusal, against an answer of the test data.
-fn same_answer(got: &Result<Reply, Reason>, expected: &Json, what: &str) {
-    if let Some(reason) = expected["f"].as_str() {
-        assert_eq!(
-            got.as_ref().map_err(|r| r.name()).err(),
-            Some(reason),
-            "{what}: the refusal"
-        );
-        return;
-    }
-    let reply = got
-        .as_ref()
-        .unwrap_or_else(|r| panic!("{what}: refused with {}", r.name()));
-    let rids: Vec<i32> = expected["r"]
-        .as_array()
-        .expect("rids")
-        .iter()
-        .map(|r| r.as_i64().expect("a rid") as i32)
-        .collect();
-    assert_eq!(reply.rids, rids, "{what}: the rids");
-    assert_eq!(Some(reply.len), expected["n"].as_i64(), "{what}: len()");
-    assert_eq!(
-        Some(reply.actual),
-        expected["a"].as_i64(),
-        "{what}: actual_result_count"
-    );
-}
-
 /// Checks each query of the data at `tid` against the answers of `state`.
 fn check_state(mirrors: &Mirrors, catalog: u64, tid: u64, data: &Json, state: &Json) {
     let name = state["name"].as_str().expect("a name");
@@ -284,7 +217,7 @@ fn prepared(data: &Json, last: &str) -> (Arc<Store>, Mirrors, CatalogModel, Vec<
         let tid = testing::commit(&store, &found, &keys, &[]).expect("a commit");
         match &started {
             Some(mirrors) => mirrors.committed(tid),
-            None => started = Some(mirrors(&store)),
+            None => started = Some(mirrors(&store, Config::default())),
         }
         let mirrors = started.as_ref().expect("the mirrors");
         assert!(ready_at(mirrors, m.oid(), tid));

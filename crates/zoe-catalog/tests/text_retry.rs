@@ -27,16 +27,18 @@ use std::time::{Duration, Instant, SystemTime};
 use zoe_catalog::testing::{self, TextOp};
 use zoe_catalog::text::clause;
 use zoe_catalog::text::{
-    CatalogSettings, IndexSettings, TextConfig, TextError, TextErrorKind, TextState, engine, index,
+    CatalogSettings, IndexSettings, TextError, TextErrorKind, TextState, engine, index,
 };
-use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
+use zoe_catalog::{Hooks, Mirrors, Wire};
 use zoe_core::testing::{
     Captured, capture_events, events, fresh_dir, kv_row_key, read_kv_frame, write_kv_frame,
     write_text_txn_key,
 };
 use zoe_core::{Flavour, Oid, Options, Store, Tid};
 
-const WAIT: Duration = Duration::from_secs(60);
+mod common;
+
+use common::text::{LONG_WAIT as WAIT, atom, clause_of, counted};
 
 /// Commit `ops` of `catalog`. Return the tid.
 fn commit(store: &Store, catalog: u64, ops: &[TextOp<'_>]) -> u64 {
@@ -54,12 +56,7 @@ fn register(store: &Store, catalog: u64) {
 
 /// The delta that gives `rid` the text `kalo`.
 fn set(rid: i32) -> TextOp<'static> {
-    TextOp::Set {
-        index: "Title",
-        rid,
-        language: "en",
-        text: "kalo",
-    }
+    common::text::set("Title", rid, "kalo")
 }
 
 /// Start the mirrors of `store`, with its text indexes in `dir`.
@@ -70,46 +67,17 @@ fn start(store: &Arc<Store>, dir: &Path, hooks: Hooks) -> Mirrors {
 /// Start the mirrors as `start` does, with a read-only open of the text
 /// indexes for `read_only`.
 fn start_as(store: &Arc<Store>, dir: &Path, hooks: Hooks, read_only: bool) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let config = Config {
-        wait: Duration::from_millis(300),
-        hooks,
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only,
-        },
-        ..Config::default()
-    };
-    Mirrors::start(open, store.last_transaction().0, config)
+    common::text::start(store, dir, read_only, Duration::from_millis(300), hooks)
 }
 
 /// Wait until the index of `catalog` holds the deltas up to `tid`.
 fn ready_at(mirrors: &Mirrors, catalog: u64, tid: u64) {
-    let texts = mirrors.texts().expect("the text indexes");
-    assert!(
-        texts.wait_for(catalog, WAIT, |c| c
-            .is_some_and(|c| c.ready && c.tid >= tid)),
-        "the index of {catalog:#x} reaches {tid:#x}: {:?}, {:?}",
-        texts.state(catalog),
-        texts.counts()
-    );
+    common::text::ready_at(mirrors, catalog, tid, WAIT);
 }
 
 /// The rids of `kalo` in `catalog` at the last tid, or the failure.
 fn rids(mirrors: &Mirrors, store: &Store, catalog: u64) -> Result<Vec<i32>, TextError> {
-    let s = |v: &str| Wire::Str(v.into());
-    let map =
-        |items: Vec<(&str, Wire)>| Wire::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect());
-    let atom = map(vec![("n", s("atom")), ("w", Wire::Array(vec![s("kalo")]))]);
-    let clause = map(vec![
-        ("i", s("Title")),
-        ("q", atom),
-        ("lg", Wire::Nil),
-        ("cl", Wire::Array(vec![])),
-        ("st", Wire::Array(vec![])),
-        ("set", Wire::Nil),
-    ]);
+    let clause = clause_of("Title", atom(&["kalo"]));
     let now = store.last_transaction().0 + 1;
     let hits: Result<clause::TextHits, TextError> =
         engine::text_query(mirrors.texts(), store, catalog, now, &clause, &Wire::Nil)
@@ -163,19 +131,6 @@ impl Damaged {
     fn repair(&self, store: &Store) {
         write_kv_frame(store, Flavour::Durable, &self.row, Some(&self.frame)).unwrap();
     }
-}
-
-/// The hook that counts the builds of the text indexes, and its count.
-fn counted() -> (Hooks, Arc<AtomicUsize>) {
-    let builds = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&builds);
-    let hooks = Hooks {
-        before_text_build: Some(Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-        })),
-        ..Hooks::default()
-    };
-    (hooks, builds)
 }
 
 /// The files under `dir`, each with its size and the time of its last

@@ -25,7 +25,7 @@ use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
 use zoe_catalog::text::{CatalogSettings, IndexSettings, TextConfig};
 use zoe_catalog::value::Val;
 use zoe_catalog::vector::{Passage, fuse};
-use zoe_catalog::{Config, Mirrors, Opener, Reads, Reply, Wire};
+use zoe_catalog::{Config, Mirrors, Reply, Wire};
 use zoe_core::testing::{TempDir, fresh_dir};
 use zoe_core::{Flavour, Store};
 use zoe_vectors::chunk::passages;
@@ -33,14 +33,17 @@ use zoe_vectors::follower::{self, Model};
 use zoe_vectors::index::HolderConfig;
 use zoe_vectors::stub::Stub;
 
+mod common;
+
+use common::mirrors::mirrors;
+use common::text::{LONG_WAIT as WAIT, atom, field_clause, map, or, plan_clause, ready_at, s};
+
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
 // process with the names of its threads.
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
 use watch::watchdog;
-
-const WAIT: Duration = Duration::from_secs(60);
 
 const INDEX: &str = "SearchableText";
 const SECURITY: &str = "allowedRolesAndUsers";
@@ -89,35 +92,13 @@ fn text(rid: i32, version: u32) -> String {
     )
 }
 
-fn s(v: &str) -> Wire {
-    Wire::Str(v.into())
-}
-
-fn map(items: Vec<(&str, Wire)>) -> Wire {
-    Wire::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-fn atom(word: &str) -> Wire {
-    map(vec![("n", s("atom")), ("w", Wire::Array(vec![s(word)]))])
-}
-
 /// The query of the text clause: any word of `QUERY`.
 fn any_word() -> Wire {
-    map(vec![
-        ("n", s("or")),
-        ("items", Wire::Array(QUERY.split(' ').map(atom).collect())),
-    ])
+    or(QUERY.split(' ').map(|word| atom(&[word])).collect())
 }
 
 fn security() -> Wire {
-    map(vec![
-        ("k", s("v")),
-        ("i", s(SECURITY)),
-        ("q", Wire::Array(vec![s("Anonymous")])),
-        ("and", Wire::Bool(false)),
-        ("r", Wire::Nil),
-        ("not", Wire::Array(vec![])),
-    ])
+    field_clause(SECURITY, vec![s("Anonymous")])
 }
 
 fn range() -> Wire {
@@ -125,15 +106,7 @@ fn range() -> Wire {
 }
 
 fn text_clause() -> Wire {
-    map(vec![
-        ("k", s("t")),
-        ("i", s(INDEX)),
-        ("q", any_word()),
-        ("lg", Wire::Nil),
-        ("cl", Wire::Array(vec![])),
-        ("st", Wire::Array(vec![])),
-        ("set", Wire::Nil),
-    ])
+    plan_clause(INDEX, any_word())
 }
 
 /// A vector clause of the mode `mode`, with the query `QUERY` in the modes
@@ -302,12 +275,7 @@ impl Site {
             }),
             "the mirror holds {tid:#x}"
         );
-        let texts = self.mirrors.texts().expect("the text indexes");
-        assert!(
-            texts.wait_for(catalog, WAIT, |c| c
-                .is_some_and(|c| c.ready && c.tid >= tid)),
-            "the text index holds {tid:#x}"
-        );
+        ready_at(&self.mirrors, catalog, tid, WAIT);
         let holder = self.mirrors.vectors().expect("the index holder");
         assert!(
             holder.wait_for(WAIT, |counts| counts.iter().any(|c| {
@@ -342,8 +310,6 @@ impl Site {
 /// Start the mirrors of `store`, with the text index, the index holder and
 /// the follower with the stub provider.
 fn start(store: &Arc<Store>, dir: &Path) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
     let model = Model {
         provider: Arc::new(Stub::new(DIMENSION)),
         identity: format!("stub-{DIMENSION}"),
@@ -365,7 +331,7 @@ fn start(store: &Arc<Store>, dir: &Path) -> Mirrors {
         }),
         ..Config::default()
     };
-    Mirrors::start(open, store.last_transaction().0, config)
+    mirrors(store, config)
 }
 
 /// The cosine of each passage of `text` with `query`, by number.
