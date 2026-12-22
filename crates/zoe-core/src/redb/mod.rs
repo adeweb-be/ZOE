@@ -757,7 +757,7 @@ impl RedbBackend {
     /// walk of the tables. Start the walk on a thread of `clock` when it
     /// did not start.
     pub(crate) fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> (u64, rows::Walk) {
-        self.rows.start(&self.db, clock);
+        self.rows.start(&self.db, &self.frames, clock);
         (self.rows.bytes(), self.rows.walk())
     }
 

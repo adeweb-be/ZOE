@@ -79,7 +79,7 @@ The gate is `every_flipped_bit_of_a_namespace_frame_raises_corrupt_kv` of `crate
 
 #### A8. The backends of `zoe.plone`, and the writes-on-GET report
 
-- **The locking backend.** `zoe.plone:locking.zcml`, or `ZOE_PLONE_BACKENDS=locking`, installs `zoe.plone.locking` (its mechanics: `crates/zoe-py/CLAUDE.md`). It acts only on an object that provides `ITTWLockable` and whose storage has namespaces; every other object keeps the stock behaviour. Each savepoint and a hook before the commit stage the row again, for a `LockItem` that changed in place (`refresh`). One row of the ephemeral namespace `zoe.plone.locks`, under the oid of an object, holds all its locks, with the TTL of its longest valid lock. So the later commit wins for all the locks of one object. A row with no lock is deleted. A lock that is no longer valid reads as absent, and `killinvalids` deletes it, as in OFS. The backend carries no lock over its install or its uninstall: a lock lives for minutes.
+- **The locking backend.** `zoe.plone:locking.zcml`, or `ZOE_PLONE_BACKENDS=locking`, installs `zoe.plone.locking` (its mechanics: `crates/zoe-py/CLAUDE.md`). It acts only on an object that provides `ITTWLockable` and whose storage has namespaces; every other object keeps the stock behaviour. Each savepoint and a hook before the commit stage the row again, for a `LockItem` that changed in place (`refresh`). One row of the ephemeral namespace `zoe.plone.locks`, under the oid of an object, holds all its locks, with the TTL of its longest valid lock. So the later commit wins for all the locks of one object. A row with no lock is deleted. A lock that is no longer valid reads as absent, and `killinvalids` deletes it, as in OFS. A lock whose type is not stealable stays on the object, and a lock on the object counts before the row: see the amendment of ZOE-444 at the end.
 - **The install.** The backends install when the ZCML loads (`zcml:customAction` of z3c.zcmlhook), as plone.protect patches Zope.
 - **The test layers.** plone.app.testing turns plone.autoinclude off, so the layer of `zoe.plone.testing` installs the backends that `ZOE_PLONE_BACKENDS` names.
 - **The session data manager.** Not built: Plone 6.1 has no session container (see Context). It waits for a site that needs sessions.
@@ -220,3 +220,28 @@ Each registry has its own id, namespace, marker and cache entry. So a write or a
 ## Merged ADRs
 
 - ADR 0050, the registry backend: Decision, part B. Its section N is section BN here, for N from 1 to 11. Its context is in Context, "The registry", and its alternatives are in Alternatives.
+
+## Amendment (ZOE-444): the locks that stay on the object
+
+Status: accepted. Card ZOE-444. It changes section A8, the locking backend, and changes no row, no format, no protocol and no public Python API.
+
+Section A8 assumes that a lock lives for minutes. The lock of an open checkout does not: plone.app.iterate locks the baseline with `ITERATE_LOCK`, whose type is not stealable and whose timeout is about 136 years. An ephemeral namespace is in no backup, in no copy to a `Data.fs`, and a process without the backend does not read it. When the lock is lost, the baseline can be edited, and the check-in replaces those edits.
+
+An object now has two places for its locks: the object itself, in `_dav_writelocks` and the annotation `plone.locking` as with the stock storage, and its row.
+
+1. **Where a lock goes.** A lock whose type is not stealable goes to the object. So it is in each backup and copy, it counts without the backend, and it writes the object with the stock conflicts. Each other lock goes to the row: the lock of an edit form, and a WebDAV lock, which has no type. `wl_setLock` does not get the type, so the lock goes to the row first, and the write of its type moves it to the object in the same transaction. While a lock on the object counts, a new lock goes there too.
+2. **Which one counts.** An object can have a lock in both places: a checkout and an edit form that commit at the same time do not conflict, and an instance without the backend writes the object only. While a valid lock is on the object, the locks on the object count and the row does not. Else the row counts. So the lock of a checkout always counts, and a lock of before the install counts until it ends.
+3. **The end of a lock.** `unlock` and `wl_delLock` of a lock on the object remove it there and delete the row. `clear_locks` and `wl_clearLocks` empty both places. So no lock of the other place comes back.
+4. **The reads write nothing.** The stock `wl_lockmapping(killinvalids=1)` deletes the expired locks from `_dav_writelocks`, on a GET too. The backend does not: an expired lock on the object does not count, and stays there until a `clear_locks`, or until the next lock that goes to the object. `killinvalids` deletes from the row only.
+5. **The cost of a read.** An object that never had a lock on itself has no `_dav_writelocks`, so the read loads the object only. Else it loads the mapping and its locks, as the stock read does. The annotation is read only while a lock on the object counts, and to remove the type of a lock there.
+6. **The snapshot.** A lock on the object follows the snapshot of its connection, and undo gives it back, as with the stock storage. A historical connection reads the lock of its tid.
+
+A row that already holds a lock that is not stealable keeps it: it counts until its `unlock`, and is not in a backup. A new checkout, or a `clear_locks` and a new lock, puts it on the object.
+
+Alternatives:
+
+- **The locks of both places count together.** The mapping of the types has one entry for each name, so two locks of one type give a lock without a type, which nobody can steal.
+- **The row counts before the object.** An edit form that opens while a checkout commits hides the lock of the checkout.
+- **Every lock with a long timeout goes to the object.** A WebDAV client chooses its timeout. The type tells what the lock is for.
+- **Move the locks on the objects to the rows at the install.** It walks the site, and the lock of a checkout is then in no backup.
+- **A durable namespace for these locks.** A backup keeps it, but a copy to a `Data.fs` and a process without the backend do not have it.

@@ -11,9 +11,11 @@
 //! also prepares the spares and grows the current segment.
 //!
 //! The fold never takes the commit sequencer, and holds no lock across a
-//! write, a sync or a wait. A failed slice, or a panic of the thread, marks
-//! the fold failed: the store halts. The observer gets each slice before
-//! the waiters wake, and a panic of the observer does not reach that guard.
+//! write, a sync or a wait. A failed slice, a failed growth, or a panic of
+//! the thread marks the fold failed: the store halts. A spare that the fold
+//! cannot prepare halts nothing: the fold tries again after a pause. The
+//! observer gets each slice before the waiters wake, and a panic of the
+//! observer does not reach that guard.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -33,6 +35,12 @@ use super::{Core, Ended};
 /// The wait of the fold when the backlog holds only commits that the
 /// leader did not publish yet.
 const UNPUBLISHED: Duration = Duration::from_millis(1);
+
+/// The pause after the first preparation of a spare that failed.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest pause after a preparation of a spare that failed.
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
 
 /// What one slice did, for the observer.
 pub(super) struct Report {
@@ -80,8 +88,17 @@ enum Step {
     Wait(Duration),
 }
 
+/// The next preparation of a spare, after one that failed.
+struct Retry {
+    /// Its monotonic time on the store clock.
+    at: Duration,
+    /// The pause before it.
+    pause: Duration,
+}
+
 fn body(core: Arc<Core>) {
     let waiter = Arc::clone(&core.fold_waiter);
+    let mut retry = None;
     loop {
         if core.requests().stop || core.failed.load(Ordering::Acquire) {
             return;
@@ -90,7 +107,7 @@ fn body(core: Arc<Core>) {
             core: &core,
             armed: true,
         };
-        let step = step(&core, &*waiter);
+        let step = step(&core, &*waiter, &mut retry);
         guard.armed = false;
         drop(guard);
         match step {
@@ -114,15 +131,53 @@ fn observe(core: &Core, report: &Report) {
     }
 }
 
-/// Prepare and grow the segments, then fold one slice when one is due.
-fn step(core: &Core, waiter: &dyn Waiter) -> Result<Step> {
-    if core.segments.wants_spare() {
-        core.segments.prepare_spare()?;
+/// Prepare a spare when the segments want one, and return the time until
+/// the next try after a failure.
+///
+/// A failure does not halt the store: the current segment has room, and no
+/// commit depends on the file that failed. The next try comes after a
+/// pause, twice as long after each failure in a row. When an entry needs a
+/// spare before that, the leader prepares it, and its failure halts the
+/// store.
+fn prepare_spare(core: &Core, retry: &mut Option<Retry>) -> Duration {
+    if !core.segments.wants_spare() {
+        *retry = None;
+        return Duration::MAX;
     }
+    let left = retry
+        .as_ref()
+        .map(|retry| retry.at.saturating_sub(core.clock.monotonic()))
+        .filter(|left| !left.is_zero());
+    if let Some(left) = left {
+        return left;
+    }
+    let Err(error) = core.segments.prepare_spare() else {
+        *retry = None;
+        return Duration::MAX;
+    };
+    let pause = retry
+        .as_ref()
+        .map_or(FIRST_RETRY, |retry| (retry.pause * 2).min(LONGEST_RETRY));
+    tracing::warn!(
+        %error,
+        retry_seconds = pause.as_secs(),
+        "the fold could not prepare a spare segment of the write-ahead log: the commits go on \
+         while the current segment has room"
+    );
+    *retry = Some(Retry {
+        at: core.clock.monotonic().saturating_add(pause),
+        pause,
+    });
+    pause
+}
+
+/// Prepare and grow the segments, then fold one slice when one is due.
+fn step(core: &Core, waiter: &dyn Waiter, retry: &mut Option<Retry>) -> Result<Step> {
+    let next_spare = prepare_spare(core, retry);
     core.segments.grow()?;
     remove_doomed(core);
     match due(core) {
-        Some(timeout) => Ok(Step::Wait(timeout)),
+        Some(timeout) => Ok(Step::Wait(timeout.min(next_spare))),
         None => match slice(core, waiter)? {
             Some(_) => Ok(Step::Folded),
             None => Ok(Step::Wait(UNPUBLISHED)),
@@ -200,7 +255,8 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     let _entered = span.enter();
     let started = core.clock.monotonic();
     check(&picked, core.redb.frames())?;
-    let mut write = core.redb.begin_fold(rows(&picked))?;
+    let logged = rows(&picked, core.redb.frames());
+    let mut write = core.redb.begin_fold(logged)?;
     write_commits(&mut *write, &picked)?;
     // The sync of a slice does not start during the sync of a finish.
     core.mark.wait_end(waiter);
@@ -220,11 +276,11 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     }))
 }
 
-/// Return the bytes of the rows that the log counted for `picked`. The
-/// write of the slice subtracts them, since it counts the rows that it
-/// writes itself.
-fn rows(picked: &[Picked]) -> u64 {
-    picked.iter().map(Picked::rows).sum()
+/// Return the bytes of the rows that the log of the store whose frames are
+/// `frames` counted for `picked`. The write of the slice subtracts them,
+/// since it counts the rows that it writes itself.
+fn rows(picked: &[Picked], frames: &Frames) -> u64 {
+    picked.iter().map(|commit| commit.rows(frames)).sum()
 }
 
 /// Check the checksum of each frame of `picked` under its key space and its

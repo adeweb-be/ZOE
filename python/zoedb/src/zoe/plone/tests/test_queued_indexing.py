@@ -22,11 +22,15 @@ plone.app.testing, with the option on:
   transaction of its own, reach the catalog in order, also when a new
   Document takes the path of a deleted one;
 - a crash of the indexer between two batches loses no operation, and a
-  second run applies each one once.
+  second run applies each one once;
+- a folder that becomes private through "Change state" of the folder
+  contents, while a batch adds a Document in it, hides that Document from
+  anonymous.
 
 The ADR of queued indexing names the option, the indexer and its batches.
-Only the helpers `switch_on`, `drain` and `crash_after_first_batch` use
-these names. The human approves a change of these helpers with the ADR.
+Only the helpers `switch_on`, `drain`, `drain_with_a_save` and
+`crash_after_first_batch` use these names. The human approves a change of
+these helpers with the ADR.
 
 The layers of plone.app.testing need the interpreter of a Plone instance.
 So this module is in the package, with the other tests of `zoe.plone` that
@@ -110,6 +114,53 @@ def drain(portal):
         indexing.Indexer(portal).run()
     finally:
         transaction.begin()
+
+
+def drain_with_a_save(portal, save):
+    """Run the indexer of the site `portal` as `drain` does. After its
+    first batch took its snapshot, and before that batch reads an object,
+    call `save(site)` in a thread and commit: `site` is the site on a
+    connection of that thread."""
+    from zoe.plone import indexing
+
+    db = portal._p_jar.db()
+    saves = [save]
+    errors = []
+
+    def request(save):
+        connection = db.open()
+        try:
+            app = makerequest(connection.root()["Application"])
+            setRequest(app.REQUEST)
+            site = app[PLONE_SITE_ID]
+            setSite(site)
+            login(site, TEST_USER_NAME)
+            save(site)
+            transaction.commit()
+        except BaseException as error:
+            errors.append(f"{type(error).__name__}: {error}")
+        finally:
+            transaction.abort()
+            logout()
+            setSite(None)
+            clearRequest()
+            connection.close()
+
+    class Indexer(indexing.Indexer):
+        def _begin(self, tm, connection):
+            super()._begin(tm, connection)
+            if saves:
+                thread = threading.Thread(target=request, args=(saves.pop(),))
+                thread.start()
+                thread.join(TIMEOUT)
+                if thread.is_alive():
+                    errors.append("the save did not end")
+
+    try:
+        Indexer(portal).run()
+    finally:
+        transaction.begin()
+    assert not saves and not errors, errors
 
 
 class _Crash(BaseException):
@@ -531,3 +582,34 @@ class TestQueuedIndexing(unittest.TestCase):
         for path, word in words.items():
             self.assertEqual(self.search(SearchableText=word), [path])
         self.assertCatalogIsAReindexFromScratch()
+
+    def test_a_folder_that_becomes_private_hides_a_document_of_the_batch(self):
+        portal = self.portal
+        workflow = portal.portal_workflow
+        # A Document without a workflow takes the View of its folder.
+        workflow.setChainForPortalTypes(("Document",), ())
+        workflow.setChainForPortalTypes(("Folder",), (WORKFLOW,))
+        portal.invokeFactory("Folder", "closing", title="Closing")
+        workflow.doActionFor(portal["closing"], "publish")
+        transaction.commit()
+        drain(portal)
+        word = self.token()
+        portal["closing"].invokeFactory("Document", "added", title=f"Added {word}")
+        transaction.commit()
+
+        def change_state(site):
+            # The calls of "Change state" of the folder contents.
+            site.portal_workflow.doActionFor(site["closing"], "retract")
+            site["closing"].reindexObject()
+
+        drain_with_a_save(portal, change_state)
+
+        self.assertEqual(
+            self.search(SearchableText=word), [path_of(portal["closing"]["added"])]
+        )
+        logout()
+        try:
+            found = portal.portal_catalog.searchResults(SearchableText=word)
+            self.assertEqual([brain.getPath() for brain in found], [])
+        finally:
+            login(portal, TEST_USER_NAME)

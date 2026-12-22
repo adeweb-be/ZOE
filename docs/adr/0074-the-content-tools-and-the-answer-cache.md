@@ -1,6 +1,6 @@
 # 0074. The content tools and the answer cache: a principal of tokens, the security clauses first, and answers that a lookup checks
 
-Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-393, a spike (finding: `docs/spikes/content-tools-and-answer-cache.md`; prototype: branch `spike/ZOE-393` at `ca40ca16`). This record gives the design of the content half of F20, the tools `search`, `get_document`, `list_children` and `similar` of the MCP server, with the principal that they run as, and of F37, the answer cache, with its tools `answer_lookup` and `answer_store`. It amends ADR 0028 with the options of the principal of `zoe serve` and `zoe mcp`, and the option of the bound of the cache. It declares nothing in ZOE format 6: the cache lives in memory. It adds no Python module (Q13). The amendment at the end, the threshold of a hit, is accepted.
+Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-393, a spike (finding: `docs/spikes/content-tools-and-answer-cache.md`; prototype: branch `spike/ZOE-393` at `ca40ca16`). This record gives the design of the content half of F20, the tools `search`, `get_document`, `list_children` and `similar` of the MCP server, with the principal that they run as, and of F37, the answer cache, with its tools `answer_lookup` and `answer_store`. It amends ADR 0028 with the options of the principal of `zoe serve` and `zoe mcp`, and the option of the bound of the cache. It declares nothing in ZOE format 6: the cache lives in memory. It adds no Python module (Q13). The amendments at the end, the threshold of a hit and the queue at the last published tid, are accepted.
 
 What it takes from the wire. `search` in the mode `bm25`, `get_document`, `list_children` and the answer cache use calls that exist: `catalog_query` with the clauses of ADR 0059, `text_info` (ADR 0060) for the live text of a row, and `kv_scan` and `kv_get` (ADR 0043) for the registration, the policy of the passages and the indexing queue. Their passages are the cut of ADR 0071 (accepted), version 1, which the tool makes from the live text. The modes `vector` and `hybrid` of `search` use the vector clause of Q12, with the text of the query, and the passages of its reply. `similar` needs one more form of that clause: a seed rid. ADR 0073, which ZOE-392 writes, gives the vector clause; this record changes no message itself, and section 9 lists what it needs from ADR 0073.
 
@@ -224,3 +224,20 @@ Status: accepted. O6 (a) decides it; card ZOE-409 gives the measure. It changes 
 - The specification ("The answer cache") names the criterion and the value 0.91.
 - `bench/vectors/tests/test_quality.py` checks that the threshold of the harness is the constant of `zoe-mcp`, so the document of a run names the threshold of its build.
 
+## Amendment (ZOE-439): the queue at the last published tid
+
+Status: accepted. It changes no on-disk format, no wire protocol, no public Python API and no tool. Section 4 ("The indexing queue") and the checks of sections 11 and 12, which apply the same rule, change as below. The rest of the record does not change.
+
+A tool reads the last published tid `L`, then the queue. The queue has no snapshot: a scan gives the keys of now. So an indexer that commits between the two reads takes its key from the queue, and the plan at `L` still gives the row with its old rights. A key that moves from the failed operations back to the queue between the two scans is in neither.
+
+1. **The order of the reads.** A call reads `L`, then the keys of both namespaces, then the generation of both (`kv_generation`, ADR 0043). When both generations are at or below `L`, the scans gave the queue as of `L`. A read sees each commit up to `L`, whole and in the order of the tids. Each commit that writes or deletes a key of a namespace writes its tid in the generation, so no commit after `L` changed a namespace before the end of its scan. A namespace that no commit wrote has the zero tid. The indexer writes the new rights and deletes its key in one commit: at `L`, the row has its new rights, or its key is in the queue.
+2. **A generation above `L`.** The call reads again, from the tid. It reads the queue at most 5 times, with a pause of 1, 2, 4 and 8 ms between the reads, then fails closed. A scan sees a commit just before the server publishes its tid, and the pauses cover that time. A save is one commit of the queue, and a batch of the indexer takes up to 100 keys in one commit, so five reads in a row that each meet a commit are unlikely.
+3. **The error** is "the indexing queue is behind", as for a queue of more than 10,000 keys. A lookup of the answer cache then gives a miss and keeps the entry (`unavailable`), and a store fails.
+4. **An older tid.** A call as of a tid before `L` keeps its rule: the check at `L`, and the queue. Both read at the same `L`, so the call compares the generations with `L`, not with its own tid.
+
+One function, `Call::at` of `zoe-mcp`, holds the rule, and each content tool, `answer_lookup` and `answer_store` take their tids and their queue from it. The trait `Catalogs` gains `kv_generation`, which the server answers from its store and `zoe mcp --server` with the call `kv_generation` of the extension `kv`.
+
+### Consequences of the amendment
+
+- A retraction through queued indexing takes effect at once, also while the indexer commits.
+- A call costs two more reads of a key, and a retry only when a commit of the queue meets it.

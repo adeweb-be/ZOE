@@ -1659,6 +1659,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         }
         options = options.tls(tls);
     }
+    super::descriptors::raise_limit();
     let server =
         Server::start_with_signals(options).map_err(|error| Failure::Message(error.to_string()))?;
     if let Some(admin) = server.admin_addr() {

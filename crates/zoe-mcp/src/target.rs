@@ -275,6 +275,11 @@ impl Catalogs for Link {
                 .await
         })
     }
+
+    fn kv_generation(&self, name: &str) -> Result<Tid, String> {
+        let name = name.to_owned();
+        self.call(move |client| async move { client.kv_generation(&name).await })
+    }
 }
 
 /// Open a connection of the link with `settings`, on a runtime of its own
