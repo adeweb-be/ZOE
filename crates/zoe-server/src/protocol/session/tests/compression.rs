@@ -245,6 +245,29 @@ fn a_vote_that_waits_for_its_encodes_holds_no_lock() {
 }
 
 #[test]
+fn a_new_pickle_of_an_oid_cancels_the_encode_of_the_one_before() {
+    let tokio = tokio();
+    let _entered = tokio.enter();
+    let gate = Gate::new(1, None);
+    let compressor = Compressor::new(NonZeroUsize::MIN).with_hook(gate.hook());
+    let storage = storage("replaced");
+    let mut s = client(&storage, &compressor);
+    begin(&mut s, 1, None);
+    store(&mut s, 1, 1, 0, &large(1));
+    gate.wait_started(1);
+    for n in 2..=9 {
+        store(&mut s, 1, 2, 0, &large(n));
+    }
+    assert_eq!(s.txn.open.as_ref().unwrap().jobs.len(), 2);
+    gate.open();
+    vote_and_finish(&mut s, 1).unwrap();
+    // The first job ran already. Of the others, only the last one encodes.
+    assert_eq!(gate.started(), vec![Oid(1), Oid(2)]);
+    let loaded = done(call(&mut s, "loadBefore", vec![p64(2), p64(u64::MAX >> 1)]));
+    assert_eq!(loaded.as_array().unwrap()[0], Value::Binary(large(9)));
+}
+
+#[test]
 fn an_abort_cancels_the_encodes_that_wait_and_leaves_no_lock() {
     let tokio = tokio();
     let _entered = tokio.enter();

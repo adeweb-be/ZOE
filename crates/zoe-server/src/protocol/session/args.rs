@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rmpv::Value;
-use zoe_core::{Flavour, Tid};
+use zoe_core::{Flavour, Tid, undo_tid};
 
 use super::Fault;
 use crate::protocol::message::Call;
@@ -174,6 +174,17 @@ pub(super) fn u64_of(value: &Value) -> Result<u64, Fault> {
             .ok_or_else(|| Fault::type_error("an oid or a tid is not 8 bytes")),
         _ => Err(Fault::type_error("an oid or a tid is not bytes")),
     }
+}
+
+/// The tid of the transaction that the undo id `value` names, bytes or a
+/// str. Another value fails with `UndoError`.
+pub(super) fn undo_tid_of(value: &Value) -> Result<Tid, Fault> {
+    match value {
+        Value::Binary(id) => undo_tid(id),
+        Value::String(id) => undo_tid(id.as_bytes()),
+        _ => None,
+    }
+    .ok_or_else(|| Fault::undo("the undo id names no transaction", None))
 }
 
 /// The bytes of a user name or a description: bytes, or a text in UTF-8.

@@ -1,12 +1,12 @@
 //! The vote of a transaction: the undos that it stages, the encodes that
 //! it waits for, and the conflicts that it lists for the client.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use rmpv::Value;
-use zoe_core::{Oid, Store, Txn, undo_tid};
+use zoe_core::{Oid, Store, Tid, Txn};
 use zoe_wire::p64;
 
 use super::args::{Args, u64_of};
@@ -162,8 +162,8 @@ impl Transaction {
 /// record of its oid in `txn`. A payload that does not match the staged
 /// pickle stays out, and the finish encodes the pickle. The first job that
 /// failed fails the call, and the drop of the other jobs cancels them.
-fn attach(txn: &mut Txn<Arc<Store>>, jobs: Vec<Job>) -> Result<(), Fault> {
-    for job in jobs {
+fn attach(txn: &mut Txn<Arc<Store>>, jobs: BTreeMap<Oid, Job>) -> Result<(), Fault> {
+    for job in jobs.into_values() {
         let (oid, encoded) = job.wait().map_err(|Failed(oid)| {
             Fault::storage(format!(
                 "the encode of the pickle of oid {:#x} failed",
@@ -188,25 +188,18 @@ struct Voted {
     listed: Vec<Listed>,
 }
 
-/// Stage in `txn` the undo of each undo id of `ids`, in order. Return the
-/// oids of the undone transactions, each once, in the order of the undos,
-/// and their set.
+/// Stage in `txn` the undo of each transaction of `tids`, in order. Return
+/// the oids of the undone transactions, each once, in the order of the
+/// undos, and their set.
 ///
-/// An undo id that names no transaction, and an undo that the core
-/// refuses, fail with `UndoError`. So does an undo that no tier of the
-/// core merges: the in-process storage resolves such an undo in Python,
-/// and no Python runs on the server.
-fn undo(txn: &mut Txn<Arc<Store>>, ids: &[Value]) -> Result<(Vec<Oid>, HashSet<Oid>), Fault> {
+/// An undo that the core refuses fails with `UndoError`. So does an undo
+/// that no tier of the core merges: the in-process storage resolves such an
+/// undo in Python, and no Python runs on the server.
+fn undo(txn: &mut Txn<Arc<Store>>, tids: &[Tid]) -> Result<(Vec<Oid>, HashSet<Oid>), Fault> {
     let mut oids = Vec::new();
     let mut seen = HashSet::new();
-    for id in ids {
-        let tid = match id {
-            Value::Binary(id) => undo_tid(id),
-            Value::String(id) => undo_tid(id.as_bytes()),
-            _ => None,
-        }
-        .ok_or_else(|| Fault::undo("the undo id names no transaction", None))?;
-        let undone = txn.undo(tid)?;
+    for tid in tids {
+        let undone = txn.undo(*tid)?;
         if let Some(conflict) = undone.conflicts.first() {
             return Err(Fault::undo(CHANGED_LATER, Some(conflict.oid)));
         }

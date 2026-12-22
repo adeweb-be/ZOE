@@ -64,6 +64,26 @@ fn an_undo_that_no_tier_merges_fails_the_vote_with_an_undo_error() {
 }
 
 #[test]
+fn a_transaction_keeps_no_undo_id_that_names_no_transaction() {
+    let mut s = registered("undo-kept");
+    let first = commit(&mut s, 1, 7, 0, b"one").unwrap();
+    begin(&mut s, 2, None);
+    let id = Value::Binary(undo_id(Tid(first)));
+    done(call(&mut s, "undoa", vec![id, Value::from(2)]));
+    let open = s.txn.open.as_ref().unwrap();
+    assert!(open.txn.is_ok());
+    assert_eq!(open.undos, [Tid(first)]);
+    // The transaction ends at the call, and the vote gives the error.
+    let id = Value::Array(vec![Value::Nil; 100]);
+    done(call(&mut s, "undoa", vec![id, Value::from(2)]));
+    let open = s.txn.open.as_ref().unwrap();
+    assert!(open.txn.is_err());
+    assert_eq!(open.undos, [Tid(first)]);
+    let fault = failed(call(&mut s, "vote", vec![Value::from(2)]));
+    assert_eq!(fault.class, "ZODB.POSException.MultipleUndoErrors");
+}
+
+#[test]
 fn undo_info_keeps_the_entries_of_its_specification() {
     let mut s = registered("undo-info");
     let first = commit(&mut s, 1, 7, 0, b"one").unwrap();
