@@ -164,15 +164,13 @@ def restore(obj):
 def _find(brain, root):
     """Return the object of the catalog entry `brain`, or None when it is
     gone: a container on its path does not hold the next id. `root` is the
-    Zope root.
-
-    Traversal alone does not tell that. For a missing id, it can acquire an
-    object of another path. A BTreeFolder2 gives a record of its tree that
-    does not load as a missing item, but its `hasObject` raises the error.
-    So when traversal gives no object of this path, ask each container. An
-    error of the store, `POSKeyError` included, goes to the caller."""
+    Zope root. When traversal gives no object of this path, the containers
+    tell if the object is gone (`zoe.plone.indexing._held_object`). An error
+    of the store, `POSKeyError` included, goes to the caller."""
     from zExceptions import NotFound
     from ZODB.POSException import POSKeyError
+
+    from zoe.plone.indexing import _held_object
 
     path = brain.getPath()
     try:
@@ -184,13 +182,7 @@ def _find(brain, root):
     except (KeyError, AttributeError, NotFound):
         # The containers tell if the object is gone.
         pass
-    obj = root
-    for name in path.split("/")[1:]:
-        has = getattr(_base(obj), "hasObject", None)
-        if has is None or not has(name):
-            return None
-        obj = obj._getOb(name)
-    return obj
+    return _held_object(root, path)
 
 
 def _each(site, query, change):

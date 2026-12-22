@@ -9,6 +9,12 @@
 //! pack at the tid of an open window moves its rows into that window and
 //! leaves its header as it is.
 //!
+//! `Store::restore_pack_watermark` can raise the watermark to a tid at or
+//! before P after the start of the pack. The header then holds that tid
+//! in the place of W, so a revert never sets the watermark below a tid
+//! that a copy or a restore raised it to. After a raise past P, the window
+//! is not at the watermark, and no revert gives it back.
+//!
 //! No read path opens the window. `Store::pack_revert` gives back the
 //! window at W, and only that one: it checks the window and writes
 //! nothing, then sets the state of the header to reverting, puts the rows
@@ -287,6 +293,39 @@ impl Store {
         rows.first()
             .map(|(_, bytes)| decode_header(pack, bytes, self.own_rows().frames()))
             .transpose()
+    }
+
+    /// Return the headers that a raise of the pack watermark to `tid`
+    /// writes, each with the pack tid of its window. A revert of a window at
+    /// `tid` or after it, whose header holds a lower watermark, would lower
+    /// the watermark below `tid`. The header returned holds `tid`.
+    pub(crate) fn headers_raised_to(&self, tid: Tid) -> Result<Vec<(Tid, WindowHeader)>> {
+        let rows = self.own_rows();
+        let from = window::header_key(tid);
+        let mut raised = Vec::new();
+        // The key of a header starts with the byte 0, and no key of a row
+        // does.
+        for (key, bytes) in
+            rows.window_rows(Included(&from[..]), Excluded(&[1u8][..]), usize::MAX)?
+        {
+            let pack = key
+                .get(1..)
+                .and_then(|tid| <[u8; 8]>::try_from(tid).ok())
+                .map(|tid| Tid(u64::from_be_bytes(tid)))
+                .ok_or_else(bad_key)?;
+            let header = decode_header(pack, &bytes, rows.frames())?;
+            if header.watermark < tid {
+                let watermark = tid;
+                raised.push((
+                    pack,
+                    WindowHeader {
+                        watermark,
+                        ..header
+                    },
+                ));
+            }
+        }
+        Ok(raised)
     }
 
     /// Return the window that a pack at `tid` moves its rows into, and
@@ -692,8 +731,10 @@ impl Store {
     /// the window. Each batch is one backend write under the commit
     /// sequencer, removes the rows of the window that it puts back, and
     /// counts the objects as a commit does. The last batch removes the
-    /// header and sets W to the watermark before the pack, or removes it.
-    /// A revert of a window whose revert started goes on with no check.
+    /// header and sets W to the watermark that the header holds, or removes
+    /// W when that is 0: the watermark before the pack, or a higher tid of
+    /// `Store::restore_pack_watermark`. A revert of a window whose revert
+    /// started goes on with no check.
     ///
     /// A read-only store refuses it with `ReadOnly`, and a halted store
     /// with `Halted`. A batch of 0 is a batch of 1.

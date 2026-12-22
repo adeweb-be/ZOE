@@ -865,18 +865,37 @@ def _release(obj, entry):
             if value._p_oid is not None:
                 marks.release(value._p_oid, value._p_serial, owner)
     finally:
-        # A connection that joined a transaction does not close, so abort
-        # its own transaction first. The DB keeps the closed connection of
-        # each tid with its cache. This version goes, so free the cache.
-        manager.abort()
-        connection.cacheMinimize()
-        connection.close()
+        _close(connection, manager)
+
+
+def _close(connection, manager):
+    """Free the objects of the historical connection `connection`, whose
+    transaction manager is `manager`, and close it.
+
+    The DB keeps the closed connection of each tid with its cache, and a
+    later use of the version gets it back. A retrieve changes the dict of
+    the version without `_p_changed`, so `cacheMinimize` frees the version
+    as an object without changes. It frees no object with `_p_changed`: the
+    abort does. The abort comes first, because a connection that joined a
+    transaction does not close.
+
+    An error of a step goes to the log. The next steps run, and the error
+    that ended the transaction stays."""
+    for step in (manager.abort, connection.cacheMinimize, connection.close):
+        try:
+            step()
+        except Exception:
+            logger.exception(
+                "zoe.plone.versioning: the close of a historical connection failed"
+            )
 
 
 @zope.interface.implementer(transaction.interfaces.IDataManager)
 class _Readers:
     """The data manager that closes the historical connections of one
-    transaction at its end."""
+    transaction at its end. An object of such a connection has no state
+    after that, and a read of it raises `ConnectionStateError` while the
+    connection is closed."""
 
     def __init__(self, txn):
         self.transaction_manager = None
@@ -886,8 +905,7 @@ class _Readers:
     def _close(self):
         connections, self.connections = self.connections, []
         for connection, manager in connections:
-            manager.abort()
-            connection.close()
+            _close(connection, manager)
 
     def abort(self, txn):
         self._close()

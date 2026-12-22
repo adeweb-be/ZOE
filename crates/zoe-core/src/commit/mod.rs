@@ -541,4 +541,6 @@ pub(crate) fn check_restore_tid(tid: Tid, last: Tid) -> Result<()> {
 }
 
 #[cfg(test)]
+mod placement_tests;
+#[cfg(test)]
 mod tests;

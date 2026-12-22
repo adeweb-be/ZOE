@@ -24,6 +24,13 @@
 //! refuses their records too, and the uninstall gives the stock classes
 //! back.
 //!
+//! The guard refuses the records of every class of the package
+//! `zoe.plone`: also those of `zoe.plone.security.ZoeSecurityIndex` and
+//! `zoe.plone.textindex.ZoeTextIndex`, the indexes that the backend
+//! `security` and the profile `zoe.plone:text` put into a catalog
+//! (ADR 0061, ADR 0060). The message names the way back of each class. A
+//! record of the class in the history alone does not refuse.
+//!
 //! The test writes the records directly. It needs no Python and no Plone.
 
 use std::path::Path;
@@ -51,6 +58,17 @@ const ARCHIVIST: &str = "zoe.plone.versioning.HistoryArchivistTool";
 const STOCK_REPOSITORY: &str =
     "Products.CMFEditions.CopyModifyMergeRepositoryTool.CopyModifyMergeRepositoryTool";
 const STOCK_ARCHIVIST: &str = "Products.CMFEditions.ArchivistTool.ArchivistTool";
+
+/// The classes of the indexes of `zoe.plone`, and the stock classes that
+/// the way back of each one puts into the catalog.
+const SECURITY: &str = "zoe.plone.security.ZoeSecurityIndex";
+const TEXT: &str = "zoe.plone.textindex.ZoeTextIndex";
+const STOCK_SECURITY: &str = "Products.PluginIndexes.KeywordIndex.KeywordIndex.KeywordIndex";
+const STOCK_TEXT: &str = "Products.ZCTextIndex.ZCTextIndex.ZCTextIndex";
+
+/// The way back of a record of each index.
+const SECURITY_BACK: &str = "zoe.plone.security.uninstall()";
+const TEXT_BACK: &str = "zoe.plone:text-uninstall";
 
 /// The oids of two principals and of one history.
 const MEMBER: Oid = Oid(0x2a);
@@ -387,5 +405,132 @@ fn the_tools_of_the_versioning_backend_refuse_until_the_uninstall() {
     assert_exit(&output, 0, "convert after the uninstall");
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
     assert!(target.join("Data.fs").is_file(), "no Data.fs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Make a store in `dir` with a root and one record of `class`.
+fn store_with_one(dir: &Path, oid: Oid, class: &str) -> Store {
+    let store = common::open_store(dir);
+    commit(
+        &store,
+        &[
+            (Oid(0), pickle("persistent.mapping.PersistentMapping", b"}")),
+            (oid, pickle(class, LIVE)),
+        ],
+    );
+    store
+}
+
+#[test]
+fn an_index_of_zoe_plone_does_not_convert_without_force() {
+    let index = Oid(0x60);
+    let cases = [
+        ("security", SECURITY, SECURITY_BACK, TEXT_BACK),
+        ("text", TEXT, TEXT_BACK, SECURITY_BACK),
+    ];
+    for (what, class, back, other) in cases {
+        let dir = fresh_dir(&format!("index-{what}"));
+        let store = dir.join("zoe");
+        drop(store_with_one(&store, index, class));
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let before = std::fs::read(store.join("zoe.redb")).unwrap();
+
+        let output = convert(&store, &target, &[], &[]);
+
+        assert_exit(&output, 1, &format!("convert a store with {class}"));
+        let message = stderr(&output);
+        for text in [
+            "holds 1 record ",
+            &format!("{class}: 1 record (0x0000000000000060)"),
+            back,
+            "zoe pack",
+            "--force",
+        ] {
+            assert!(message.contains(text), "no {text:?} in:\n{message}");
+        }
+        assert!(!message.contains(other), "{message}");
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "the refusal wrote a file"
+        );
+        assert_eq!(
+            std::fs::read(store.join("zoe.redb")).unwrap(),
+            before,
+            "the refusal changed the store"
+        );
+
+        let output = convert(&store, &target, &["--force"], &[]);
+        assert_exit(&output, 0, &format!("convert {class} with --force"));
+        assert!(target.join("Data.fs").is_file(), "{what}: no Data.fs");
+        let warning = stderr(&output);
+        assert!(
+            warning.contains("warning: --force:")
+                && warning.contains(&format!("{class} (1 record)"))
+                && warning.contains(back),
+            "{what}: no warning:\n{warning}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_index_of_zoe_plone_in_the_history_alone_converts() {
+    let dir = fresh_dir("index-history");
+    let store_dir = dir.join("zoe");
+    let (security, text) = (Oid(0x60), Oid(0x61));
+    {
+        let store = store_with_one(&store_dir, security, SECURITY);
+        commit(&store, &[(text, pickle(TEXT, LIVE))]);
+        commit(
+            &store,
+            &[
+                (security, pickle(STOCK_SECURITY, LIVE)),
+                (text, pickle(STOCK_TEXT, LIVE)),
+            ],
+        );
+    }
+    let target = dir.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let output = convert(&store_dir, &target, &[], &[]);
+    assert_exit(
+        &output,
+        0,
+        "convert a store with old records of the indexes",
+    );
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    // The old records are in the Data.fs: they are the history.
+    let data = std::fs::read(target.join("Data.fs")).unwrap();
+    let old = b"zoe.plone.security\nZoeSecurityIndex\n";
+    assert!(
+        data.windows(old.len()).any(|part| part == old),
+        "the history lost the old record"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn any_class_of_the_package_zoe_plone_refuses_and_no_other_class() {
+    let dir = fresh_dir("package");
+    let index = Oid(0x60);
+    // A class that the command does not know, and a package whose name
+    // starts as the name of `zoe.plone`.
+    for (what, class, code) in [
+        ("inside", "zoe.plone.later.Thing", 1),
+        ("outside", "zoe.plonely.Thing", 0),
+    ] {
+        let store = dir.join(what);
+        drop(store_with_one(&store, index, class));
+        let target = dir.join(format!("{what}-target"));
+        std::fs::create_dir_all(&target).unwrap();
+        let output = convert(&store, &target, &[], &[]);
+        assert_exit(&output, code, &format!("convert a store with {class}"));
+        let message = stderr(&output);
+        assert_eq!(
+            message.contains(&format!("{class}: 1 record")),
+            code == 1,
+            "{message}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

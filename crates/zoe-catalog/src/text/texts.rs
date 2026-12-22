@@ -36,6 +36,14 @@
 //! new tid. A panic outside the work on one index stops them all in the
 //! same way.
 //!
+//! A read of the settings of a catalog that fails in the store stops its
+//! index in the same way, and the next try reads the settings again.
+//! Settings that do not parse give no next try. A writer that does not
+//! open, and a check of the directory that has no memory or no file
+//! descriptor, are failures of the open: the directory stays, and the next
+//! try checks it again. A read-only open tries again too, and still writes
+//! nothing.
+//!
 //! A fork with no index of its own in its folder reads the index of a
 //! base, read-only, when that index holds the deltas up to a tid at or
 //! before the fork tid (ADR 0063, section 8). The deltas after the tid of
@@ -51,6 +59,8 @@
 //! commits. Nothing writes the folder of a base.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +68,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tantivy::{Index, IndexReader, IndexWriter, Searcher, Term};
+use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
+use tantivy::{Index, IndexReader, IndexWriter, Searcher, TantivyError, Term};
 use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError};
 
 use crate::counts::TextCounts;
@@ -147,11 +158,36 @@ struct Entry {
     /// True when no index serves the catalog: its settings name no text
     /// index, or do not parse. Such an entry has no lag.
     indexless: bool,
-    /// The wait before the next open, after a failure.
+    /// True after a read of the settings that failed in the store: the next
+    /// try reads them before the open.
+    unread: bool,
+    /// The wait before the next try, after a failure.
     retry: Retry,
 }
 
 impl Entry {
+    /// An entry with no snap and no failure.
+    fn new(state: TextState, settings: CatalogSettings) -> Entry {
+        Entry {
+            state,
+            snap: None,
+            settings,
+            held: None,
+            since: Instant::now(),
+            indexless: false,
+            unread: false,
+            retry: Retry::default(),
+        }
+    }
+
+    /// An entry of a catalog that no index serves for the reason `why`.
+    fn indexless(why: String, settings: CatalogSettings) -> Entry {
+        Entry {
+            indexless: true,
+            ..Entry::new(TextState::Unavailable(why), settings)
+        }
+    }
+
     /// Give the index the state `state`. The queries lose the snap of an
     /// index that is not ready.
     fn set(&mut self, state: TextState) {
@@ -640,12 +676,13 @@ fn guard(
     fail(shared, catalog, stop, started.elapsed());
 }
 
-/// Give a new open to each index whose wait ended.
+/// Give a new open to each index whose wait ended. An entry whose settings
+/// did not read waits for `read_settings`.
 fn wake(shared: &Shared) {
     let now = Instant::now();
     let mut inner = shared.lock();
     for e in inner.entries.values_mut() {
-        if e.retry.due(now) {
+        if !e.unread && e.retry.due(now) {
             e.set(TextState::Opening);
         }
     }
@@ -684,12 +721,24 @@ fn pass(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
 }
 
 /// Read the registration keys and the settings, when a commit wrote them
-/// since the last read.
+/// since the last read, or when the wait of a catalog whose settings did not
+/// read ended.
+///
+/// A read of the settings of one catalog that fails in the store stops the
+/// index of this catalog alone, until its next try. Settings that do not
+/// parse give no next try: a new read gives the same.
 fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
+    let started = Instant::now();
     let generations = generations(store);
-    if shared.lock().generations == Some(generations) {
-        return;
-    }
+    let again = {
+        let inner = shared.lock();
+        let again = inner.generations == Some(generations);
+        let due = |e: &Entry| e.unread && e.retry.rest(started).is_zero();
+        if again && !inner.entries.values().any(due) {
+            return;
+        }
+        again
+    };
     let wanted = match registered(store) {
         Ok(wanted) => wanted,
         Err(e) => {
@@ -698,6 +747,7 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
             return;
         }
     };
+    let mut unread = Vec::new();
     let mut inner = shared.lock();
     let gone: Vec<u64> = inner
         .entries
@@ -714,36 +764,48 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
             Ok(s) if s.layout().is_empty() => {
                 // No text index: the queries see the settings, and no index
                 // serves them.
-                let entry = Entry {
-                    state: TextState::Unavailable("the catalog has no text index".into()),
-                    snap: None,
-                    settings: s,
-                    held: None,
-                    since: Instant::now(),
-                    indexless: true,
-                    retry: Retry::default(),
-                };
+                let entry = Entry::indexless("the catalog has no text index".into(), s);
                 inner.entries.insert(catalog, entry);
                 lives.remove(&catalog);
                 continue;
             }
             Ok(s) => s,
-            Err(why) => {
-                let entry = Entry {
-                    state: TextState::Unavailable(format!("the settings of zoe.text: {why}")),
-                    snap: None,
-                    settings: CatalogSettings::default(),
-                    held: None,
-                    since: Instant::now(),
-                    indexless: true,
-                    retry: Retry::default(),
-                };
+            Err(Unread::Form(why)) => {
+                let entry = Entry::indexless(
+                    format!("the settings of zoe.text: {why}"),
+                    CatalogSettings::default(),
+                );
                 inner.entries.insert(catalog, entry);
+                lives.remove(&catalog);
+                continue;
+            }
+            Err(Unread::Store(error)) => {
+                let e = inner.entries.entry(catalog).or_insert_with(|| Entry {
+                    unread: true,
+                    ..Entry::new(TextState::Opening, CatalogSettings::default())
+                });
+                // No commit wrote the settings since the last read: an entry
+                // that has them keeps them, and its index goes on.
+                if again && !e.unread {
+                    continue;
+                }
+                let why = format!("the settings of zoe.text: {error}");
+                let wait = e.retry.fail(Instant::now(), started.elapsed());
+                e.unread = true;
+                e.indexless = false;
+                e.set(TextState::Unavailable(why.clone()));
+                unread.push((catalog, why, wait.as_secs_f64()));
                 lives.remove(&catalog);
                 continue;
             }
         };
         match inner.entries.get_mut(&catalog) {
+            Some(e) if e.unread => {
+                // The tries go on: the index did not answer yet.
+                e.unread = false;
+                e.settings = settings;
+                e.set(TextState::Opening);
+            }
             Some(e) if e.settings == settings => {}
             Some(e) if e.settings.layout() == settings.layout() && e.state == TextState::Ready => {
                 // The boosts or the attributes changed: the next query
@@ -762,18 +824,9 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
             }
             _ => {
                 lives.remove(&catalog);
-                inner.entries.insert(
-                    catalog,
-                    Entry {
-                        state: TextState::Opening,
-                        snap: None,
-                        settings,
-                        held: None,
-                        since: Instant::now(),
-                        indexless: false,
-                        retry: Retry::default(),
-                    },
-                );
+                inner
+                    .entries
+                    .insert(catalog, Entry::new(TextState::Opening, settings));
             }
         }
     }
@@ -783,6 +836,11 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
     inner.loaded = true;
     drop(inner);
     shared.changed.notify_all();
+    for (catalog, why, wait) in unread {
+        tracing::warn!(
+            "the text index of {catalog:#x} stops: {why}; the next try is in {wait:.1} s"
+        );
+    }
 }
 
 /// The tids of the last commits that wrote the registration keys and the
@@ -802,11 +860,28 @@ fn settings_hold(shared: &Shared, store: &Store) -> bool {
     shared.lock().generations == Some(generations(store))
 }
 
+/// Why the settings of a catalog do not read.
+pub(super) enum Unread {
+    /// The read of the store fails. A new read can work.
+    Store(ZoeError),
+    /// The value does not parse: why. A new read gives the same.
+    Form(String),
+}
+
+impl fmt::Display for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unread::Store(error) => error.fmt(f),
+            Unread::Form(why) => why.fmt(f),
+        }
+    }
+}
+
 /// The settings in `zoe.text` of each registered catalog that has them,
 /// or why they do not read.
 pub(super) fn registered(
     store: &Store,
-) -> Result<BTreeMap<u64, Result<CatalogSettings, String>>, ZoeError> {
+) -> Result<BTreeMap<u64, Result<CatalogSettings, Unread>>, ZoeError> {
     let mut wanted = BTreeMap::new();
     let mut start: Option<Vec<u8>> = None;
     loop {
@@ -823,11 +898,12 @@ pub(super) fn registered(
             let catalog = u64::from_be_bytes(bytes);
             match store.kv_get(Flavour::Durable, NAMESPACE, key) {
                 Ok(Some(value)) => {
-                    wanted.insert(catalog, CatalogSettings::parse(&value));
+                    let settings = CatalogSettings::parse(&value).map_err(Unread::Form);
+                    wanted.insert(catalog, settings);
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    wanted.insert(catalog, Err(e.to_string()));
+                    wanted.insert(catalog, Err(Unread::Store(e)));
                 }
             }
         }
@@ -888,6 +964,7 @@ fn open_index(
                     ),
                 }
             }
+            Err(Refused::Check(error)) => return Err(Stop::Failed(error)),
             Err(why) => {
                 tracing::info!("the fork reads no text index of a base for {catalog:#x}: {why}");
             }
@@ -902,15 +979,12 @@ fn open_index(
                 // The process holds the lock of the store: a writer lock
                 // that a crash left is stale.
                 let _ = std::fs::remove_file(path.join(".tantivy-writer.lock"));
-                match index.writer_with_num_threads(1, WRITER_BUDGET) {
-                    Ok(w) => Some(w),
-                    Err(e) => {
-                        tracing::warn!(
-                            "the text index of {catalog:#x} opens no writer and builds again: {e}"
-                        );
-                        return rebuild(shared, store, lives, catalog, &settings);
-                    }
-                }
+                // The directory passed its checks, so it stays. The next
+                // try checks it again.
+                let writer = index
+                    .writer_with_num_threads(1, WRITER_BUDGET)
+                    .map_err(|e| of_tantivy(format!("its writer does not open: {e}")))?;
+                Some(writer)
             };
             let cleared = clears(store, catalog, &layout, tid)?;
             let reader = index::reader(&index).map_err(of_tantivy)?;
@@ -958,10 +1032,11 @@ fn open_index(
             lives.insert(catalog, live);
             Ok(())
         }
-        Err(why) if read_only => Err(Stop::Never(format!(
+        Err(Refused::Check(error)) => Err(Stop::Failed(error)),
+        Err(Refused::Unfit(why)) if read_only => Err(Stop::Never(format!(
             "a read-only store does not rebuild: {why}"
         ))),
-        Err(why) => {
+        Err(Refused::Unfit(why)) => {
             // The next tries of a rebuild that fails log their failure only.
             if !failed {
                 tracing::warn!("the text index of {catalog:#x} builds again: {why}");
@@ -971,26 +1046,89 @@ fn open_index(
     }
 }
 
+/// Why an index in a directory does not open.
+#[derive(Debug)]
+enum Refused {
+    /// The directory does not serve: why. A build from the live texts
+    /// replaces it.
+    Unfit(String),
+    /// The check of the directory fails for a reason outside it. The
+    /// directory can be sound, so it stays.
+    Check(ZoeError),
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Refused {
+        Refused::Unfit(why.to_owned())
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused::Unfit(why)
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Unfit(why) => why.fmt(f),
+            Refused::Check(error) => error.fmt(f),
+        }
+    }
+}
+
+/// The refusal of a directory for the error `error` of tantivy in `what`.
+/// Only an error that tells a lack of memory or of file descriptors is
+/// outside the directory. A missing file, a file that does not parse and
+/// each other error make the directory unfit.
+fn refused(what: &str, error: &TantivyError) -> Refused {
+    let why = format!("{what}: {error}");
+    let io = match error {
+        TantivyError::IoError(io) => Some(io),
+        TantivyError::OpenDirectoryError(OpenDirectoryError::IoError { io_error, .. })
+        | TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => Some(io_error),
+        _ => None,
+    };
+    if io.is_some_and(|io| lacks(io)) {
+        Refused::Check(of_tantivy(why))
+    } else {
+        Refused::Unfit(why)
+    }
+}
+
+/// Tell if `error` is a lack of memory or of file descriptors, in the
+/// process or in the system.
+fn lacks(error: &io::Error) -> bool {
+    /// `ENFILE` and `EMFILE`, on Linux and on macOS.
+    const NO_DESCRIPTOR: [i32; 2] = [23, 24];
+    error.kind() == io::ErrorKind::OutOfMemory
+        || error
+            .raw_os_error()
+            .is_some_and(|code| NO_DESCRIPTOR.contains(&code))
+}
+
 /// Open the index in `path` when the open would not rebuild it: return it
-/// and the tid of its payload, or why it needs a rebuild.
+/// and the tid of its payload, or why it does not open.
 fn open_existing(
     store: &Store,
     path: &Path,
     layout: &Layout,
     read_only: bool,
-) -> Result<(Index, u64), String> {
+) -> Result<(Index, u64), Refused> {
     if !path.is_dir() {
         return Err("the directory is missing".into());
     }
-    let index = index::open(path, read_only).map_err(|e| format!("tantivy cannot open it: {e}"))?;
-    match index.validate_checksum() {
-        Ok(bad) if bad.is_empty() => {}
-        Ok(bad) => return Err(format!("{} files fail their checksum", bad.len())),
-        Err(e) => return Err(format!("the check of its files fails: {e}")),
+    let index = index::open(path, read_only).map_err(|e| refused("tantivy cannot open it", &e))?;
+    let bad = index
+        .validate_checksum()
+        .map_err(|e| refused("the check of its files fails", &e))?;
+    if !bad.is_empty() {
+        return Err(format!("{} files fail their checksum", bad.len()).into());
     }
     let metas = index
         .load_metas()
-        .map_err(|e| format!("its meta does not read: {e}"))?;
+        .map_err(|e| refused("its meta does not read", &e))?;
     let (tid, found) = metas
         .payload
         .as_deref()
@@ -1005,7 +1143,7 @@ fn open_existing(
     if tid > store.last_transaction().0 {
         return Err("its tid is after the last tid of the store".into());
     }
-    let watermark = store.pack_watermark().map_err(|e| e.to_string())?;
+    let watermark = store.pack_watermark().map_err(Refused::Check)?;
     if Tid(tid) < watermark {
         return Err("its tid is before the pack watermark".into());
     }
@@ -1025,17 +1163,20 @@ fn open_existing(
 /// read-only fork, which cannot build one, takes the texts of the fork
 /// through the overlay too. The index holds every delta up to the tid
 /// before the first delta that it lacks: a commit of the settings after
-/// that tid needs an index of the fork too.
+/// that tid needs an index of the fork too. When the check of a base fails
+/// for a reason outside its directory and no other base serves, the fork
+/// builds nothing: it tries again.
 fn borrow(
     shared: &Shared,
     store: &Store,
     dir: &Path,
     catalog: u64,
     layout: &Layout,
-) -> Result<Live, String> {
+) -> Result<Live, Refused> {
     let fork_tid = store.fork_info().ok_or("the store is not a fork")?.tid.0;
     let read_only = shared.config.read_only;
     let mut why = "no base holds an index of the catalog".to_owned();
+    let mut failed = None;
     let found = store.fork_bases().into_iter().find_map(|(folder, bound)| {
         let path = index::directory(&dir.join(folder), catalog);
         if !path.is_dir() {
@@ -1053,11 +1194,16 @@ fn borrow(
             }
             Err(e) => {
                 why = format!("the index in {}: {e}", path.display());
+                if let Refused::Check(error) = e {
+                    failed = Some(error);
+                }
                 None
             }
         }
     });
-    let (index, tid, path) = found.ok_or(why)?;
+    let Some((index, tid, path)) = found else {
+        return Err(failed.map_or(Refused::Unfit(why), Refused::Check));
+    };
     let last = store.last_transaction().0;
     // The deltas of the catalog that the index lacks. The scan stops at the
     // first delta that refuses the index, so it holds at most the texts of
@@ -1086,7 +1232,7 @@ fn borrow(
         })
         .map_err(|e| e.to_string())?;
     if let Some(why) = refused {
-        return Err(format!("{why}: {}", path.display()));
+        return Err(format!("{why}: {}", path.display()).into());
     }
     let committed = first.map_or(last, |t: u64| t - 1).max(tid);
     let (catalogs, settings) = generations(store);
@@ -1094,7 +1240,8 @@ fn borrow(
         return Err(format!(
             "the settings changed after the deltas that the index in {} lacks",
             path.display()
-        ));
+        )
+        .into());
     }
     let cleared = clears(store, catalog, layout, tid).map_err(|e| e.to_string())?;
     // A base that a process shares with the fork can commit its index
@@ -1113,7 +1260,8 @@ fn borrow(
         return Err(format!(
             "the index in {} changed while the fork opened it",
             path.display()
-        ));
+        )
+        .into());
     }
     let cap = if read_only {
         None
@@ -1887,4 +2035,57 @@ fn cap_lost(store: &Store, live: &Live) -> bool {
     live.cap
         .as_ref()
         .is_some_and(|cap| store.pack_watermark().is_ok_and(|w| w > cap.tid()))
+}
+
+#[cfg(test)]
+mod tests {
+    use tantivy::directory::error::LockError;
+    use zoe_core::testing::fresh_dir;
+
+    use super::*;
+    use crate::text::settings::IndexSettings;
+
+    #[test]
+    fn a_damaged_directory_builds_again_and_a_lack_of_resources_does_not() {
+        let dir = fresh_dir("text-refused");
+        let path = dir.path().join("index");
+        let mut settings = CatalogSettings::default();
+        settings
+            .indexes
+            .insert("Title".into(), IndexSettings::enhanced(&["en"]));
+        let (index, _) = index::create(&path, &settings.layout()).unwrap();
+
+        // A second writer of a directory fails on the lock.
+        let writer: IndexWriter = index.writer_with_num_threads(1, WRITER_BUDGET).unwrap();
+        let second: Result<IndexWriter, _> = index.writer_with_num_threads(1, WRITER_BUDGET);
+        assert!(matches!(
+            second,
+            Err(TantivyError::LockFailure(LockError::LockBusy, _))
+        ));
+        drop(writer);
+
+        // The errors that tantivy gives for its files.
+        let opens = || match index::open(&path, false) {
+            Ok(_) => panic!("the directory opens"),
+            Err(e) => refused("open", &e),
+        };
+        let meta = path.join("meta.json");
+        std::fs::write(&meta, b"{").unwrap();
+        assert!(matches!(opens(), Refused::Unfit(_)), "a damaged meta.json");
+        std::fs::remove_file(&meta).unwrap();
+        assert!(matches!(opens(), Refused::Unfit(_)), "a missing meta.json");
+
+        // The errors of the system, by their numbers on Linux and on macOS.
+        let system = |code: i32| {
+            let error =
+                OpenReadError::wrap_io_error(io::Error::from_raw_os_error(code), "f".into());
+            refused("open", &TantivyError::from(error))
+        };
+        for (code, what) in [(12, "memory"), (23, "descriptors"), (24, "descriptors")] {
+            assert!(matches!(system(code), Refused::Check(_)), "no {what}");
+        }
+        for (code, what) in [(5, "a read that fails"), (13, "no right")] {
+            assert!(matches!(system(code), Refused::Unfit(_)), "{what}");
+        }
+    }
 }
