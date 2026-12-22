@@ -23,31 +23,15 @@
 //! - A write and a delete on the fork read back and leave the base
 //!   unchanged. The hash of every file of the base does not change.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Duration;
 
+use common::files::files;
 use zoe_core::testing::format::fork;
 use zoe_core::testing::{self, ManualClock, commit};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Oid, Options, Store, SystemClock, Tid, ZoeError};
-
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
 
 /// Commit the namespace writes of `writes` in one transaction: a value,
 /// or `None` for a delete. Return the tid.

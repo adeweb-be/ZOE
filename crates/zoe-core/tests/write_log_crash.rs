@@ -13,6 +13,7 @@
 //! waits for the fold while finishes run, the open that replays a log and
 //! a clean close.
 
+mod common;
 mod support;
 
 use std::io::Write;
@@ -20,31 +21,12 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use common::pickles::item;
+use common::stores::{held, open, options};
 use support::{CountingClock, MeteredVfs, wal};
 use zoe_core::testing::{commit, commit_all, new_oid, wait_until};
 use zoe_core::vfs::{CrashImage, MemVfs};
-use zoe_core::{Flavour, Oid, Options, Store, SystemClock, Tid, WriteLog, ZoeError, timestamp};
-
-/// Settings under which no fold starts by itself, by size or by age.
-fn held() -> WriteLog {
-    WriteLog {
-        fold_bytes: 1 << 40,
-        fold_age: Duration::from_secs(3600),
-        backlog_bytes: 1 << 41,
-        ..WriteLog::default()
-    }
-}
-
-fn options(write_log: WriteLog) -> Options {
-    Options {
-        write_log,
-        ..Options::default()
-    }
-}
-
-fn open(vfs: &MemVfs, write_log: WriteLog) -> Store {
-    Store::open_full(vfs.clone(), SystemClock, options(write_log)).unwrap()
-}
+use zoe_core::{Flavour, Oid, Store, SystemClock, Tid, WriteLog, ZoeError, timestamp};
 
 /// Return a `MemVfs` that holds a new, closed store, and whose record of
 /// operations starts after the creation.
@@ -410,29 +392,6 @@ fn every_crash_image_of_one_oid_through_the_log_and_direct_batches_keeps_its_ver
         let store = reopen(image, &held());
         check_version_prefix(&store, x, &versions, image);
     }
-}
-
-/// Write `s` as a pickle text.
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a record of the class `app.content.Item` with a title and a
-/// persistent reference to each oid of `refs`.
-fn item(title: &str, refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03capp.content\nItem\n.\x80\x03}(".to_vec();
-    text(&mut p, "title");
-    text(&mut p, title);
-    for (n, oid) in refs.iter().enumerate() {
-        text(&mut p, &format!("ref{n}"));
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        p.extend_from_slice(b"capp.content\nItem\n\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
 }
 
 #[test]

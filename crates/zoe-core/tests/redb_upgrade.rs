@@ -13,6 +13,7 @@
 //! the store opens read-only and as a writer, reads what it wrote, and
 //! takes a commit that a reopen reads back.
 
+mod common;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +22,11 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use common::files::DATABASE;
+use common::frames::all_frames as stored_frames;
+use common::pickles::BLOB_PICKLE;
+use common::stores::retention;
+use common::texts::INDEX;
 use redb::{ReadableDatabase, ReadableTable, TableHandle};
 use support::fresh_dir;
 use zoe_core::testing::{self, commit, new_oid};
@@ -28,9 +34,6 @@ use zoe_core::{Flavour, LiveText, Oid, Options, Passage, Store, Tid, VectorEncod
 
 /// The catalog of the text deltas.
 const CATALOG: Oid = Oid(0x7a7a);
-
-/// The index of the text deltas.
-const INDEX: &str = "SearchableText";
 
 /// The kind of the derivations.
 const KIND: &str = "summary";
@@ -46,12 +49,6 @@ const CONSUMER: &str = "audit";
 
 /// The owner of the marks.
 const OWNER: &str = "backup";
-
-/// The database file of a store.
-const DATABASE: &str = "zoe.redb";
-
-/// The class pickle of `ZODB.blob.Blob`, then the state `None`.
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The tables of a store of this build. The workload puts a row into each.
 const TABLES: [&str; 18] = [
@@ -166,11 +163,7 @@ fn write_with_redb_4(path: &Path, tables: &Tables) {
 /// The options of the store: a pack keeps a retention window and makes no
 /// garbage collection of blobs.
 fn options() -> Options {
-    Options {
-        pack_gc: false,
-        pack_retention: 7,
-        ..Options::default()
-    }
+    retention(7)
 }
 
 /// What the store holds, to check each read.
@@ -414,16 +407,6 @@ fn check_reads(store: &Store, expected: &Expected) {
     for &(oid, tid) in expected.windowed.keys() {
         assert!(store.load_serial(oid, tid).is_err(), "{oid:?}");
     }
-}
-
-/// Return the tag of the key space, the key and the bytes of every frame
-/// that the tables of `store` hold.
-fn stored_frames(store: &Store) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
-    testing::stored_frames(store)
-        .unwrap()
-        .into_iter()
-        .map(|frame| (frame.space.tag(), frame.key, frame.frame))
-        .collect()
 }
 
 #[test]

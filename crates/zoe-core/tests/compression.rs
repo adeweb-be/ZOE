@@ -3,10 +3,12 @@
 //! A store reads records of every codec, whatever its current setting.
 //! The default options store records raw.
 
+mod common;
 mod support;
 
 use std::path::Path;
 
+use common::pickles::noise;
 use support::fresh_dir;
 use zoe_core::testing::commit;
 use zoe_core::{Codec, Compression, Options, Store, Tid};
@@ -30,19 +32,6 @@ fn repetitive_pickle() -> Vec<u8> {
     }
     data.extend_from_slice(b"u.");
     data
-}
-
-/// Bytes that zstd cannot shrink.
-fn noise(len: usize) -> Vec<u8> {
-    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
 }
 
 #[test]

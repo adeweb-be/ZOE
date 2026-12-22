@@ -15,71 +15,18 @@
 //! checksum stops the pack with `CorruptText`. A cap holds the pack at its
 //! tid.
 
+mod common;
+
+use common::stores::{ROOT, open_gc};
+use common::texts::{INDEX as TEXT, TITLE, Write, commit};
 use zoe_core::testing;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{LiveText, Oid, Options, PackReport, Store, Tid, ZoeError};
 
-const ROOT: Oid = Oid(0);
 /// The catalog that the root reaches.
 const CATALOG: Oid = Oid(1);
 /// A catalog that no record reaches.
 const ORPHAN: Oid = Oid(9);
-const TEXT: &str = "SearchableText";
-const TITLE: &str = "Title";
-
-/// Return a record of class `m.C` whose state is a dict that holds a
-/// reference to each oid of `refs`.
-fn record(refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03cm\nC\nq\x00.\x80\x03}".to_vec();
-    if !refs.is_empty() {
-        p.push(b'(');
-        for (i, oid) in refs.iter().enumerate() {
-            p.extend_from_slice(b"K");
-            p.push(u8::try_from(i).unwrap());
-            p.extend_from_slice(b"C\x08");
-            p.extend_from_slice(&oid.0.to_be_bytes());
-            p.extend_from_slice(b"h\x00\x86Q");
-        }
-        p.push(b'u');
-    }
-    p.push(b'.');
-    p
-}
-
-/// One write of a transaction of the scenario.
-enum Write {
-    /// A record of the oid, with references to the oids.
-    Record(Oid, &'static [Oid]),
-    /// A text delta: the catalog, the index, the rid and the text.
-    Text(Oid, &'static str, i32, &'static str),
-    /// An unindex: the catalog, the index and the rid.
-    Unindex(Oid, &'static str, i32),
-    /// A clear delta: the catalog and the index.
-    Clear(Oid, &'static str),
-}
-
-/// Commit `writes` in one transaction. Return the tid.
-fn commit(store: &Store, writes: &[Write]) -> Tid {
-    let before = Tid(store.last_transaction().0 + 1);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    for write in writes {
-        match *write {
-            Write::Record(oid, refs) => {
-                let serial = store.load(oid).map_or(Tid::ZERO, |(_, serial)| serial);
-                txn.store(oid, serial, &record(refs)).unwrap();
-            }
-            Write::Text(catalog, index, rid, text) => txn
-                .text_set(catalog, index, rid, "en", text, before)
-                .unwrap(),
-            Write::Unindex(catalog, index, rid) => {
-                txn.text_unindex(catalog, index, rid, before).unwrap()
-            }
-            Write::Clear(catalog, index) => txn.text_clear(catalog, index).unwrap(),
-        }
-    }
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
 
 /// The tids of the scenario.
 #[derive(Clone, Copy, Debug)]
@@ -207,11 +154,7 @@ fn rows(store: &Store) -> Vec<Tid> {
 }
 
 fn open(gc: bool) -> Store {
-    let options = Options {
-        pack_gc: gc,
-        ..Options::default()
-    };
-    Store::open_full(MemVfs::new(), zoe_core::SystemClock, options).unwrap()
+    open_gc(&MemVfs::new(), gc)
 }
 
 #[test]

@@ -4,8 +4,10 @@
 //! `zoe_pickle::python`. The differential tests against ZODB's resolver are
 //! the acceptance tests `test_native_merges.py` and `test_posting_dicts.py`.
 
+mod common;
 mod support;
 
+use common::pickles::length;
 use support::Rng;
 use zoe_core::testing::{commit, record};
 use zoe_core::vfs::MemVfs;
@@ -128,13 +130,6 @@ fn io_bucket(items: &[(i128, Item)]) -> Vec<u8> {
     }
     let state = new_bucket_state(&mut heap, flat, None);
     record(&heap, class, state)
-}
-
-/// Returns the record of a `BTrees.Length.Length` of `value`.
-fn length(value: i128) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("BTrees.Length", "Length");
-    record(&heap, class, Value::Int(value))
 }
 
 fn open(merges: StructuralMerges) -> Store {

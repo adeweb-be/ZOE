@@ -5,23 +5,25 @@
 //! commit and read, and a crash at any point leaves a store that opens and
 //! keeps every reachable revision.
 
+mod common;
 mod support;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use common::blobs::{store_blob, try_read_blob as read_blob};
+use common::commits::last_tid;
+use common::pickles::{self, blob_record, text};
+use common::stores::ROOT;
 use support::fresh_dir;
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
+use zoe_core::{Oid, Store, Tid, ZoeError};
 
-const ROOT: Oid = Oid(0);
 const MAPPING: (&str, &str) = ("persistent.mapping", "PersistentMapping");
 const ITEM: (&str, &str) = ("app.content", "Item");
-const BLOB: (&str, &str) = ("ZODB.blob", "Blob");
 
 /// A persistent reference, in one of the forms that ZODB writes.
 #[derive(Clone, Copy)]
@@ -55,17 +57,7 @@ enum Value {
 }
 
 fn global(p: &mut Vec<u8>, (module, name): (&str, &str)) {
-    p.push(b'c');
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
-}
-
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
+    pickles::global(p, module, name);
 }
 
 fn oid_bytes(p: &mut Vec<u8>, oid: Oid) {
@@ -150,11 +142,6 @@ fn item(title: &'static str) -> Vec<u8> {
     dict_record(ITEM, &[("title", Value::Text(title))])
 }
 
-/// The pickle of a blob record.
-fn blob_record() -> Vec<u8> {
-    dict_record(BLOB, &[])
-}
-
 /// Every record that a test committed.
 #[derive(Default)]
 struct Model {
@@ -164,12 +151,7 @@ struct Model {
 impl Model {
     /// The serial of the newest record of `oid`, or `Tid::ZERO`.
     fn serial(&self, oid: Oid) -> Tid {
-        self.records
-            .keys()
-            .filter(|(o, _)| *o == oid)
-            .map(|&(_, tid)| tid)
-            .max()
-            .unwrap_or(Tid::ZERO)
+        last_tid(&self.records, oid)
     }
 
     /// Commit one transaction that writes `writes` and blobs `blobs`.
@@ -191,20 +173,6 @@ impl Model {
         }
         tid
     }
-}
-
-fn store_blob(store: &Store, txn: &mut Txn<&Store>, oid: Oid, serial: Tid, bytes: &[u8]) {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(bytes).unwrap();
-    txn.store_blob(oid, serial, &blob_record(), file).unwrap();
-}
-
-/// The contents of the blob that `tid` wrote for `oid`.
-fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut reader = store.open_blob(oid, tid).map_err(|e| e.to_string())?;
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes)
 }
 
 /// What a reader at a snapshot gets for one oid: the pickle, its serial

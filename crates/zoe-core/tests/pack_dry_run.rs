@@ -5,14 +5,17 @@
 //! report names the window that the pack opens, and the dry run writes no
 //! window.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use redb::StorageBackend;
+use common::commits::last_tid;
+use common::files::mem_files as files;
+use common::pickles::{self, BLOB_PICKLE, titled_record};
+use common::stores::ROOT;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Options, PackReport, Store, SystemClock, Tid, ZoeError};
-
-const ROOT: Oid = Oid(0);
 
 /// The class pickle of a record of `module.name`, in the form that ZODB
 /// writes for most classes: the class alone.
@@ -32,34 +35,8 @@ fn class_with_args(module: &str, name: &str) -> Vec<u8> {
 
 /// The start of a protocol-3 pickle that names the class `module.name`.
 fn global(module: &str, name: &str) -> Vec<u8> {
-    let mut p = b"\x80\x03c".to_vec();
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
-    p
-}
-
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a record: the class pickle `class`, then a dict state with a
-/// title and a `(oid, class)` reference for each of `refs`.
-fn titled_record(class: Vec<u8>, title: &str, refs: &[(&str, Oid)]) -> Vec<u8> {
-    let mut p = class;
-    p.extend_from_slice(b"\x80\x03}(");
-    text(&mut p, "title");
-    text(&mut p, title);
-    for &(key, oid) in refs {
-        text(&mut p, key);
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        p.extend_from_slice(b"capp.content\nItem\n\x86Q");
-    }
-    p.extend_from_slice(b"u.");
+    let mut p = b"\x80\x03".to_vec();
+    pickles::global(&mut p, module, name);
     p
 }
 
@@ -71,9 +48,6 @@ fn document(title: &str) -> Vec<u8> {
     titled_record(class("app.content", "Document"), title, &[])
 }
 
-/// The pickle of a blob record.
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
 /// Every committed record, with the class name that the report gives it.
 #[derive(Default)]
 struct Model {
@@ -83,12 +57,7 @@ struct Model {
 
 impl Model {
     fn serial(&self, oid: Oid) -> Tid {
-        self.records
-            .keys()
-            .filter(|(o, _)| *o == oid)
-            .map(|&(_, tid)| tid)
-            .max()
-            .unwrap_or(Tid::ZERO)
+        last_tid(&self.records, oid)
     }
 
     /// Commit the records `writes`, each with its class name, and the
@@ -184,19 +153,6 @@ fn scenario(store: &Store) -> (Model, Vec<Tid>) {
     );
     let t4 = model.commit(store, vec![], &[(blob, b"third blob revision".as_slice())]);
     (model, vec![t1, t2, t3, t4])
-}
-
-/// The bytes of every file of `vfs`.
-fn files(vfs: &MemVfs) -> BTreeMap<String, Vec<u8>> {
-    vfs.names()
-        .into_iter()
-        .map(|name| {
-            let file = vfs.file(&name);
-            let mut bytes = vec![0; file.len().unwrap() as usize];
-            file.read(0, &mut bytes).unwrap();
-            (name, bytes)
-        })
-        .collect()
 }
 
 /// The records of the model that the store no longer has.

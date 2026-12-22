@@ -16,25 +16,19 @@
 //! thread of the test. With one transaction at a time, the finish runs on
 //! that thread.
 
+mod common;
 mod support;
 
 use std::path::Path;
 
+use common::pickles::noise;
+use common::stores::zstd;
 use support::fresh_dir;
 use zoe_core::testing::{self, Key};
 use zoe_core::{Compression, Encoded, Oid, Options, Store, Tid, Txn};
 
 fn open(dir: &Path, options: Options) -> Store {
     Store::open_with(dir, options).unwrap()
-}
-
-/// The options of a store that compresses its records with zstd at
-/// level 3.
-fn zstd() -> Options {
-    Options {
-        compression: Compression::Zstd { level: 3 },
-        ..Options::default()
-    }
 }
 
 /// A pickle of `len` bytes that zstd compresses well.
@@ -46,19 +40,6 @@ fn compressible_item(oid: u64, len: usize) -> Vec<u8> {
     }
     data.truncate(len);
     data
-}
-
-/// Bytes that zstd cannot shrink.
-fn noise(len: usize) -> Vec<u8> {
-    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
 }
 
 /// The records of the tests: compressible pickles of 1 KB and 100 KB, a

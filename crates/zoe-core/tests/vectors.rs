@@ -15,53 +15,24 @@
 //!   encrypted store that holds the table `vectors` fails every open.
 //! - `vector_drop` removes the vectors of one model and leaves the others.
 
+mod common;
+
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+use common::texts::{INDEX as TEXT, MODEL, TITLE, Write, commit, live_vectors};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing;
 use zoe_core::testing::format::vectors::{self as stored};
 use zoe_core::testing::format::{KeySpace, MAIN_BRANCH, encode_frame};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    LiveVectors, Oid, Options, Passage, Store, SystemClock, Tid, Vector, VectorComponents,
-    VectorEncoding, WriteLog, ZoeError,
+    Oid, Options, Passage, Store, SystemClock, Tid, Vector, VectorComponents, VectorEncoding,
+    WriteLog, ZoeError,
 };
 
 const CATALOG: Oid = Oid(7);
 const OTHER: Oid = Oid(8);
-const TEXT: &str = "SearchableText";
-const TITLE: &str = "Title";
-const MODEL: &str = "model-a";
-
-/// One write of a transaction.
-enum Write {
-    /// A text delta: the catalog, the index, the rid and the text.
-    Text(Oid, &'static str, i32, &'static str),
-    /// An unindex: the catalog, the index and the rid.
-    Unindex(Oid, &'static str, i32),
-    /// A clear delta: the catalog and the index.
-    Clear(Oid, &'static str),
-}
-
-/// Commit `writes` in one transaction. Return the tid.
-fn commit(store: &Store, writes: &[Write]) -> Tid {
-    let before = Tid(store.last_transaction().0 + 1);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    for write in writes {
-        match *write {
-            Write::Text(catalog, index, rid, text) => txn
-                .text_set(catalog, index, rid, "en", text, before)
-                .unwrap(),
-            Write::Unindex(catalog, index, rid) => {
-                txn.text_unindex(catalog, index, rid, before).unwrap()
-            }
-            Write::Clear(catalog, index) => txn.text_clear(catalog, index).unwrap(),
-        }
-    }
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
 
 /// Return a vector of `dimension` components that `seed` sets.
 fn vector(dimension: usize, seed: u32) -> Vec<f32> {
@@ -107,13 +78,7 @@ fn read(vectors: &[Vector]) -> Vec<(u32, u32, Vec<f32>)> {
 /// Return what `vectors_as_of` gives for `model` in `index` of `CATALOG`
 /// before `before`: the rid, the tid and the vectors of each live text.
 fn as_of(store: &Store, index: &str, model: &str, before: Tid) -> Vec<(i32, Tid, usize)> {
-    let mut out = Vec::new();
-    store
-        .vectors_as_of(CATALOG, index, model, before, |live: LiveVectors| {
-            out.push((live.rid, live.tid, live.vectors.len()))
-        })
-        .unwrap();
-    out
+    live_vectors(store, CATALOG, index, model, before)
 }
 
 /// Tell if `error` is `CorruptVector` of the passage `number` of the delta

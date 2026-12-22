@@ -1,31 +1,25 @@
 //! Acceptance test of the walking skeleton: open a store, store one object,
 //! finish, reload, kill, reopen. The crash simulation is attached.
 
+mod common;
 mod support;
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use common::commits;
+use common::pickles::PICKLE;
 use support::fresh_dir;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Store, Tid, ZoeError};
-
-/// A protocol-3 ZODB record: the class pickle, then the state pickle.
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 /// The variable that makes this test binary act as the writer process.
 const WRITER: &str = "ZOE_WALKING_SKELETON_WRITER";
 
 /// Commit one new object and return its oid and the tid of the commit.
 fn commit_one(store: &Store) -> (Oid, Tid) {
-    let oid = store.new_oid().unwrap();
-    let mut txn = store.tpc_begin(b"user", b"walking skeleton", b"").unwrap();
-    txn.store(oid, Tid::ZERO, PICKLE).unwrap();
-    txn.vote().unwrap();
-    let tid = txn.finish().unwrap();
-    (oid, tid)
+    commits::commit_one(store, b"walking skeleton")
 }
 
 #[test]

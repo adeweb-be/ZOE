@@ -12,12 +12,11 @@
 //! `Store::pack_after_caps` holds each pack between its start and its first
 //! batch.
 
-use std::time::Duration;
+mod common;
 
+use common::stores::{DAY, retention as options};
 use zoe_core::testing::{commit_txn, new_oid, open_with_clock};
-use zoe_core::{Options, Store, Tid, ZoeError};
-
-const DAY: Duration = Duration::from_secs(86_400);
+use zoe_core::{Store, Tid, ZoeError};
 
 /// What a pack removes at the tid of the second transaction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,14 +27,6 @@ enum First {
     Records,
     /// Nothing.
     Nothing,
-}
-
-fn options(days: u64) -> Options {
-    Options {
-        pack_gc: false,
-        pack_retention: days,
-        ..Options::default()
-    }
 }
 
 /// Commit six transactions and return their tids. Each one creates an

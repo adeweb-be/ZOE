@@ -11,82 +11,16 @@
 //! checks each staged delta against the commits after the read of the
 //! undo. The catalog records of the same undo go through the tiers.
 
-use zoe_core::vfs::MemVfs;
-use zoe_core::{LiveText, Oid, Store, Tid, ZoeError};
-use zoe_pickle::python::{Heap, Pickler, Value};
+mod common;
 
-const CATALOG: Oid = Oid(42);
-const INDEX: &str = "SearchableText";
-
-fn store() -> Store {
-    Store::open_vfs(MemVfs::new()).unwrap()
-}
-
-/// Return the snapshot of a transaction that begins now.
-fn snapshot(store: &Store) -> Tid {
-    Tid(store.last_transaction().0 + 1)
-}
-
-fn live(text: &str) -> Option<LiveText> {
-    Some(LiveText {
-        language: "en".to_owned(),
-        text: text.to_owned(),
-    })
-}
-
-/// Return the live text of `rid` now.
-fn text(store: &Store, rid: i32) -> Option<LiveText> {
-    store.text_before(CATALOG, INDEX, rid, Tid::MAX).unwrap()
-}
-
-/// Commit the text `value` of `rid`. Return the tid.
-fn set(store: &Store, rid: i32, value: &str) -> Tid {
-    let before = snapshot(store);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.text_set(CATALOG, INDEX, rid, "en", value, before)
-        .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
-
-/// Commit an unindex of `rid`. Return the tid.
-fn unindex(store: &Store, rid: i32) -> Tid {
-    let before = snapshot(store);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.text_unindex(CATALOG, INDEX, rid, before).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
-
-/// Commit a clear delta of `INDEX`. Return the tid.
-fn clear(store: &Store) -> Tid {
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.text_clear(CATALOG, INDEX).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
-
-/// Undo `tid` in a transaction of its own. Return the tid of the undo.
-fn undo(store: &Store, tid: Tid) -> Result<Tid, ZoeError> {
-    let mut txn = store.tpc_begin(b"", b"undo", b"").unwrap();
-    let undone = txn.undo(tid)?;
-    assert_eq!(undone.conflicts, []);
-    txn.vote()?;
-    txn.finish()
-}
+use common::commits::undo;
+use common::pickles::length;
+use common::stores::store;
+use common::texts::{CATALOG, INDEX, clear, live, set, snapshot, text, unindex};
+use zoe_core::{Tid, ZoeError};
 
 fn refused(result: Result<Tid, ZoeError>) -> bool {
     matches!(result, Err(ZoeError::Undo { .. }))
-}
-
-/// Return the record of a `Length` of `value`.
-fn length(value: i128) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("BTrees.Length", "Length");
-    let mut pickler = Pickler::new(&heap);
-    pickler.dump(class).unwrap();
-    pickler.dump(Value::Int(value)).unwrap();
-    pickler.into_bytes()
 }
 
 #[test]

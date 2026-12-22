@@ -14,12 +14,13 @@
 //! The crash image is a copy of the database file of an open store after
 //! a commit, as a kill of the writer leaves it.
 
+mod common;
 mod support;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::files::{DATABASE, assert_only_the_database_changed, tree};
 use support::fresh_dir;
 use zoe_core::testing::{Meta, commit_as};
 use zoe_core::{Oid, Options, Store, Tid, ZoeError};
@@ -27,30 +28,8 @@ use zoe_core::{Oid, Options, Store, Tid, ZoeError};
 /// The user, the description and the extension of each commit.
 const META: Meta = (b"user", b"description", b"");
 
-/// The database file of a store.
-const DATABASE: &str = "zoe.redb";
 /// The lock file of a store.
 const LOCK: &str = "lock";
-
-/// Return every entry under `dir`, by path: the bytes of a file, `None`
-/// for a directory.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-                entries.insert(path, None);
-            } else {
-                let bytes = fs::read(&path).unwrap();
-                entries.insert(path, Some(bytes));
-            }
-        }
-    }
-    entries
-}
 
 /// Write a store in `dir` and close it cleanly. Return the tid of its
 /// commit.
@@ -76,26 +55,6 @@ fn crash_image(root: &Path) -> (PathBuf, Tid) {
     fs::write(image.join(LOCK), b"").unwrap();
     drop(store);
     (image, last)
-}
-
-/// Check that only `zoe.redb` differs between `before` and `after`: the
-/// same entries, and the same bytes in every other file.
-fn assert_only_the_database_changed(
-    dir: &Path,
-    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
-    after: &BTreeMap<PathBuf, Option<Vec<u8>>>,
-) {
-    let database = dir.join(DATABASE);
-    assert_eq!(
-        before.keys().collect::<Vec<_>>(),
-        after.keys().collect::<Vec<_>>(),
-        "the open added or removed an entry"
-    );
-    for (path, bytes) in before {
-        if *path != database {
-            assert!(after[path] == *bytes, "the open changed {}", path.display());
-        }
-    }
 }
 
 #[test]

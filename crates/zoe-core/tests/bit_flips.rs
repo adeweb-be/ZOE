@@ -6,6 +6,7 @@
 //! store refuse to open, but a read never returns wrong data. Every flip
 //! comes from a seeded generator, so a failure reproduces.
 
+mod common;
 mod support;
 
 use std::collections::BTreeMap;
@@ -16,12 +17,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use common::frames::flip;
+use common::pickles::{BLOB_PICKLE, content, small};
+use common::stores::zstd;
 use redb::StorageBackend;
 use support::{Rng, fresh_dir};
 use zoe_core::testing::{self, Key};
 use zoe_core::testing::{Meta, commit_as, compressible};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Codec, Compression, Oid, Options, Store, SystemClock, Tid, ZoeError};
+use zoe_core::{Codec, Oid, Store, SystemClock, Tid, ZoeError};
 
 /// The seed of the flips. A failure message names the byte and the bit.
 const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -38,30 +42,6 @@ fn open_zstd(dir: impl AsRef<Path>) -> Store {
 /// Open the store in `vfs` with zstd at level 3.
 fn open_zstd_vfs(vfs: MemVfs) -> zoe_core::Result<Store> {
     Store::open_full(vfs, SystemClock, zstd())
-}
-
-/// The options of a store that compresses its records with zstd at
-/// level 3.
-fn zstd() -> Options {
-    Options {
-        compression: Compression::Zstd { level: 3 },
-        ..Options::default()
-    }
-}
-
-/// A small protocol-3 record.
-fn small(title: &str) -> Vec<u8> {
-    let mut data = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03X".to_vec();
-    data.extend_from_slice(&(title.len() as u32).to_le_bytes());
-    data.extend_from_slice(title.as_bytes());
-    data.push(b'.');
-    data
-}
-
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
-fn content(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i * 7 + 3) as u8).collect()
 }
 
 /// The records of a store: each record with its pickle, `None` for a
@@ -114,13 +94,6 @@ fn fill(store: &Store) -> Records {
         ((d, t3), None),
     ]);
     Records { records }
-}
-
-/// Return the frame with the bit `bit` of the byte `byte` flipped.
-fn flip(frame: &[u8], byte: usize, bit: usize) -> Vec<u8> {
-    let mut flipped = frame.to_vec();
-    flipped[byte] ^= 1 << bit;
-    flipped
 }
 
 /// Run every read that touches the record of `oid` at `tid`. Each result

@@ -8,18 +8,19 @@
 //! - A crash at each step leaves the whole copy with the write, or
 //!   neither.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use common::stores::HOUR;
 use zoe_core::testing::{commit, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Observer, Oid, Options, Store, SystemClock, Tid, WriteLog, ZoeError};
 
 /// The namespace that the base holds, in each flavour.
 const NAME: &str = "queue";
-
-const HOUR: Duration = Duration::from_secs(3600);
 
 const FLAVOURS: [Flavour; 2] = [Flavour::Durable, Flavour::Ephemeral];
 

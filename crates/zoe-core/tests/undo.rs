@@ -3,10 +3,16 @@
 //! The acceptance test `test_undo.py` compares the undo with FileStorage,
 //! in-process and through `zoe serve`. These tests check the core alone.
 
-use std::io::{self, Read, Write};
+mod common;
+
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+use common::blobs::{commit_blob, read_blob};
+use common::commits::undo;
+use common::pickles::{BLOB_PICKLE as PICKLE, global, length};
+use common::stores::store;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{self, Key, commit};
 use zoe_core::vfs::{DirLock, MemFile, MemVfs, Vfs, WriteFile};
@@ -14,32 +20,6 @@ use zoe_core::{
     Compression, Flavour, Oid, Options, Store, SystemClock, Tid, ZoeError, undo_id, undo_tid,
 };
 use zoe_pickle::python::{Heap, Pickler, Value};
-
-const PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
-fn store() -> Store {
-    Store::open_vfs(MemVfs::new()).unwrap()
-}
-
-/// Returns the record of a `Length` of `value`.
-fn length(value: i128) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("BTrees.Length", "Length");
-    let mut pickler = Pickler::new(&heap);
-    pickler.dump(class).unwrap();
-    pickler.dump(Value::Int(value)).unwrap();
-    pickler.into_bytes()
-}
-
-/// Undoes `tid` in a transaction of its own, and returns the tid of the
-/// undo.
-fn undo(store: &Store, tid: Tid) -> Result<Tid, ZoeError> {
-    let mut txn = store.tpc_begin(b"", b"undo", b"").unwrap();
-    let undone = txn.undo(tid)?;
-    assert_eq!(undone.conflicts, []);
-    txn.vote()?;
-    txn.finish()
-}
 
 fn current(store: &Store, oid: Oid) -> Result<Vec<u8>, ZoeError> {
     store.load(oid).map(|(data, _)| data)
@@ -446,25 +426,6 @@ fn the_size_of_an_entry_of_an_encrypted_store_counts_the_plain_pickles() {
     assert_eq!(undo_size(&store, tid), expected);
 }
 
-fn commit_blob(store: &Store, oid: Oid, serial: Tid, bytes: &[u8]) -> Tid {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(bytes).unwrap();
-    let mut txn = store.tpc_begin(b"", b"blob", b"").unwrap();
-    txn.store_blob(oid, serial, PICKLE, file).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
-
-fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    store
-        .open_blob(oid, tid)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
-}
-
 #[test]
 fn a_blob_undo_links_the_earlier_blob_file() {
     let dir = std::env::temp_dir().join(format!("zoe-undo-blob-{}", std::process::id()));
@@ -551,14 +512,6 @@ fn the_line_of_the_resolution_log_of_an_undo_merge_says_undo() {
         panic!("one line");
     };
     assert!(line.contains("\"undo\":true"), "{line}");
-}
-
-fn global(p: &mut Vec<u8>, module: &str, name: &str) {
-    p.push(b'c');
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
 }
 
 /// Returns the record of a `PersistentMapping`. With `target`, its key `a`

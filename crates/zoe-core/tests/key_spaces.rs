@@ -14,11 +14,14 @@
 //! `testing` of `zoe-core` builds the hook. The dev-dependency of
 //! `zoe-core` on itself turns the feature on.
 
+mod common;
 mod support;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use common::pickles::{BLOB_PICKLE, content, small};
+use common::stores::zstd;
 use support::fresh_dir;
 use zoe_core::testing::{self, Key, compressible};
 use zoe_core::vfs::MemVfs;
@@ -28,29 +31,10 @@ const USER: &[u8] = b"someone";
 
 const EXTENSION: &[u8] = b"ext";
 
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
-/// A small protocol-3 record.
-fn small(title: &str) -> Vec<u8> {
-    let mut data = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03X".to_vec();
-    data.extend_from_slice(&(title.len() as u32).to_le_bytes());
-    data.extend_from_slice(title.as_bytes());
-    data.push(b'.');
-    data
-}
-
 /// Open a store in memory that compresses its records with zstd, so that
 /// the fixture holds a zstd frame.
 fn open_zstd() -> Store {
-    let options = Options {
-        compression: Compression::Zstd { level: 3 },
-        ..Options::default()
-    };
-    Store::open_full(MemVfs::new(), zoe_core::SystemClock, options).unwrap()
-}
-
-fn content(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i * 7 + 3) as u8).collect()
+    Store::open_full(MemVfs::new(), zoe_core::SystemClock, zstd()).unwrap()
 }
 
 /// The 40-byte payload of the blob record of `bytes`: the BLAKE3 hash,

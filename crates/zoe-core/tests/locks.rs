@@ -2,18 +2,18 @@
 //! written oids, shared locks for read-current oids, a wait queue per oid
 //! in arrival order, and a lock-wait timeout that becomes a conflict.
 
+mod common;
 mod support;
 
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::commits::new_oids;
+use common::pickles::PICKLE;
 use support::fresh_dir;
 use zoe_core::testing::TempDir;
 use zoe_core::{Oid, Options, Store, Tid, ZoeError};
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 /// Open a store in a new directory. Return the directory and the store:
 /// the store drops first, then the directory goes.
@@ -35,10 +35,6 @@ fn create(store: &Store, oids: &[Oid]) -> Tid {
     }
     txn.vote().unwrap();
     txn.finish().unwrap()
-}
-
-fn new_oids(store: &Store, n: usize) -> Vec<Oid> {
-    (0..n).map(|_| store.new_oid().unwrap()).collect()
 }
 
 #[test]

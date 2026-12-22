@@ -2,15 +2,15 @@
 //! locks before the vote, in oid order; a transaction adopts them; the vote
 //! counts them as its own and never waits for itself.
 
+mod common;
+
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::pickles::PICKLE;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{IntentLocks, LockCancel, Oid, Options, Store, SystemClock, Tid, ZoeError};
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 /// A time that no test waits when the code is correct.
 const LONG: Duration = Duration::from_secs(10);

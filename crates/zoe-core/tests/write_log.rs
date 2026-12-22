@@ -21,6 +21,7 @@
 //! `write_log_bytes.rs`, and the read-only opens in
 //! `write_log_read_only.rs`.
 
+mod common;
 mod support;
 
 use std::io::{Read, Write};
@@ -29,36 +30,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use common::pickles::{item, length};
+use common::stores::{HOUR, held, open, options};
 use support::{CountingClock, MeteredVfs, Rng, wal};
 use zoe_core::testing::{self, ManualClock, commit, commit_all, commit_as, new_oid, try_commit};
 use zoe_core::vfs::{MemVfs, Vfs};
 use zoe_core::{
-    DurableRow, Flavour, Observer, Oid, Options, PackReport, Store, SystemClock, Tid, WriteLog,
-    ZoeError, timestamp,
+    DurableRow, Flavour, Observer, Oid, PackReport, Store, SystemClock, Tid, WriteLog, ZoeError,
+    timestamp,
 };
-use zoe_pickle::python::{Heap, Value};
-
-/// Settings under which no fold starts by itself, by size or by age: only
-/// `Store::fold`, a pack and a close fold.
-fn held() -> WriteLog {
-    WriteLog {
-        fold_bytes: 1 << 40,
-        fold_age: HOUR,
-        backlog_bytes: 1 << 41,
-        ..WriteLog::default()
-    }
-}
-
-fn options(write_log: WriteLog) -> Options {
-    Options {
-        write_log,
-        ..Options::default()
-    }
-}
-
-fn open(vfs: &MemVfs, write_log: WriteLog) -> Store {
-    Store::open_full(vfs.clone(), SystemClock, options(write_log)).unwrap()
-}
 
 /// Open the store in `vfs` and return the error of the open.
 fn refused(vfs: MemVfs, write_log: WriteLog) -> ZoeError {
@@ -238,7 +218,6 @@ fn the_log_entry_of_a_finish_has_the_layout_of_the_format() {
 
 const REGISTRY: &str = "registry";
 const SESSIONS: &str = "sessions";
-const HOUR: Duration = Duration::from_secs(3600);
 
 /// The oids and the tids of `write_history`, and an oid without a record.
 struct History {
@@ -448,29 +427,6 @@ fn a_vote_and_an_undo_read_the_records_of_the_log() {
         (read.data, read.serial, read.next),
         (b"two".to_vec(), t2, Some(t3))
     );
-}
-
-/// Write `s` as a pickle text.
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a record of the class `app.content.Item` with a title and a
-/// persistent reference, `(oid, class)`, to each oid of `refs`.
-fn item(title: &str, refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03capp.content\nItem\n.\x80\x03}(".to_vec();
-    text(&mut p, "title");
-    text(&mut p, title);
-    for (n, oid) in refs.iter().enumerate() {
-        text(&mut p, &format!("ref{n}"));
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        p.extend_from_slice(b"capp.content\nItem\n\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
 }
 
 /// Commit a history in which a pack removes old revisions and an object
@@ -1347,13 +1303,6 @@ fn scans_during_folds_give_no_duplicate_no_gap_and_no_error() {
             });
         }
     });
-}
-
-/// Return the record of a `BTrees.Length.Length` of `value`.
-fn length(value: i128) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("BTrees.Length", "Length");
-    testing::record(&heap, class, Value::Int(value))
 }
 
 #[test]

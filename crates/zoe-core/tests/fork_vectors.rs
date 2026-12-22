@@ -9,46 +9,27 @@
 //!   the fork tid fails with `NoDelta`. A drop acts on the overlay only.
 //! - The base keeps its bytes.
 
-use std::collections::BTreeMap;
-use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::ops::ControlFlow;
+
+use common::files::files;
+use common::texts::{self, MODEL, Write, live_vectors};
 use zoe_core::testing::format::vectors as stored;
 use zoe_core::testing::{self};
-use zoe_core::{LiveVectors, Oid, Passage, Scrubbed, Store, Tid, VectorEncoding, ZoeError};
+use zoe_core::{Oid, Passage, Scrubbed, Store, Tid, VectorEncoding, ZoeError};
 
 const CATALOG: Oid = Oid(1);
 const INDEX: &str = "Title";
-const MODEL: &str = "model-a";
-
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
 
 /// Commit the texts of `texts` in one transaction: the rid and the text.
 /// Return the tid.
 fn commit(store: &Store, texts: &[(i32, &str)]) -> Tid {
-    let before = Tid(store.last_transaction().0 + 1);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    for &(rid, text) in texts {
-        txn.text_set(CATALOG, INDEX, rid, "en", text, before)
-            .unwrap();
-    }
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    let writes: Vec<_> = texts
+        .iter()
+        .map(|&(rid, text)| Write::Text(CATALOG, INDEX, rid, text))
+        .collect();
+    texts::commit(store, &writes)
 }
 
 /// Put one vector of `seed` for each pair of `offsets`, for the delta of
@@ -94,13 +75,7 @@ fn read(store: &Store, rid: i32, tid: Tid) -> Vec<(u32, u32, f32)> {
 /// Return the rid, the tid and the number of vectors of each live text at
 /// the last tid.
 fn live(store: &Store) -> Vec<(i32, Tid, usize)> {
-    let mut out = Vec::new();
-    store
-        .vectors_as_of(CATALOG, INDEX, MODEL, Tid::MAX, |live: LiveVectors| {
-            out.push((live.rid, live.tid, live.vectors.len()))
-        })
-        .unwrap();
-    out
+    live_vectors(store, CATALOG, INDEX, MODEL, Tid::MAX)
 }
 
 #[test]
