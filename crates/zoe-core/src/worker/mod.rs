@@ -124,6 +124,12 @@ impl Signal {
         }
     }
 
+    /// The last published tid. During a pass, it can be after the target of
+    /// the pass.
+    pub fn target(&self) -> u64 {
+        self.lock().target
+    }
+
     /// The flag that a stop sets, for the work that a pass waits for.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.0.stop)
