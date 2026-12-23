@@ -43,8 +43,7 @@ use zoe_core::{
 };
 
 use super::message::{
-    self, Follows, FromLeader, FromReader, Hello, Identity, MAX_READER_FRAME, Refusal, VERSION,
-    Welcome,
+    self, Follows, FromLeader, FromReader, Hello, MAX_READER_FRAME, Refusal, VERSION, Welcome,
 };
 use crate::protocol::metrics::Metrics;
 use crate::protocol::newcomer::{self, Newcomer};
@@ -118,15 +117,6 @@ impl Leader {
     pub(crate) fn threads(storages: usize) -> usize {
         storages * STREAMS as usize
     }
-}
-
-/// Return the identity of `store` and its terms.
-///
-/// The format of this build holds neither: the rows `identity` and `terms`
-/// of ADR 0075 go here. Without an identity, the leader refuses no reader
-/// for it. The first term of a store without a promotion is 0.
-fn identity(_store: &Store) -> (Option<Identity>, Vec<(u64, Tid)>) {
-    (None, Vec::new())
 }
 
 /// Why a connection ends.
@@ -462,12 +452,12 @@ fn start(
     woken: &Arc<Notify>,
 ) -> Result<Started, Failure> {
     let store = store.upgrade().ok_or(Failure::Closed)?;
-    let (identity, terms) = identity(&store);
+    let identity = store.identity();
     let encrypted = store.is_encrypted();
     let mut welcome = Welcome {
         version: VERSION,
-        identity,
-        terms,
+        identity: Some(identity),
+        terms: store.terms(),
         last: store.last_transaction(),
         watermark: store.pack_watermark()?,
         encrypted,
@@ -480,7 +470,7 @@ fn start(
             "tls",
             "the store is encrypted: its stream needs TLS on the replication port",
         ))
-    } else if hello.identity.is_some() && identity.is_some() && hello.identity != identity {
+    } else if hello.identity.is_some_and(|theirs| theirs != identity) {
         Some(Refusal::new(
             "identity",
             "the store of the reader is another store",

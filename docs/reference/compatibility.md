@@ -35,6 +35,6 @@ The tests that read `/proc` run on Linux only. The static `zoe` binary of a rele
 
 ## Data
 
-- ZOE opens a store of `ZOE format 6`. It refuses a store of `ZOE format 5`, `ZOE format 4` or `ZOE format 3` with a message that names `zoe migrate`, which moves such a store (see [The zoe command](cli.md#zoe-migrate)), and refuses any other format, `ZOE format 1` and `ZOE format 2` included (ADR 0033, ADR 0060, ADR 0067, ADR 0071). It refuses a store of format 6 that holds a row or a table of a mechanism that it does not have, and the message names the mechanism. It refuses an encrypted store that holds the table `vectors`: an encrypted store takes no vector.
+- ZOE opens a store of `ZOE format 7`. It refuses a store of `ZOE format 6`, `ZOE format 5`, `ZOE format 4` or `ZOE format 3` with a message that names `zoe migrate`, which moves such a store (see [The zoe command](cli.md#zoe-migrate)), and refuses any other format, `ZOE format 1` and `ZOE format 2` included (ADR 0033, ADR 0060, ADR 0067, ADR 0071, ADR 0075). It refuses a store of format 7 that holds a row or a table of a mechanism that it does not have, and the message names the mechanism. It refuses an encrypted store that holds the table `vectors`: an encrypted store takes no vector.
 - `zoe convert` copies a `Data.fs` into a store and back, with tids, oids, pickles and blobs unchanged (see [The zoe command](cli.md#zoe-convert)).
 - A `Data.fs` holds no KV namespace. `zoe convert --to-data-fs` refuses a store with the data of `zoe.plone` that a `Data.fs` cannot hold, unless `--force`.

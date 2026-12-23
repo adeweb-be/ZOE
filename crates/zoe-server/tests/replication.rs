@@ -10,8 +10,8 @@
 //!   bytes makes no commit wait. No connection but its own ends.
 //! - A pack waits for the end of a copy, and not for a live stream. A copy
 //!   that stops leaves nothing behind on the server.
-//! - The server refuses a reader of another version or format, an unknown
-//!   storage, and a stream past its bound, with a stable code.
+//! - The server refuses a reader of another version, format or identity,
+//!   an unknown storage, and a stream past its bound, with a stable code.
 //! - An encrypted store gives no stream on a plain connection.
 //!
 //! The tests speak the messages by hand, so they check the bytes of the
@@ -104,6 +104,19 @@ fn hello(version: u64, format: &str, storage: &str, last: u64) -> Value {
     ];
     let pairs = pairs.map(|(key, value)| (Value::from(key), value));
     Value::Array(vec![Value::from("hello"), Value::Map(pairs.to_vec())])
+}
+
+/// Return a first message of a reader whose store has the identity
+/// `identity` and no transaction.
+fn hello_of(identity: &[u8]) -> Value {
+    let mut first = hello(1, &format(), "1", 0);
+    if let Value::Array(parts) = &mut first
+        && let Value::Map(pairs) = &mut parts[1]
+    {
+        pairs.retain(|(key, _)| key.as_str() != Some("identity"));
+        pairs.push((Value::from("identity"), Value::Binary(identity.to_vec())));
+    }
+    first
 }
 
 /// Return the format name of this build.
@@ -353,7 +366,14 @@ fn a_pack_waits_for_the_end_of_a_copy_and_not_for_a_live_stream() {
 fn a_reader_that_does_not_fit_gets_a_refusal() {
     let dir = fresh_dir("refused");
     let (server, port) = serve(&dir);
+    // The welcome holds the identity of the store.
+    let identity = common::bytes_of(&Reader::after(port, 0).welcome("identity"));
+    assert_eq!(identity.len(), 16);
+    let same = Reader::with(port, &hello_of(&identity)).follows();
+    assert_eq!(same, ["copy"]);
+    let other: Vec<u8> = identity.iter().map(|byte| !byte).collect();
     let refused = [
+        ("identity", hello_of(&other)),
         ("version", hello(0, &format(), "1", 0)),
         ("format", hello(1, "ZOE format 0", "1", 0)),
         ("unknown_storage", hello(1, &format(), "other", 0)),
@@ -381,6 +401,10 @@ fn a_reader_that_does_not_fit_gets_a_refusal() {
     readers.pop();
     wait_until("a free stream", || streams(&server) == 3.0);
     assert_eq!(Reader::after(port, 0).follows(), ["copy"]);
+    drop(readers);
+    drop(server);
+    let store = open_store(&dir.join("store"));
+    assert_eq!(store.identity().as_bytes()[..], identity[..]);
 }
 
 #[test]

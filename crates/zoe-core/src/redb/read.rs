@@ -23,6 +23,7 @@ use crate::backend::{
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
+use crate::format::pair::PairRows;
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
@@ -341,6 +342,12 @@ impl Backend for RedbBackend {
                 .map(Tid)
                 .ok_or_else(|| ZoeError::Format("pack watermark is not 8 bytes".to_owned())),
         }
+    }
+
+    fn pair_rows(&self) -> Result<PairRows> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let meta = txn.open_table(META).map_err(backend)?;
+        PairRows::read(|key| Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec())))
     }
 
     fn stored_format(&self) -> Result<Option<StoredFormat>> {

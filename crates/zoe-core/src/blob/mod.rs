@@ -48,8 +48,9 @@
 //! file, and the next open removes the files.
 //!
 //! `dir` holds the directories of a blob store other than the store
-//! directory, `recover` the checks and the recovery of an open, and `file`
-//! the blob files that a transaction writes and reads.
+//! directory, `recover` the checks and the recovery of an open, `identity`
+//! the identity of the store in the blob directory, and `file` the blob
+//! files that a transaction writes and reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
@@ -64,6 +65,7 @@ use crate::format::blob::{
     BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent_in,
     encode_intent_in, intent_name, intent_tid, oid_dir, sealed_head, sealed_salt,
 };
+use crate::format::pair::Identity;
 use crate::format::seal::{
     BLOB_HEAD_LEN, BLOB_MAGIC, CHUNK_LEN, SALT_LEN, TRAILER_LEN, sealed_blob_len,
 };
@@ -74,6 +76,7 @@ use crate::vfs::{Dir, DirLock, WriteFile, parent};
 
 mod dir;
 mod file;
+mod identity;
 #[cfg(test)]
 mod owner_tests;
 mod recover;
@@ -83,6 +86,7 @@ mod tests;
 pub(crate) use dir::{ReadOnlyDir, Relocated};
 pub use file::{BlobFile, BlobReader, CheckedBlob};
 pub(crate) use file::{PendingBlob, Sink};
+pub(crate) use identity::IdentityChange;
 
 /// The blob files of a store.
 pub(crate) struct BlobStore {
@@ -90,8 +94,9 @@ pub(crate) struct BlobStore {
     /// store is open. The staging area shares it through an `Arc`, and
     /// nothing outside `Opened` holds it.
     dir: Arc<dyn Dir>,
-    /// Tells if `blobs/`, `blobs/tmp/` and the layout file are durable.
-    ready: Mutex<bool>,
+    /// What `make_ready` prepares. Its holder takes no other lock than
+    /// `dir_lock`, so a holder of the commit sequencer can take it.
+    ready: Mutex<Ready>,
     /// The lock on the blob directory itself, once a writer took it. Two
     /// open stores never share a blob directory.
     dir_lock: Mutex<Option<DirLock>>,
@@ -101,6 +106,15 @@ pub(crate) struct BlobStore {
     /// How the store writes its frames: the intent files carry its branch
     /// id, and an encrypted store seals them.
     frames: Frames,
+}
+
+/// The state of the blob directory.
+struct Ready {
+    /// True when `blobs/`, `blobs/tmp/` and the layout file are durable, and
+    /// the directory holds the identity.
+    done: bool,
+    /// The identity of the store.
+    identity: Identity,
 }
 
 /// The blobs of the deferred commits that defer their blobs, and the intent
@@ -193,12 +207,14 @@ impl BlobStore {
     /// directory.
     #[cfg(test)]
     pub(crate) fn new(dir: Arc<dyn Dir>) -> Self {
-        Self::new_in(dir, Frames::plain(crate::format::MAIN_BRANCH))
+        let frames = Frames::plain(crate::format::MAIN_BRANCH);
+        Self::new_in(dir, frames, Identity::from_bytes([0; 16]))
     }
 
     /// Return the blob store of the store directory `dir` of the store
-    /// whose frames are `frames`, as `new` does.
-    pub(crate) fn new_in(dir: Arc<dyn Dir>, frames: Frames) -> Self {
+    /// whose frames are `frames` and whose identity is `identity`, as `new`
+    /// does.
+    pub(crate) fn new_in(dir: Arc<dyn Dir>, frames: Frames, identity: Identity) -> Self {
         let waiting = Arc::new(Waiting {
             dir: Arc::clone(&dir),
             next_temp: AtomicU64::new(0),
@@ -209,7 +225,10 @@ impl BlobStore {
         });
         Self {
             dir,
-            ready: Mutex::new(false),
+            ready: Mutex::new(Ready {
+                done: false,
+                identity,
+            }),
             dir_lock: Mutex::new(None),
             waiting,
             frames,
@@ -260,14 +279,15 @@ impl BlobStore {
     }
 
     /// Create `blobs/`, `blobs/tmp/` and the layout file when they do not
-    /// exist, and make them durable.
+    /// exist, and make them durable. Then check the identity in the
+    /// directory, or write it (`keep_identity`).
     ///
     /// A process that stops before a sync can leave these entries in a
     /// state that exists but is not durable. So the parents are synced
     /// also when the entries exist.
     fn make_ready(&self) -> Result<()> {
         let mut ready = crate::lock(&self.ready);
-        if *ready {
+        if ready.done {
             return Ok(());
         }
         if !self.dir.exists(BLOB_DIR)? {
@@ -298,7 +318,11 @@ impl BlobStore {
             self.dir.rename(NEW_LAYOUT_FILE, LAYOUT_FILE)?;
         }
         self.dir.sync_dir_at(BLOB_DIR)?;
-        *ready = true;
+        // `blobs/tmp/` of a directory without a durable layout file holds
+        // only the new layout file (`check_new`), so the identity comes
+        // after it.
+        self.keep_identity(ready.identity)?;
+        ready.done = true;
         Ok(())
     }
 

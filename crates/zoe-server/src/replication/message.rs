@@ -16,8 +16,8 @@
 
 use rmpv::Value;
 use zoe_core::{
-    BlobRecord, Commit, ConsumerState, DurableRow, Flavour, Item, LiveText, Mark, Oid, Rows,
-    RowsOf, TextDelta, Tid,
+    BlobRecord, Commit, ConsumerState, DurableRow, Flavour, Identity, Item, LiveText, Mark, Oid,
+    Rows, RowsOf, Term, TextDelta, Tid,
 };
 use zoe_wire::frame::{self, TooLong};
 use zoe_wire::{p64, u64_of};
@@ -42,9 +42,6 @@ const PART_BYTES: usize = 1 << 20;
 /// of the values of a frame.
 const PART_ITEMS: usize = 4096;
 
-/// The identity of a store.
-pub(crate) type Identity = [u8; 16];
-
 /// A message of a reader: a standby, or a backup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FromReader {
@@ -63,7 +60,8 @@ pub(crate) struct Hello {
     pub(crate) format: String,
     /// The storage name.
     pub(crate) storage: String,
-    /// The identity of the store of the reader, when it has one.
+    /// The identity of the store of the reader. A backup has none, and
+    /// neither has a store that still takes the identity of its leader.
     pub(crate) identity: Option<Identity>,
     /// The term of the reader, 0 before the first promotion.
     pub(crate) term: u64,
@@ -78,11 +76,11 @@ pub(crate) struct Hello {
 pub(crate) struct Welcome {
     /// The version of the stream.
     pub(crate) version: u64,
-    /// The identity of the store of the leader.
+    /// The identity of the store of the leader. A refusal has none.
     pub(crate) identity: Option<Identity>,
     /// Each term of the leader with the last tid before it, in rising
     /// order.
-    pub(crate) terms: Vec<(u64, Tid)>,
+    pub(crate) terms: Vec<Term>,
     /// The last tid of the leader.
     pub(crate) last: Tid,
     /// The pack watermark of the leader.
@@ -422,7 +420,7 @@ impl Welcome {
             (
                 "terms",
                 terms
-                    .map(|(term, last)| Value::Array(vec![term.into(), p64(last.0)]))
+                    .map(|term| Value::Array(vec![term.term.into(), p64(term.before.0)]))
                     .collect(),
             ),
             ("last", p64(self.last.0)),
@@ -450,9 +448,12 @@ impl Welcome {
         };
         let terms = terms.into_iter().map(|term| {
             let mut term = Fields::of(term)?;
-            let pair = (term.number()?, term.tid()?);
+            let read = Term {
+                term: term.number()?,
+                before: term.tid()?,
+            };
             term.end()?;
-            Ok(pair)
+            Ok(read)
         });
         Ok(Self {
             version: number(map.take("version")?)?,
@@ -480,7 +481,9 @@ fn map<const N: usize>(pairs: [(&str, Value); N]) -> Value {
 }
 
 fn identity(identity: Option<Identity>) -> Value {
-    identity.map_or(Value::Nil, |identity| Value::Binary(identity.to_vec()))
+    identity.map_or(Value::Nil, |identity| {
+        Value::Binary(identity.as_bytes().to_vec())
+    })
 }
 
 fn table(of: RowsOf) -> &'static str {
@@ -805,10 +808,9 @@ fn identity_of(value: Value) -> Result<Option<Identity>, String> {
     match value {
         Value::Nil => Ok(None),
         value => {
-            let bytes = Identity::try_from(bytes(value)?);
-            bytes
-                .map(Some)
-                .map_err(|_| "an identity is not 16 bytes".to_owned())
+            let bytes = bytes(value)?.try_into();
+            let bytes = bytes.map_err(|_| "an identity is not 16 bytes".to_owned())?;
+            Ok(Some(Identity::from_bytes(bytes)))
         }
     }
 }
@@ -1016,8 +1018,17 @@ mod tests {
     fn welcome(follows: Follows) -> FromLeader {
         FromLeader::Welcome(Welcome {
             version: VERSION,
-            identity: Some([3; 16]),
-            terms: vec![(1, Tid(5)), (2, Tid(9))],
+            identity: Some(Identity::from_bytes([3; 16])),
+            terms: vec![
+                Term {
+                    term: 1,
+                    before: Tid(5),
+                },
+                Term {
+                    term: 2,
+                    before: Tid(9),
+                },
+            ],
             last: Tid(10),
             watermark: Tid(4),
             encrypted: true,
@@ -1086,7 +1097,7 @@ mod tests {
         };
         vec![
             hello(None),
-            hello(Some([9; 16])),
+            hello(Some(Identity::from_bytes([9; 16]))),
             FromReader::Confirm(u64::MAX),
         ]
     }

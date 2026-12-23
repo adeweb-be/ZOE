@@ -663,6 +663,23 @@ impl WriteTxn for RedbWrite<'_> {
             .map(|old| old.value().len());
         let key = super::META_FORMAT.len();
         self.change += rows::put(key, format::FORMAT_NAME.len(), old);
+        self.change += super::put_missing_identity(&mut meta)?;
+        Ok(())
+    }
+
+    fn put_pair_row(&mut self, row: &'static str, value: Option<&[u8]>) -> Result<()> {
+        let mut meta = self.txn.open_table(META).map_err(backend)?;
+        let len = |old: redb::AccessGuard<'_, &[u8]>| old.value().len();
+        self.change += match value {
+            Some(value) => {
+                let old = meta.insert(row, value).map_err(backend)?.map(len);
+                rows::put(row.len(), value.len(), old)
+            }
+            None => {
+                let old = meta.remove(row).map_err(backend)?.map(len);
+                rows::removed(row.len(), old)
+            }
+        };
         Ok(())
     }
 

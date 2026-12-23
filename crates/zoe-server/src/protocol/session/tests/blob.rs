@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// Return the files under the blob directory of `storage`, but the
-/// layout file. A blob directory that does not exist holds no file.
+/// Return the files under the blob directory of `storage`, but the layout
+/// file and the identity. A blob directory that does not exist holds no
+/// file.
 fn blob_tree(storage: &NamedStorage) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -13,7 +14,10 @@ fn blob_tree(storage: &NamedStorage) -> Vec<std::path::PathBuf> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.file_name().unwrap() != ".layout" {
+            } else if ![".layout", ".identity"]
+                .iter()
+                .any(|own| path.ends_with(own))
+            {
                 found.push(path);
             }
         }

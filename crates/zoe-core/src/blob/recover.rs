@@ -37,8 +37,9 @@ impl BlobStore {
     /// blob records, it is not the blob directory of the store:
     /// `MissingBlobDir`. When the directory holds files of another
     /// program, the store must not take it: `NotBlobDir`. A writer also
-    /// refuses the blob directory of another store, with `ForeignBlobDir`
-    /// (`check_owner`).
+    /// refuses the blob directory of another store, with `ForeignBlobDir`:
+    /// one that holds another identity (`check_identity`), and one that
+    /// holds the blob files of another store (`check_owner`).
     ///
     /// A writer takes the lock on the blob directory first, when the
     /// directory exists. A blob directory that another open store holds
@@ -54,7 +55,9 @@ impl BlobStore {
     /// (`is_owned_name`). Other files stay. It does this only when the
     /// layout file exists. The first blob writes the layout file before any
     /// intent file or temporary file, so a directory without it holds none,
-    /// and its other files are never removed.
+    /// and its other files are never removed. Last, it writes the identity
+    /// of the store into a directory with a layout file and without an
+    /// identity (`keep_identity`).
     ///
     /// A read-only store only reads the layout file and changes nothing.
     /// It leaves the leftovers of a crash to the next writer. A blob file
@@ -82,11 +85,13 @@ impl BlobStore {
             self.check_present(backend)?;
             return self.check_new();
         }
+        self.check_identity()?;
         self.check_owner(backend)?;
         if self.dir.exists(TMP_DIR)? {
             self.recover(backend)?;
         }
-        Ok(())
+        let identity = crate::lock(&self.ready).identity;
+        self.keep_identity(identity)
     }
 
     /// Fail with `MissingBlobDir` when `backend` has blob records and the
@@ -129,9 +134,9 @@ impl BlobStore {
     /// `OWNER_DIRS` directories, whatever the size of the tree. A pack
     /// leaves empty directories, so it can end before it finds a file.
     ///
-    /// Two cases pass, because only a store identity in the format would
-    /// tell them apart: a store without a blob record, and a copy of a store
-    /// that gets the directory of the original.
+    /// Two cases pass: a store without a blob record, and a copy of a store
+    /// that gets the directory of the original. `check_identity` refuses
+    /// them when the two stores do not have the same identity.
     fn is_foreign(&self, backend: &dyn Backend) -> Result<bool> {
         // The blob directory of a fork holds the files of its overlay only.
         let rows = backend.overlay().unwrap_or(backend);

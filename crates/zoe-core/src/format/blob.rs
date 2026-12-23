@@ -5,6 +5,8 @@
 //! store directory:
 //!
 //! - `blobs/.layout` holds `bushy`.
+//! - `blobs/.identity` holds the identity of the store, as 32 lowercase
+//!   hexadecimal digits (ADR 0075; `super::pair`).
 //! - The blob of `(oid, tid)` is `blobs/0xAA/0xBB/.../0xHH/<tid>.blob`: one
 //!   directory for each of the 8 big-endian bytes of the oid, then the tid
 //!   as ZODB's `tid_repr` writes it.
@@ -46,6 +48,9 @@ pub const LAYOUT_FILE: &str = "blobs/.layout";
 
 /// The name under which the layout file is written before it is renamed.
 pub const NEW_LAYOUT_FILE: &str = "blobs/tmp/layout.tmp";
+
+/// The file that holds the identity of the store of the blob directory.
+pub const IDENTITY_FILE: &str = "blobs/.identity";
 
 /// The content of the layout file.
 pub const LAYOUT: &str = "bushy";

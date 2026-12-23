@@ -22,6 +22,7 @@ mod mark;
 pub mod merge;
 mod outbox;
 mod pack;
+mod pair;
 mod read;
 mod redb;
 mod scrub;
@@ -50,6 +51,7 @@ pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LI
 pub use error::{Result, ZoeError};
 pub use fork::ForkInfo;
 pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
+pub use format::pair::{Identity, Standby, Term};
 pub use format::vectors::{Components as VectorComponents, Encoding as VectorEncoding, Vector};
 pub use format::window::{WindowHeader, WindowState};
 pub use format::{Codec, Compression, FORMAT_NAME};

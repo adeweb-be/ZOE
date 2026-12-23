@@ -18,7 +18,7 @@
 //! {"module.name": count}, "unknown_classes": ["module.name"], "format":
 //! {"name", "held": [{"name", "kind", "mechanism"}]}}`, with oids and tids
 //! as integers. The key `format` gives the format name of the store,
-//! `ZOE format 6`, and the declarations of `ZOE format 5` and `ZOE format
+//! `ZOE format 7`, and the declarations of `ZOE format 5` and `ZOE format
 //! 6` that it holds (ADR 0067, ADR 0071). The text format says the same for
 //! a person. The command exits with 0 when it finds nothing, with 1 when it
 //! finds something, and with 2 on a usage error. It changes no byte of the
@@ -228,7 +228,7 @@ fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
     assert_eq!(code, 0, "{json}");
     assert_eq!(
         json["format"],
-        serde_json::json!({"name": "ZOE format 6", "held": []}),
+        serde_json::json!({"name": "ZOE format 7", "held": []}),
         "{json}"
     );
 
@@ -242,7 +242,7 @@ fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
     assert_eq!(code, 0, "{json}");
     assert_eq!(
         json["format"],
-        serde_json::json!({"name": "ZOE format 6", "held": [
+        serde_json::json!({"name": "ZOE format 7", "held": [
             {"name": "pack_window", "kind": "table", "mechanism": "the retention window"}
         ]}),
         "{json}"
@@ -298,7 +298,7 @@ fn the_report_gives_the_vectors_and_a_damaged_row_or_a_row_without_its_delta_is_
     assert_eq!(code, 0, "{json}");
     assert_eq!(
         json["format"],
-        serde_json::json!({"name": "ZOE format 6", "held": []}),
+        serde_json::json!({"name": "ZOE format 7", "held": []}),
         "{json}"
     );
     assert_eq!(json["vectors"], serde_json::json!([]), "{json}");
@@ -342,7 +342,7 @@ fn the_report_gives_the_vectors_and_a_damaged_row_or_a_row_without_its_delta_is_
     assert_eq!(code, 0, "{json}");
     assert_eq!(
         json["format"],
-        serde_json::json!({"name": "ZOE format 6", "held": [
+        serde_json::json!({"name": "ZOE format 7", "held": [
             {"name": "vectors", "kind": "table", "mechanism": "the vectors"}
         ]}),
         "{json}"

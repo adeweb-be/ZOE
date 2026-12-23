@@ -13,6 +13,7 @@ use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
+use crate::format::pair::PairRows;
 use crate::format::{self, Codec, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 pub(crate) use crate::redb::Walk;
@@ -204,8 +205,9 @@ pub trait Backend: Send + Sync {
     /// Open a write transaction of the tables. These use it: a direct
     /// batch, a pack batch, a batch of a revert, a write of the close of
     /// the retention windows, a sequence reservation, a sweep step, a write
-    /// of a consumer of the outbox, and a restore of durable rows, of marks,
-    /// of the end of a sequence or of the pack watermark. `sync`, a slice of
+    /// of a consumer of the outbox, a write of the rows of `format::pair`,
+    /// and a restore of durable rows, of marks, of the end of a sequence or
+    /// of the pack watermark. `sync`, a slice of
     /// the fold, and a write of derivations or of vectors do not use it.
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>>;
 
@@ -615,6 +617,13 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "testing")]
     fn write_previous_format_for_test(&self) -> Result<()> {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
+    }
+
+    /// Return the identity of the store and its rows of a pair of servers
+    /// (ADR 0075). The rows of a fork are those of its overlay. The default
+    /// fails.
+    fn pair_rows(&self) -> Result<PairRows> {
+        Err(ZoeError::Backend("no identity in this backend".into()))
     }
 
     /// Return the format of the store: the name in the row `format`, and
@@ -1221,12 +1230,19 @@ pub trait WriteTxn {
     }
 
     /// Stage the move of a store of format 4 or of format 3 to this
-    /// format: the row `format` of `meta`, and the tables of the deltas,
-    /// empty, when the store has none. A store of format 4 has them, so
-    /// the move writes only the row. Only `zoe migrate` calls it. The
-    /// default fails.
+    /// format: the row `format` of `meta`, a new identity, and the tables of
+    /// the deltas, empty, when the store has none. A store of format 4 has
+    /// the tables, so the move writes only the two rows. Only `zoe migrate`
+    /// calls it. The default fails.
     fn migrate_format(&mut self) -> Result<()> {
         Err(ZoeError::Backend("no migration in this backend".into()))
+    }
+
+    /// Stage the row `row` of `format::pair` with `value`, or its removal
+    /// for `None`. A row that does not exist stays absent. The default
+    /// fails.
+    fn put_pair_row(&mut self, _row: &'static str, _value: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no identity in this backend".into()))
     }
 
     /// Stage the removal of every part of every derivation of the record

@@ -36,6 +36,7 @@ mod feed;
 mod fork;
 mod mcp;
 mod migrate;
+mod new_identity;
 mod pack;
 mod rekey;
 mod rename_class;
@@ -209,9 +210,13 @@ enum Command {
     /// and writes only in its own folder. Print the fork tid.
     Fork(fork::ForkArgs),
     /// Move a store that no process holds to the format of this build:
-    /// ZOE format 5, 4 or 3 to ZOE format 6. A store of ZOE format 6 stays
-    /// as it is.
+    /// ZOE format 6, 5, 4 or 3 to ZOE format 7. A store of ZOE format 7
+    /// stays as it is.
     Migrate(migrate::MigrateArgs),
+    /// Give a store that no process holds, and its blob directory, a new
+    /// identity. Run it on a copy of the folder of a store: the copy has the
+    /// identity of the original.
+    NewIdentity(new_identity::NewIdentityArgs),
     /// The tools of the catalogs of a store: rebuild-text rebuilds the
     /// text index of each registered catalog from the deltas,
     /// rebuild-vectors embeds the live texts of each catalog with retrieval
@@ -247,6 +252,7 @@ impl Command {
             Self::Export(_) => "export",
             Self::Fork(_) => "fork",
             Self::Migrate(_) => "migrate",
+            Self::NewIdentity(_) => "new-identity",
             Self::Catalog(_) => "catalog",
             Self::RenameClass(_) => "rename-class",
             Self::Rekey(_) => "rekey",
@@ -470,6 +476,7 @@ fn run_with(
         Command::Export(args) => export::run(args, out),
         Command::Fork(args) => fork::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),
+        Command::NewIdentity(args) => new_identity::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
         Command::RenameClass(args) => rename_class::run(args, out),
         Command::Rekey(args) => rekey::run(args, out),
