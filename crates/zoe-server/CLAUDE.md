@@ -220,7 +220,8 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - `role.rs`, `port.rs` and `standby.rs` use no socket, no path and no timer of tokio. They reach the stores and the clients through `Host`, `Stores` and `Serving`, the peer through `Dial`, and the time through `Runtime`. The simulator gives its own ones.
 - The order of a switchover on the leader: end the work of the clients, wait for the last confirmation, write the row `standby` into each store with a sync, then answer `yours`. An answer before the last sync gives two leaders after a crash.
 - A server that was replaced must not go alone while it closes: `Leading::gives` comes before the end of its clients.
-- `Doing::Stops` goes to the port before a promotion writes a term. A peer that asks at that time must not lead.
+- `Doing::Takes` goes to the port before the last question to the peer, at a start and at a promotion, and stays until `Doing::Leads`. A question before it lets two servers lead.
+- The port drops what it heard of the peer, then reads the role, then the state of the store. Another order gives the peer an answer that is older than its question.
 - After the end of a lead, nothing may hold a store: `close` waits until it is the only holder. A new part of `Clients` needs its stop in `Clients::signal`.
 - A port that answers without a state of the store says `busy`, never an empty state: the peer would lead over it.
 
