@@ -107,8 +107,10 @@ pub(crate) enum Solo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
     /// Lead in this term. Stop the stream. When the term is not in the
-    /// stores, write it with a sync, in the write that removes the row
-    /// `standby`. Then start the work that writes, and open the ZEO port.
+    /// stores, the leader starts alone: write the term and the row `solo`
+    /// with a sync, in the write that removes the row `standby`, and give
+    /// [`Solo::Alone`]. Then start the work that writes, and open the ZEO
+    /// port. The Lease names no standby in a new term.
     Lead { term: u64 },
     /// Follow this leader, or go on.
     Follow { leader: String },

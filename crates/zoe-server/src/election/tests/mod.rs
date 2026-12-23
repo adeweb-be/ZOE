@@ -236,10 +236,12 @@ impl Server {
                 return false;
             }
             (Order::Lead { term }, Role::NotLeading { .. }) => {
+                // The write of a new term holds the row `solo` too.
+                let new = *term > self.facts.term;
                 self.facts.term = *term;
                 self.facts.role = Role::Leading {
                     standby: None,
-                    solo: self.solo_row,
+                    solo: if new { Solo::Alone } else { self.solo_row },
                     open: true,
                 };
             }

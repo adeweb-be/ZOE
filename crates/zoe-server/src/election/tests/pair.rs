@@ -4,10 +4,10 @@ use super::api_server::Mode;
 use super::*;
 use crate::election::Failure;
 
-/// The orders of a leader that starts, or that a promotion made: the Lease
-/// names no standby, so it goes on alone at once.
-fn leads_alone(term: u64) -> Vec<Order> {
-    vec![Order::Lead { term }, Order::WriteSolo, Order::GoAlone]
+/// The orders of a leader that starts the new term `term`. It starts alone,
+/// so no other order follows.
+fn leads_alone(term: u64) -> [Order; 1] {
+    [Order::Lead { term }]
 }
 
 #[tokio::test]
@@ -60,10 +60,12 @@ async fn a_server_does_not_write_a_missing_lease_below_the_term_of_its_peer() {
     a.facts.peer_term = 2;
     world.run(20.0, &mut [&mut a]).await;
     assert_eq!((world.api.lease(), world.api.writes()), (None, 0));
-    // A server that led before keeps its term.
+    // A server that led before keeps its term. The Lease names no standby,
+    // so it goes on alone at once.
     a.facts.peer_term = 1;
     world.run(0.25, &mut [&mut a]).await;
-    assert_eq!(a.orders, leads_alone(1));
+    let alone = [Order::Lead { term: 1 }, Order::WriteSolo, Order::GoAlone];
+    assert_eq!(a.orders, alone);
 }
 
 #[tokio::test]
@@ -93,6 +95,24 @@ async fn a_standby_that_is_not_in_sync_never_takes_the_lease() {
     world.run(30.0, &mut [&mut b]).await;
     assert!(b.orders.is_empty());
     assert_eq!(world.record(), ("zoe-0", 1, ""));
+}
+
+#[tokio::test]
+async fn a_person_who_names_the_standby_in_the_lease_promotes_it() {
+    let mut world = World::new("named-by-hand");
+    let (mut a, mut b) = world.pair().await;
+    a.confirmed_by(None);
+    b.hears(false);
+    world.run(7.0, &mut [&mut a, &mut b]).await;
+    assert_eq!(world.record(), ("zoe-0", 1, ""));
+    // The leader is lost alone, with its volume.
+    world.run(30.0, &mut [&mut b]).await;
+    world.api.edit(|lease| {
+        lease["metadata"]["annotations"]["zoe.dev/in-sync"] = "zoe-1".into();
+    });
+    world.run(10.0, &mut [&mut b]).await;
+    assert_eq!(b.orders, leads_alone(2));
+    assert_eq!(world.record(), ("zoe-1", 2, ""));
 }
 
 #[tokio::test]
