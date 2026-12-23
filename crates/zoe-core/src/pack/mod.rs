@@ -670,7 +670,7 @@ impl Store {
 
     /// Pack the store at `at` as `pack_until` does, with garbage collection
     /// when `garbage` says so, whatever `Options::pack_gc` says. A standby
-    /// packs as its leader did (`Applied::packs`).
+    /// packs as its leader did (`Store::apply`).
     pub fn pack_as(
         &self,
         at: Tid,

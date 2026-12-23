@@ -15,6 +15,8 @@
 //!   last tid, with every write of each transaction. A store that does not
 //!   say so refuses the promotion.
 //! - The standby loses no transaction that its apply gave as durable.
+//! - A new copy replaces the store of a standby that is before the last
+//!   pack of its leader. A crash leaves the old standby or an empty one.
 //! - A store that is no standby, another identity, and terms that the
 //!   leader does not hold are refused.
 
@@ -350,8 +352,8 @@ fn a_pack_leaves_the_same_rows_on_both_stores() {
     // A copy of a packed store has nothing to pack.
     let copy = open_standby(MemVfs::new());
     let mut link = Link::open(&leader, &copy);
-    while let Some(applied) = link.step(&leader, &copy) {
-        assert!(applied.packs.is_empty(), "{applied:?}");
+    while let Some(packs) = link.step(&leader, &copy) {
+        assert!(packs.is_empty(), "{packs:?}");
     }
     assert_same(&leader, &copy, true, "a copy of a packed store");
 }
@@ -576,6 +578,61 @@ fn every_crash_image_of_a_pack_of_the_standby_packs_again() {
     for image in &images(&vfs) {
         check_image(&leader, None, image);
     }
+}
+
+#[test]
+fn every_crash_image_of_a_new_copy_opens_as_the_old_standby_or_an_empty_one() {
+    let (leader, _) = leader();
+    write_everything(&leader);
+    let vfs = copied(&leader);
+    write_everything(&leader);
+    leader.pack(leader.last_transaction()).unwrap();
+    let old = open_standby(vfs.durable_copy()).last_transaction();
+    assert!(!leader.stream_goes_on(old).unwrap());
+
+    let renew = |vfs: MemVfs| Store::renew_standby_in(vfs, SystemClock, standby_options());
+    let standby = renew(vfs.clone()).unwrap();
+    assert_eq!(standby.last_transaction(), Tid::ZERO);
+    assert_eq!(standby.identity(), leader.identity());
+    assert_eq!(standby.standby(), Some(Standby::Copying));
+    drop(standby);
+    let names = vfs.names();
+    let is_blob = |name: &&String| name.ends_with(".blob");
+    assert_eq!(names.iter().filter(is_blob).count(), 0, "{names:?}");
+
+    let mut replaced = Vec::new();
+    for image in &images(&vfs) {
+        let context = format!("{image:?}");
+        let files = image.vfs();
+        let mut standby = open_standby(files.clone());
+        let state = standby.standby();
+        replaced.push(standby.last_transaction() == Tid::ZERO);
+        if standby.last_transaction() == Tid::ZERO {
+            assert_eq!(state, Some(Standby::Copying), "{context}");
+        } else {
+            assert_eq!(state, Some(Standby::Complete), "{context}");
+            assert_eq!(standby.last_transaction(), old, "{context}");
+            drop(standby);
+            standby = renew(files).unwrap();
+        }
+        Link::open(&leader, &standby).drain(&leader, &standby);
+        assert_same(&leader, &standby, true, &context);
+    }
+    assert!(replaced.contains(&true) && replaced.contains(&false));
+}
+
+/// The replacement deletes a store, so it takes a standby only.
+#[test]
+fn only_a_standby_starts_a_new_copy() {
+    let (leader, vfs) = leader();
+    write_everything(&leader);
+    let before = contents(&leader).unwrap();
+    drop(leader);
+    let refused = Store::renew_standby_in(vfs.clone(), SystemClock, standby_options());
+    assert!(matches!(refused, Err(ZoeError::Protocol(_))));
+    let leader = open(&vfs, held_options().write_log);
+    let found = testing::differences(&before, &contents(&leader).unwrap());
+    assert_none(found, |_| true, "a refused replacement");
 }
 
 #[test]

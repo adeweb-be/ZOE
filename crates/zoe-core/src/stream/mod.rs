@@ -47,7 +47,7 @@ use crate::store::Store;
 use crate::text::TextDelta;
 use crate::types::{Oid, Tid};
 
-pub use apply::{Applied, Apply};
+pub use apply::{Apply, Packs};
 pub(crate) use notes::{Derived, Note, Notes, Touched};
 use notes::{Reader, Wake};
 use state::{Section, State};

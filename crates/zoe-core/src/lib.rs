@@ -75,7 +75,7 @@ pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactio
 pub use scrub::{Fault, Pace, Progress, Row, ScrubReport, Scrubbed, Space};
 pub use sequence::Sequence;
 pub use store::{Migrated, Options, Store, WriteLog};
-pub use stream::{Applied, Apply, Commit, Item, Rows, RowsOf, Stream, Streamed};
+pub use stream::{Apply, Commit, Item, Packs, Rows, RowsOf, Stream, Streamed};
 pub use text::{LiveText, TextChange, TextCheck, TextDelta, TextFinding, check_rid};
 pub use types::{Oid, Tid};
 pub use undo::{UndoConflict, Undone, undo_id, undo_tid};

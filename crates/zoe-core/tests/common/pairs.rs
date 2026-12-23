@@ -5,7 +5,7 @@ use std::io::Read;
 use std::sync::Arc;
 
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Applied, Apply, Item, Oid, Options, Store, Stream, Streamed, SystemClock, Tid};
+use zoe_core::{Apply, Item, Oid, Options, Packs, Store, Stream, Streamed, SystemClock, Tid};
 
 use super::stores::held_options;
 
@@ -33,7 +33,7 @@ pub fn open_standby(vfs: MemVfs) -> Store {
 pub struct Link {
     stream: Stream,
     pub apply: Apply,
-    packs: Vec<(Tid, bool)>,
+    packs: Packs,
 }
 
 impl Link {
@@ -54,13 +54,13 @@ impl Link {
         Self {
             stream,
             apply,
-            packs: Vec::new(),
+            packs: Packs::new(),
         }
     }
 
     /// Give the next parts of the stream of `leader` to `standby`. Return
-    /// what the apply did, or `None` when nothing waits.
-    pub fn step(&mut self, leader: &Store, standby: &Store) -> Option<Applied> {
+    /// the packs that the apply asks for, or `None` when nothing waits.
+    pub fn step(&mut self, leader: &Store, standby: &Store) -> Option<Packs> {
         let live = self.stream.is_live();
         let parts = leader.stream_next(&mut self.stream, STEP).unwrap();
         let parts = parts.expect("no pack runs during a copy");
@@ -70,19 +70,16 @@ impl Link {
         for part in &parts {
             self.blobs(leader, standby, part);
         }
-        let applied = standby.apply(&mut self.apply, parts).unwrap();
-        self.packs.extend(&applied.packs);
-        Some(applied)
+        let packs = standby.apply(&mut self.apply, parts).unwrap();
+        self.packs.extend(&packs);
+        Some(packs)
     }
 
     /// Give each part that waits to `standby`, then run the packs of the
     /// leader on it.
     pub fn drain(&mut self, leader: &Store, standby: &Store) {
-        let mut durable = true;
-        while let Some(applied) = self.step(leader, standby) {
-            durable = applied.durable;
-        }
-        assert!(durable, "the standby confirms what it got");
+        while self.step(leader, standby).is_some() {}
+        assert!(self.apply.is_live(), "the standby confirms what it got");
         for (tid, garbage) in self.packs.drain(..) {
             standby.pack_as(tid, garbage, || false).unwrap();
         }

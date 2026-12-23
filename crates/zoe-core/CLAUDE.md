@@ -275,7 +275,8 @@ In `crates/zoe-core/src/`:
 - A store with the row `standby` 2 is whole: it holds each write of each transaction up to its last tid. A transaction from the tables of the leader comes without its namespace writes, messages and marks, so it never goes into a store with that row before the end of the state. Write the two in one backend write, or write the row 1 first (`Store::apply`).
 - The write of the end of the state sets the row to 2 itself. Never set it in a write of its own.
 - The apply writes no transaction in part, and places each blob file before the write of its record.
-- `Applied::durable` lets the leader acknowledge a commit. It is true only when a sync covers each part that the apply got.
+- `Apply::is_live` lets the leader acknowledge what an apply got. It is true only when a sync covers each part, a blob file without its transaction left out.
+- Only `Store::renew_standby` replaces a store, and only one with the row `standby`. The log goes before the tables: an empty store would read its entries again.
 - A new kind of row goes into `Out::row`, into `Out::remove_replaced` when it is state, and into `testing::contents`, which compares two stores without the stream.
 
 ### Marks and kept revisions

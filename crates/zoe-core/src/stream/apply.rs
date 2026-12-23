@@ -41,7 +41,7 @@
 //! What the leader removes without a transaction, the stream does not tell:
 //! the sweep of the expired keys and of the read messages, a removal of
 //! vectors or of derivations, and the pack. A standby packs its own store
-//! when `Applied::packs` tells so (`Store::pack_as`). A kept revision that
+//! when `Store::apply` tells so (`Store::pack_as`). A kept revision that
 //! no mark names any more goes with that pack.
 //!
 //! An encrypted store has no vectors, so an encrypted standby of a plain
@@ -104,22 +104,18 @@ enum Phase {
     Live,
 }
 
-/// What the store holds after an apply.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Applied {
-    /// True when the store holds each part that the apply got, with a sync.
-    pub durable: bool,
-    /// The packs that the leader ended and the standby must run now: the
-    /// tid of each, and true when it collected garbage. The store holds
-    /// each transaction that the pack of the leader saw. After an open, the
-    /// first state asks for the last pack of the leader again, because a
-    /// crash can have stopped it here.
-    pub packs: Vec<(Tid, bool)>,
-}
+/// The packs that the leader ended and the standby must run now: the tid of
+/// each, and true when it collected garbage. The store holds each
+/// transaction that the pack of the leader saw. After an open, the first
+/// state asks for the last pack of the leader again, because a crash can
+/// have stopped it here.
+pub type Packs = Vec<(Tid, bool)>;
 
 impl Apply {
     /// Tell if the store got the whole state, so that only new commits
-    /// follow.
+    /// follow. After an apply, the store then holds, with a sync, each part
+    /// that the apply got except the blob files whose transaction did not
+    /// come yet.
     pub fn is_live(&self) -> bool {
         self.phase == Phase::Live
     }
@@ -261,15 +257,15 @@ impl Store {
     }
 
     /// Take `parts`, the next parts of the stream, and write what can go
-    /// into the store. `Applied::durable` tells when nothing waits.
+    /// into the store. Return the packs to run.
     ///
     /// An error ends the stream: the caller drops `apply`.
-    pub fn apply(&self, apply: &mut Apply, parts: Vec<Streamed>) -> Result<Applied> {
+    pub fn apply(&self, apply: &mut Apply, parts: Vec<Streamed>) -> Result<Packs> {
         self.writable()?;
-        let mut applied = Applied::default();
+        let mut packs = Packs::new();
         for part in parts {
             if let Streamed::Packed { tid, garbage } = part {
-                applied.packs.push((tid, garbage));
+                packs.push((tid, garbage));
                 continue;
             }
             let mut ends = false;
@@ -303,7 +299,7 @@ impl Store {
                 } else if watermark > self.packing.ended() {
                     // The state does not tell if that pack collected
                     // garbage. The two servers have the same options.
-                    applied.packs.push((watermark, self.pack_gc));
+                    packs.push((watermark, self.pack_gc));
                 }
                 (apply.phase, apply.size) = (Phase::Live, 0);
             }
@@ -322,8 +318,7 @@ impl Store {
             }
             apply.size = apply.waiting.iter().map(Streamed::size).sum();
         }
-        applied.durable = apply.is_live() && apply.files.is_empty();
-        Ok(applied)
+        Ok(packs)
     }
 
     /// Close the file of each blob that `part` names, with a sync, and

@@ -16,7 +16,8 @@ use crate::error::{Result, ZoeError};
 use crate::fork::{ForkBackend, ForkInfo, ForkLink};
 use crate::format::Compression;
 use crate::format::blob::BLOB_DIR;
-use crate::format::pair::PairRows;
+use crate::format::pair::{PairRows, Standby};
+use crate::format::seal::ROW_LEN;
 use crate::guard::Guardrails;
 use crate::lock::LockManager;
 use crate::merge::StructuralMerges;
@@ -756,6 +757,103 @@ impl Store {
         Self::open_overlay(vfs, clock, options, relocated, None, None)
     }
 
+    /// Write the database of an empty store under a temporary name with
+    /// `initialise`, then rename it into its place, over the database that
+    /// is there. The caller syncs the directory.
+    ///
+    /// `initialise` gets the row `encryption`. A store, or an overlay, made
+    /// with a key is encrypted from its creation: the row comes in the write
+    /// of the row `format`, with a data key of its own.
+    fn place_database<V: Vfs>(
+        vfs: &V,
+        key: Option<&WrappingKey>,
+        initialise: impl FnOnce(redb::Database, Option<&[u8; ROW_LEN]>) -> Result<()>,
+    ) -> Result<()> {
+        if vfs.exists(NEW_DATABASE)? {
+            vfs.remove(NEW_DATABASE)?;
+        }
+        let row = match key {
+            Some(key) => Some(crypt::wrap(key, &crypt::DataKey::new()?)?),
+            None => None,
+        };
+        let db = redb::Builder::new()
+            .create_with_backend(vfs.open(NEW_DATABASE)?)
+            .map_err(|e| ZoeError::Backend(Box::new(e)))?;
+        initialise(db, row.as_ref())?;
+        vfs.rename(NEW_DATABASE, DATABASE)?;
+        Ok(())
+    }
+
+    /// Replace the standby in the directory `dir` by an empty one, and open
+    /// it with `options`, as `renew_standby_in` does.
+    pub fn renew_standby(dir: impl AsRef<Path>, options: Options) -> Result<Self> {
+        let vfs = OsVfs::new(dir.as_ref())?;
+        let parent = |parent: PathBuf| Ok(Box::new(OsVfs::unlocked(&parent)?) as Box<dyn Dir>);
+        let relocated = || relocation(&options, parent);
+        Self::renew_parts(vfs, || SystemClock, &options, relocated)
+    }
+
+    /// Replace the standby in `vfs` by an empty one, and open it (ADR 0075,
+    /// sections 2 and 5). The leader said that its stream does not go on
+    /// from the last tid of the standby, so a new copy starts.
+    ///
+    /// The new store keeps the identity and the terms, and its row
+    /// `standby` says that it is not whole. One rename replaces the store,
+    /// so a crash leaves the store of before or an empty standby. The blob
+    /// files go after the rename. A crash can leave some of them: no record
+    /// names them, and the copy writes over those that the leader still
+    /// has.
+    ///
+    /// A store without the row `standby` fails with `Protocol` and stays as
+    /// it is. The directory must hold a store that no process has open.
+    pub fn renew_standby_in<V: Vfs>(
+        vfs: V,
+        clock: impl Clock + Clone + 'static,
+        options: Options,
+    ) -> Result<Self> {
+        Self::renew_parts(vfs, || clock.clone(), &options, || Ok(None))
+    }
+
+    fn renew_parts<V: Vfs, C: Clock + 'static>(
+        vfs: V,
+        clock: impl Fn() -> C,
+        options: &Options,
+        relocated: impl Fn() -> Result<Relocation>,
+    ) -> Result<Self> {
+        // The clones hold the lock of the directory between the two opens.
+        let vfs = Arc::new(vfs);
+        let old = Self::open_parts(Arc::clone(&vfs), clock(), options.clone(), relocated()?)?;
+        if old.standby().is_none() {
+            return Err(ZoeError::Protocol("only a standby starts a new copy"));
+        }
+        let rows = PairRows {
+            identity: old.identity(),
+            terms: old.terms(),
+            standby: Some(Standby::Copying),
+            solo: None,
+        };
+        // An empty store reads each entry of the log as one that the tables
+        // do not hold. So the log goes first, after its fold.
+        old.fold()?;
+        drop(old);
+        crate::wal::remove_segments(&*vfs)?;
+        let key = options.encryption_key.as_ref();
+        Self::place_database(&*vfs, key, |db, row| {
+            RedbBackend::initialise(&db, row)?;
+            let backend = RedbBackend::open(db, key.map_or(Given::Nothing, Given::Key))?;
+            let mut write = backend.begin_write()?;
+            for (row, value) in rows.changes_from(&backend.pair_rows()?) {
+                write.put_pair_row(row, value.as_deref())?;
+            }
+            write.commit()
+        })?;
+        let store = Self::open_parts(vfs, clock(), options.clone(), relocated()?)?;
+        if let Err(error) = store.blobs().remove_all() {
+            tracing::warn!(%error, "some blob files of the replaced standby stay");
+        }
+        Ok(store)
+    }
+
     /// Open the store in `vfs` as `open_parts` does, also when it is a fork
     /// (ADR 0063, section 2).
     ///
@@ -775,32 +873,18 @@ impl Store {
     ) -> Result<Self> {
         crate::wal::check_settings(&options.write_log)?;
         if !vfs.exists(DATABASE)? {
-            if vfs.exists(NEW_DATABASE)? {
-                vfs.remove(NEW_DATABASE)?;
-            }
-            // A store, or an overlay, made with a key is encrypted from its
-            // creation: its row `encryption` comes in the write of the row
-            // `format`, with a data key of its own.
-            let row = match &options.encryption_key {
-                Some(key) => Some(crypt::wrap(key, &crypt::DataKey::new()?)?),
-                None => None,
-            };
-            let db = redb::Builder::new()
-                .create_with_backend(vfs.open(NEW_DATABASE)?)
-                .map_err(|e| ZoeError::Backend(Box::new(e)))?;
-            match &new {
+            let key = options.encryption_key.as_ref();
+            Self::place_database(&vfs, key, |db, row| match &new {
                 Some(new) => RedbBackend::initialise_fork(
                     &db,
                     new.info.tid,
                     new.next_oid,
                     new.count,
                     &new.info,
-                    row.as_ref(),
-                )?,
-                None => RedbBackend::initialise(&db, row.as_ref())?,
-            }
-            drop(db);
-            vfs.rename(NEW_DATABASE, DATABASE)?;
+                    row,
+                ),
+                None => RedbBackend::initialise(&db, row),
+            })?;
         }
         // An earlier open can stop after the rename and before its sync.
         // This sync makes that rename durable. It also covers a new store.
