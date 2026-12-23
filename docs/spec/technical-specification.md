@@ -53,7 +53,7 @@ The column "Not built" names each part of the design that does not exist yet. Th
 | Storage core | the redb backend with its write-ahead log; two-phase commit with a lock for each object; checksums and zstd for the records; undo; blobs in a directory; sequences, KV namespaces, derivations, vectors and the outbox; the online [pack](../guide/pack.md), with marks and a retention window; [forks](../guide/forks.md); [encryption at rest](../guide/encryption.md); limits and quotas; the scrub | the append-only log backend, FoundationDB and TiKV; the S3 blob store, with signed URLs and deduplication (F38); the zstd dictionary and delta chains between revisions (N14); asynchronous side-effect writes (F32) |
 | Conflict resolution | the three tiers of merges; shadow mode; the resolution log; the merge policy; early locks | a named native merge of tier 2 |
 | In-process storage | [`zoe.Storage`, `<zoe>` and `zoe://`](../guide/in-process.md); test layers on forks | a read-only open of the core for `read_only=True`; `IMVCCStorage` |
-| Server | [`zoe serve`](../guide/server.md): the ZEO protocol and the ZOE extensions, named storages, read-only stores, TLS, unix sockets, the maintenance mode, the change feed, the replication port; [health, metrics, logs and traces](../guide/monitoring.md) | the reload of a certificate; the readiness of a replica, and reads during a failover (F27); a fork made through the server |
+| Server | [`zoe serve`](../guide/server.md): the ZEO protocol and the ZOE extensions, named storages, read-only stores, TLS, unix sockets, the maintenance mode, the change feed, the replication port, [a standby](../guide/server.md#a-standby) that follows its leader; [health, metrics, logs and traces](../guide/monitoring.md) | the reload of a certificate; a commit that waits for the standby, the promotion of the standby, and reads during a failover (F27); a fork made through the server |
 | Native client | [`zoe.zeo.ClientStorage`](../guide/clients.md): the storage API of ZEO's client, a connection pool, the cache in memory or in a file, blobs, TLS, several addresses | the shared cache of a node (F38); call timeouts in `zoe-client`; the awaitables of the async interface, such as `aprefetch`; an encrypted client key (`password-function`); v1 server certificates |
 | `zoe.plone` | the ids of `portal_uidgenerator`; the merge policy from the schemas; `WorkflowHistory` and `PrincipalProperties`; the opt-in [backends](../guide/plone.md#the-backends); `ZoeTextIndex`; `@search` over texts and vectors; the writes-on-GET report | a session data manager |
 | Tools | the [commands of `zoe`](../reference/cli.md): conversion from and to `Data.fs`, verify, scrub, migrate, new identity, rename, export, pack, fork, rekey, backup, restore, feed, admin, index rebuilds, replay | the RelStorage and ZOE-to-ZOE converters (F14); dumps to a bucket, continuous backup with point-in-time recovery (N15) |
@@ -234,7 +234,7 @@ Each table of a store is a *key space*, with its own keys and one kind of value.
 
 **The identity** (ADR 0075). Each store has an identity, 16 random bytes, and its blob directory holds the same one. The creation of a store makes it, and so does `zoe migrate` for a store of an older format. A fork, a restore, a conversion and the revert of a pack make a new one, because the store no longer has the history of the other. A copy of the files keeps it: [`zoe new-identity`](../reference/cli.md#zoe-new-identity) gives the copy its own.
 
-**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. No server uses them yet.
+**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. The row `standby` says if the store is whole: it then holds each write of each transaction up to its last tid. Only a whole store can lead. `zoe serve` writes this row on a standby (see "Standby"). No server writes `terms` or `solo` yet.
 
 ### KV namespaces (F31, ADR 0043)
 
@@ -650,7 +650,8 @@ The server is a single static binary with no Python inside and no Plone eggs bes
 - for each open transaction, about three times `staging-memory`;
 - for each store with a registered catalog, the mirrors (`catalog-memory`), the text indexes and the vector indexes (`vector-memory`);
 - for each storage of the MCP listener, with `mcp-principal`, the answer cache (`mcp-answers-memory`);
-- for each stream of the replication port, at most 4 for each storage, about 1 MiB of parts and their message, or one transaction when it is larger.
+- for each stream of the replication port, at most 4 for each storage, about 1 MiB of parts and their message, or one transaction when it is larger;
+- for each storage of a standby, 64 MiB of a catch-up and 16 MiB of parts that wait, or one transaction when it is larger.
 
 The guide gives [the numbers](../guide/deploy-host.md#the-memory-of-the-server). `crates/zoe-server/tests/large_store.rs` checks N6 and N7.
 
@@ -688,7 +689,7 @@ The calls of one connection run concurrently, and each reply goes out when its c
 - The calls that read share the read pool, `--blocking-threads` threads for all the connections. No call there waits for a client or for the lock of an object.
 - The calls of a transaction run in their order on one thread, which drives the core transaction to its end. Past a bound of open transactions, one does not begin, and its vote fails with `StorageError`.
 - A download, a pack and a write outside the transaction each run on a thread of their own. Past a bound, a download waits without a thread. A pack waits in the same way while another pack of a client runs on its storage, and a write while another of these writes runs there. So these writes run in the order of arrival.
-- The streams of the replication port have a pool of their own, 4 threads for each storage. A stream holds one only while it reads the store, never while it waits for its reader.
+- The streams of the replication port have a pool of their own, 4 threads for each storage. A stream holds one only while it reads the store, never while it waits for its reader. A standby has 3 threads for each storage: the apply, the pack, and the close of the store.
 
 So open transactions, downloads that a client does not read, and packs and writes that wait never take the threads of the loads.
 
@@ -756,7 +757,7 @@ Each program that reaches the admin port can read the feed (see "Health, metrics
 
 ### Replication port
 
-`--replication-listen` opens a port that gives a running store as a stream (ADR 0075, section 2). `zoe backup --server` reads it. A standby (not built) follows the same stream. [The reference](../reference/protocol.md#the-replication-port) gives the messages and the limits.
+`--replication-listen` opens a port that gives a running store as a stream (ADR 0075, section 2). `zoe backup --server` reads it. A [standby](#standby) follows the same stream. [The reference](../reference/protocol.md#the-replication-port) gives the messages and the limits.
 
 - **Three parts, one reader of the store.** First the transactions after the last tid of the reader, in tid order. Then the state that has no history: the sequences, the namespaces, the outbox, the marks and the kept revisions. Then each new commit, after its sync.
 - **The state is as of one tid**, the last tid of the transactions before it. The core folds its log, then reads the state from one snapshot of redb. It opens this snapshot only for the state, not for the transactions, because the file grows while a snapshot is open.
@@ -764,6 +765,22 @@ Each program that reaches the admin port can read the feed (see "Health, metrics
 - **A pack** of the storage waits for the end of a copy, in the queue of the packs. It does not wait for a live stream.
 - **A reader that stops leaves nothing** on the server, on disk or in memory.
 - **Whoever reaches the port reads the stores.** It takes the TLS options of the ZEO port, and an encrypted store needs TLS there. A certificate of `--tls-read-only-client-ca` is enough, because the stream changes nothing.
+
+### Standby
+
+A server with `--peer` and empty stores, or stores of a standby, follows the replication port of its peer (ADR 0075). It keeps a second store: a copy, then each commit. The leader does not wait for it, and no server changes its role yet: there is no promotion.
+
+- **Whole or not.** The store records if it holds each write of each transaction up to its last tid. The first copy and a long catch-up go into the store in parts, and the store is not whole before their end. A shorter catch-up, of at most 64 MiB, waits in memory and goes in with one write. So a crash leaves a whole store or one that goes on, and never a store that serves.
+- **One sync for what waits.** The transactions that wait go into the store as one commit batch. Then the standby confirms the last message.
+- **A lost connection** starts a new try after a pause, which grows from 1 to 10 seconds. Each try resolves the name of the peer again and tries each address. The log gives a reason once, not at each try.
+- **What follows.** The catalog mirrors, the text indexes and the vector indexes follow the applied transactions, as they follow the commits of a leader.
+- **What does not run.** No sweep and no embedding: the vectors come from the leader. The scrub runs, because it only reads.
+- **The pack.** The stream carries no removal. The standby packs its store after its leader, at the same tid, with the same choice of garbage.
+- **A new copy.** A standby that misses what a pack of the leader removed starts with an empty store again. This happens only after the leader said so, only to a store with the row `standby`, and only when both stores have one identity. One rename replaces the store.
+- **The refusals.** A fork, `--shared-blob-dir`, a read-only store, another identity, a term that the leader does not hold, another format name and a version of the stream that the build does not read.
+- **The ports.** The standby opens the admin port only. `/healthz` gives 200 and `/readyz` gives 503, both with `standby`, so nothing sends a client there.
+
+The core holds the apply (`zoe-core`, `stream/apply.rs`), and `crates/zoe-server/src/replication/standby.rs` the connection.
 
 ### Blob streaming
 

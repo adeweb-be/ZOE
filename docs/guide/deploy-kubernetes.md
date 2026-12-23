@@ -39,7 +39,7 @@ kubectl apply -n NAMESPACE -f deploy/tier1/
 - The container runs as the user 65532, with a read-only root file system and no capability.
 - The startup probe waits for `/healthz` while the store opens, up to one hour. An open after a stop that was not clean repairs the database file, and takes longer on a large store. The liveness probe on `/healthz` starts after it.
 - Kubernetes has no field for the limit of open files: the container runtime of the node sets it. At its start, the server raises its soft limit to the hard limit and logs it as `the limit of open files`. Check that line: the limit must be 65,536 or more when many instances connect. If it is lower, raise it in the configuration of the container runtime.
-- The readiness probe on `/readyz` keeps the clients away until the store is ready, and from SIGTERM on.
+- The readiness probe on `/readyz` keeps the clients away until the store is ready, and from SIGTERM on. The manifests run one server: a [standby](server.md#a-standby) never gets ready.
 - The admin port 8101 has no authentication and listens on the pod network. The NetworkPolicy guards it, see below.
 
 ## Who reaches the ports
