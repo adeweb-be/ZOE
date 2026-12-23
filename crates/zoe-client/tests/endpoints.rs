@@ -25,12 +25,25 @@ const WAIT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Peers {
     streams: Mutex<HashMap<Address, DuplexStream>>,
+    /// The address of a host that is gone: a connect to it never ends.
+    gone: Option<Address>,
+    /// How many connects to each address are refused before its stream.
+    refusals: Mutex<HashMap<Address, usize>>,
     /// False for a runtime without unix sockets.
     unix: bool,
 }
 
 impl Peers {
     fn take(&self, address: &Address) -> BoxFuture<io::Result<Box<dyn Stream>>> {
+        if self.gone.as_ref() == Some(address) {
+            return Box::pin(std::future::pending());
+        }
+        if let Some(left) = self.refusals.lock().unwrap().get_mut(address)
+            && *left > 0
+        {
+            *left -= 1;
+            return Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) });
+        }
         let stream = self.streams.lock().unwrap().remove(address);
         Box::pin(async move {
             let stream = stream.ok_or(io::ErrorKind::ConnectionRefused)?;
@@ -64,6 +77,11 @@ impl Runtime for Peers {
 /// Return a runtime with unix sockets and a server side for each of
 /// `addresses`.
 fn peers(addresses: &[Address]) -> (Arc<dyn Runtime>, Vec<Peer>) {
+    let (runtime, servers) = streams(addresses);
+    (Arc::new(runtime), servers)
+}
+
+fn streams(addresses: &[Address]) -> (Peers, Vec<Peer>) {
     let mut streams = HashMap::new();
     let mut servers = Vec::new();
     for address in addresses {
@@ -74,8 +92,9 @@ fn peers(addresses: &[Address]) -> (Arc<dyn Runtime>, Vec<Peer>) {
     let runtime = Peers {
         streams: Mutex::new(streams),
         unix: true,
+        ..Peers::default()
     };
-    (Arc::new(runtime), servers)
+    (runtime, servers)
 }
 
 /// The server side of a scripted connection.
@@ -184,6 +203,30 @@ async fn the_open_skips_a_refused_address() {
         .unwrap();
     assert_eq!(client.address(), &open);
     assert!(!client.read_only());
+    let _server = script.await.unwrap();
+    client.close().await;
+}
+
+/// The host of the leader is gone, and its standby takes clients some time
+/// later. The connect to the host that is gone does not hold the client.
+#[tokio::test]
+async fn the_open_tries_a_refused_address_again_while_another_one_does_not_answer() {
+    let (gone, standby) = (tcp(1), tcp(2));
+    let (mut runtime, mut servers) = streams(std::slice::from_ref(&standby));
+    runtime.gone = Some(gone.clone());
+    runtime.refusals = Mutex::new(HashMap::from([(standby.clone(), 3)]));
+    let mut server = servers.pop().unwrap();
+    let script = tokio::spawn(async move {
+        server.protocol().await;
+        let id = server.register(false).await;
+        server.accept(id, 5).await;
+        server
+    });
+    let all = endpoints(&[gone, standby.clone()]);
+    let client = Client::open_first(Arc::new(runtime), &all, "1", &Options::default(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(client.address(), &standby);
     let _server = script.await.unwrap();
     client.close().await;
 }
