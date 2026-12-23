@@ -5,28 +5,35 @@
 //! for a read of its store. So a leader that sends no byte for `SILENCE` is
 //! gone, and the read fails.
 //!
+//! `connect` makes the stream of bytes of production. The rest reaches the
+//! time only through `Runtime`, and takes a stream of bytes.
+//!
 //! A message has no bound of its own below the longest frame, because a
 //! record is always whole. Its buffer grows as its bytes come.
 
 use std::io;
+use std::net::ToSocketAddrs;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::timeout;
-use zoe_client::Endpoint;
-use zoe_client::runtime::{Stream, Tokio};
-use zoe_core::{Commit, Item, Oid, Rows, Tid};
+use zoe_client::runtime::{Stream, Tokio as Network};
+use zoe_client::{Endpoint, Tls, TlsOptions};
+use zoe_core::{Commit, Item, Oid, Streamed, Tid};
 use zoe_wire::frame::{self, RESERVE};
 
 use super::message::{Follows, FromLeader, FromReader, Head, Hello, OLDEST, VERSION, Welcome};
+use crate::runtime::{Runtime, Tokio};
 
 /// The longest time of the connection and of its TLS handshake.
 const CONNECT: Duration = Duration::from_secs(30);
 
-/// The longest time without a byte of the leader.
+/// The longest time without a byte of the leader, and the longest write to
+/// it.
 const SILENCE: Duration = Duration::from_secs(60);
 
-/// A part of a stream. A transaction is whole.
+/// A part of a stream.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Part {
     /// A part of a blob, before its transaction or its kept revision.
@@ -36,67 +43,127 @@ pub(crate) enum Part {
         offset: u64,
         bytes: Vec<u8>,
     },
-    Commit(Commit),
-    Sequence {
-        name: String,
-        end: u64,
-    },
-    Rows(Rows),
-    /// A pack of the leader ended.
-    Packed,
+    /// Another part of the stream. A transaction is whole.
+    Streamed(Streamed),
+    /// The last published tid of the leader.
+    Beat(Tid),
 }
 
-/// Open the connection to `endpoint`, with its TLS handshake.
-async fn connect(endpoint: &Endpoint) -> Result<Box<dyn Stream>, String> {
-    match timeout(CONNECT, endpoint.connect(&Tokio)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) => Err(format!("cannot connect: {error}")),
-        Err(_) => Err(format!(
-            "the connection took more than {} seconds",
-            CONNECT.as_secs()
-        )),
+/// Return where to connect for `address`, a `HOST:PORT`: each address that
+/// the host resolves to, with TLS as `tls` gives it. The certificate of the
+/// server must be valid for the host. The call reads files and blocks.
+pub(crate) fn endpoints(address: &str, tls: Option<&TlsOptions>) -> Result<Vec<Endpoint>, String> {
+    let endpoints = address
+        .to_socket_addrs()
+        .map_err(|error| format!("the address does not resolve: {error}"))?
+        .map(Endpoint::new);
+    let Some(tls) = tls else {
+        return Ok(endpoints.collect());
+    };
+    let tls = Tls::load(tls)?;
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    endpoints
+        .map(|endpoint| endpoint.tls(tls.clone(), host))
+        .collect::<Result<_, _>>()
+        .map_err(|error| error.to_string())
+}
+
+/// Connect to the first of `endpoints` that takes the connection, with its
+/// TLS handshake.
+///
+/// The endpoints are the addresses of one server. A name such as
+/// `localhost` can resolve to an IPv6 and an IPv4 address, and the server
+/// listens on one of them only.
+pub(crate) async fn connect(endpoints: &[Endpoint]) -> Result<Box<dyn Stream>, String> {
+    let mut failed = "the server has no address".to_owned();
+    for endpoint in endpoints {
+        failed = match timeout(CONNECT, endpoint.connect(&Network)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => format!("cannot connect: {error}"),
+            Err(_) => format!(
+                "the connection took more than {} seconds",
+                CONNECT.as_secs()
+            ),
+        };
+    }
+    Err(failed)
+}
+
+/// Wait for `work`, at most `SILENCE`. Return `None` when it takes longer.
+async fn within<T>(runtime: &dyn Runtime, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        output = work => Some(output),
+        () = runtime.sleep(SILENCE) => None,
     }
 }
 
 /// An open stream of a leader.
 pub(crate) struct Reader {
-    stream: Box<dyn Stream>,
+    stream: ReadHalf<Box<dyn Stream>>,
+    runtime: Arc<dyn Runtime>,
     /// The number of the last message.
     number: u64,
 }
 
+/// The way back to the leader: what a standby confirms.
+pub(crate) struct Confirms {
+    stream: WriteHalf<Box<dyn Stream>>,
+    runtime: Arc<dyn Runtime>,
+}
+
+impl Confirms {
+    /// Tell the leader that the store holds, with a sync, each message up
+    /// to `number`.
+    pub(crate) async fn confirm(&mut self, number: u64) -> Result<(), String> {
+        self.send(FromReader::Confirm(number)).await
+    }
+
+    async fn send(&mut self, message: FromReader) -> Result<(), String> {
+        let frame = message.frame().map_err(|error| error.to_string())?;
+        let sent = async {
+            self.stream.write_all(&frame).await?;
+            self.stream.flush().await
+        };
+        match within(&*self.runtime, sent).await {
+            Some(sent) => sent.map_err(|error| closed(&error)),
+            None => Err("the server does not read".to_owned()),
+        }
+    }
+}
+
 impl Reader {
-    /// Connect to the first of `endpoints` that takes the connection, send
-    /// `hello` and return the stream with its `welcome`. A `welcome` that
-    /// refuses the reader is an error, and so is a version of the stream
-    /// that this build does not read.
-    ///
-    /// The endpoints are the addresses of one server. A name such as
-    /// `localhost` can resolve to an IPv6 and an IPv4 address, and the
-    /// server listens on one of them only.
+    /// Connect to the server that has the addresses `endpoints`, and start
+    /// the stream as `start` does, for a reader that confirms nothing.
     pub(crate) async fn open(
         endpoints: &[Endpoint],
         hello: Hello,
     ) -> Result<(Self, Welcome), String> {
-        let mut stream = Err("the server has no address".to_owned());
-        for endpoint in endpoints {
-            stream = connect(endpoint).await;
-            if stream.is_ok() {
-                break;
-            }
-        }
+        let stream = connect(endpoints).await?;
+        let (reader, _, welcome) = Self::start(stream, hello, Arc::new(Tokio)).await?;
+        Ok((reader, welcome))
+    }
+
+    /// Send `hello` on `stream` and return the stream with its `welcome`. A
+    /// `welcome` that refuses the reader is an error, and so is a version of
+    /// the stream that this build does not read.
+    pub(crate) async fn start(
+        stream: Box<dyn Stream>,
+        hello: Hello,
+        runtime: Arc<dyn Runtime>,
+    ) -> Result<(Self, Confirms, Welcome), String> {
+        let (read, write) = tokio::io::split(stream);
+        let mut confirms = Confirms {
+            stream: write,
+            runtime: Arc::clone(&runtime),
+        };
         let mut reader = Self {
-            stream: stream?,
+            stream: read,
+            runtime,
             number: 0,
         };
-        let hello = FromReader::Hello(hello)
-            .frame()
-            .map_err(|error| error.to_string())?;
-        let sent = async {
-            reader.stream.write_all(&hello).await?;
-            reader.stream.flush().await
-        };
-        sent.await.map_err(|error| closed(&error))?;
+        confirms.send(FromReader::Hello(hello)).await?;
         let welcome = match reader.message().await? {
             FromLeader::Welcome(welcome) => welcome,
             _ => return Err("the server sent no welcome".to_owned()),
@@ -111,18 +178,26 @@ impl Reader {
                 welcome.version
             ));
         }
-        Ok((reader, welcome))
+        Ok((reader, confirms, welcome))
+    }
+
+    /// The number of the last message, which a standby confirms.
+    pub(crate) fn number(&self) -> u64 {
+        self.number
     }
 
     /// Return the next part of the stream.
     pub(crate) async fn next(&mut self) -> Result<Part, String> {
-        Ok(match self.message().await? {
+        Ok(match self.numbered().await? {
             FromLeader::Transaction {
                 tid,
                 head: Some(head),
                 items,
                 last,
-            } => Part::Commit(self.commit(tid, head, items, last).await?),
+            } => {
+                let commit = self.commit(tid, head, items, last).await?;
+                Part::Streamed(Streamed::Commit(commit))
+            }
             FromLeader::Blob {
                 oid,
                 tid,
@@ -134,9 +209,12 @@ impl Reader {
                 offset,
                 bytes,
             },
-            FromLeader::Sequence { name, end } => Part::Sequence { name, end },
-            FromLeader::Rows(rows) => Part::Rows(rows),
-            FromLeader::Packed { .. } => Part::Packed,
+            FromLeader::Sequence { name, end } => Part::Streamed(Streamed::Sequence { name, end }),
+            FromLeader::Rows(rows) => Part::Streamed(Streamed::Rows(rows)),
+            FromLeader::Packed { tid, garbage } => {
+                Part::Streamed(Streamed::Packed { tid, garbage })
+            }
+            FromLeader::Beat(last) => Part::Beat(last),
             FromLeader::Welcome(_) => return Err("the server sent a second welcome".to_owned()),
             _ => return Err("a part of a transaction has no first part".to_owned()),
         })
@@ -174,23 +252,29 @@ impl Reader {
         })
     }
 
-    /// Return the next message that is no `beat`, and check its number.
+    /// Return the next message that is no `beat`.
     async fn message(&mut self) -> Result<FromLeader, String> {
         loop {
-            let payload = self.frame().await?;
-            let (number, message) = FromLeader::decode(&payload)
-                .map_err(|error| format!("the server sent a bad message: {error}"))?;
-            if number != self.number + 1 {
-                return Err(format!(
-                    "the server sent the message {number} after the message {}",
-                    self.number
-                ));
-            }
-            self.number = number;
+            let message = self.numbered().await?;
             if !matches!(message, FromLeader::Beat(_)) {
                 return Ok(message);
             }
         }
+    }
+
+    /// Return the next message, and check its number.
+    async fn numbered(&mut self) -> Result<FromLeader, String> {
+        let payload = self.frame().await?;
+        let (number, message) = FromLeader::decode(&payload)
+            .map_err(|error| format!("the server sent a bad message: {error}"))?;
+        if number != self.number + 1 {
+            return Err(format!(
+                "the server sent the message {number} after the message {}",
+                self.number
+            ));
+        }
+        self.number = number;
+        Ok(message)
     }
 
     /// Read the payload of the next frame.
@@ -208,11 +292,11 @@ impl Reader {
     async fn fill(&mut self, out: &mut Vec<u8>, len: usize) -> Result<(), String> {
         while out.len() < len {
             let mut rest = (&mut self.stream).take((len - out.len()) as u64);
-            match timeout(SILENCE, rest.read_buf(out)).await {
-                Ok(Ok(0)) => return Err(closed(&io::ErrorKind::UnexpectedEof.into())),
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Err(closed(&error)),
-                Err(_) => {
+            match within(&*self.runtime, rest.read_buf(out)).await {
+                Some(Ok(0)) => return Err(closed(&io::ErrorKind::UnexpectedEof.into())),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(closed(&error)),
+                None => {
                     return Err(format!(
                         "the server sent nothing for {} seconds",
                         SILENCE.as_secs()

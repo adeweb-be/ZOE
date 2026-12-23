@@ -9,7 +9,9 @@ use zoe_core::{Store, Tid, ZoeError};
 use super::chain::{DumpFile, Kind, chain, dump_name, parse_name};
 use super::dump::{DumpReader, write_dump};
 use crate::Error;
-use crate::fsutil::{create_dirs, io_error, outside_open_store, sibling, sync_dir, try_lock};
+use crate::fsutil::{
+    create_dirs, io_error, outside_open_store, sibling, sync_dir, try_lock, whole,
+};
 
 /// The suffix of a dump file that a backup still writes.
 pub(super) const TEMP_SUFFIX: &str = ".tmp";
@@ -122,6 +124,10 @@ impl Backup {
 /// another key id than the key of the store fails it with `BackupKey`.
 /// Both write nothing, also when the store has no transaction after the
 /// dumps.
+///
+/// A standby that is not whole fails with `NotWhole` before the call
+/// creates or reads anything in `dir`. A whole standby is a source as any
+/// other store.
 pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
     if let Some(info) = store.fork_info() {
         return Err(Error::Store(ZoeError::Fork(format!(
@@ -131,6 +137,7 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
             info.tid.repr()
         ))));
     }
+    whole(store)?;
     if store.is_encrypted() && store.wrapping_key().is_none() {
         return Err(Error::Store(ZoeError::KeyRequired));
     }

@@ -79,7 +79,9 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 
 ## F. Replication and Kubernetes (Tier 2 and 3)
 
-Not built.
+- **The standby**, each PR: after commits of every kind, a catch-up and a pack, the store of the standby holds what the store of its leader holds. Each crash image of a copy, a catch-up, a live batch and a pack opens as a standby that goes on (`standby.rs` of `zoe-core`). The same between two processes, with kills, and with the indexes (`standby.rs` of `zoe-server`).
+
+The rest is not built.
 
 - Phase 5, the simulator: two servers and their clients with kills, partitions, pauses and wrong clocks at each step of a commit, a copy, a promotion and a return (ADR 0075). No acknowledged commit is lost, and the two stores are equal at the end.
 - Phase 5, a `kind` cluster: a leader killed during a commit, a lost node, a promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.

@@ -168,6 +168,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -293,6 +294,9 @@ pub(crate) struct PackState {
     written: Mutex<Option<Noted>>,
     /// The tid of each `PackCap` that a holder holds.
     caps: Arc<Mutex<Caps>>,
+    /// The tid of the last pack that ended since the open. A pack that a
+    /// crash stopped leaves its watermark and records at or before it.
+    ended: AtomicU64,
     /// The waiter of the pauses between two steps, from the store clock.
     /// The open makes it, and the store keeps it for its life, so a wake
     /// before a pause is not lost, and a wake calls no method of the
@@ -373,6 +377,7 @@ impl PackState {
             running: Mutex::default(),
             written: Mutex::default(),
             caps: Arc::default(),
+            ended: AtomicU64::new(0),
             pause: PackWaker(waiter),
             #[cfg(feature = "testing")]
             hook: Mutex::default(),
@@ -410,6 +415,8 @@ pub(super) struct Steps<'s, F> {
     pause: Duration,
     /// The stop: true ends the pack or the close with `Closed`.
     stop: F,
+    /// True to collect garbage.
+    garbage: bool,
 }
 
 impl<'s, F: FnMut() -> bool> Steps<'s, F> {
@@ -421,6 +428,7 @@ impl<'s, F: FnMut() -> bool> Steps<'s, F> {
             size: size.max(1),
             pause: pause.min(MAX_PACK_PAUSE),
             stop,
+            garbage: store.pack_gc,
         }
     }
 
@@ -501,6 +509,17 @@ impl PackState {
             .tids
             .values()
             .fold(at, |at, &cap| at.min(cap))
+    }
+
+    /// Note that the store holds what a whole pack at `tid` leaves.
+    pub(crate) fn end(&self, tid: Tid) {
+        self.ended.fetch_max(tid.0, Ordering::AcqRel);
+    }
+
+    /// Return the tid of the last whole pack since the open, or
+    /// `Tid::ZERO`.
+    pub(crate) fn ended(&self) -> Tid {
+        Tid(self.ended.load(Ordering::Acquire))
     }
 }
 
@@ -646,7 +665,20 @@ impl Store {
     /// nothing across its end: a later pack at the same tid marks again
     /// and removes what the stopped pack left.
     pub fn pack_until(&self, at: Tid, stop: impl FnMut() -> bool) -> Result<PackReport> {
-        let steps = Steps::new(self, self.pack_step, self.pack_pause, stop);
+        self.pack_as(at, self.pack_gc, stop)
+    }
+
+    /// Pack the store at `at` as `pack_until` does, with garbage collection
+    /// when `garbage` says so, whatever `Options::pack_gc` says. A standby
+    /// packs as its leader did (`Store::apply`).
+    pub fn pack_as(
+        &self,
+        at: Tid,
+        garbage: bool,
+        stop: impl FnMut() -> bool,
+    ) -> Result<PackReport> {
+        let mut steps = Steps::new(self, self.pack_step, self.pack_pause, stop);
+        steps.garbage = garbage;
         self.pack_or_stop(at, steps, || {})
     }
 
@@ -703,6 +735,7 @@ impl Store {
         // removes rows of the tables only (ADR 0056, section 15).
         self.backend.fold(last)?;
         let mut pack = Pack::new(self, tid, (tid > watermark).then_some(tid));
+        pack.gc = steps.garbage;
         let own = pack.rows().pack_watermark()?;
         (pack.window, pack.header) = self.window_of_pack(tid, own, now)?;
         pack.report.window = pack.window;
@@ -765,8 +798,10 @@ impl Store {
         }
         self.notes.state(Note::Packed {
             tid,
-            garbage: self.pack_gc,
+            garbage: steps.garbage,
+            last: self.last_transaction(),
         });
+        self.packing.end(tid);
         self.notes.wake();
         Ok(pack.report)
     }

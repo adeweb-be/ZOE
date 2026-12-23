@@ -50,10 +50,12 @@ mod replication;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use zoe_core::{Options, Store, ZoeError};
@@ -63,7 +65,8 @@ use crate::conflicts::ConflictLog;
 use crate::feed::Feeds;
 use crate::protocol::scrub::Scrubber;
 use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
-use crate::replication::Leader;
+use crate::replication::{Leader, Opened, Peer, Standby};
+use crate::runtime::Tokio;
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
 use listener::{Listener, SocketFile, Tasks, accept, bind_tcp};
@@ -121,6 +124,9 @@ pub enum Error {
     /// The client of the backend `qdrant` of this storage does not open:
     /// its keys, or the file of its API key.
     Qdrant(String, String),
+    /// The server has a peer, and an option or a store that a pair of
+    /// servers refuses.
+    Peer(String),
     /// The embedding provider of this storage does not open: a key file
     /// does not read, or an `https` endpoint finds no certificate.
     Embedding(String, zoe_vectors::Refused),
@@ -162,6 +168,7 @@ impl fmt::Display for Error {
                 "storage {name}: an encrypted store refuses --conflict-log: \
                  a record holds pickles in plain bytes"
             ),
+            Self::Peer(message) => write!(f, "--peer: {message}"),
             Self::Embedding(name, error) => write!(f, "storage {name}: {error}"),
             Self::Qdrant(name, error) => write!(f, "storage {name}: {error}"),
         }
@@ -175,7 +182,10 @@ pub struct Server {
     runtime: Option<Runtime>,
     storages: Option<Arc<Storages>>,
     /// The address that the server listens on, with the port that it took.
+    /// On a standby, the address that the options give.
     address: Address,
+    /// The address of the peer that a standby follows.
+    peer: Option<String>,
     /// The socket file of a unix domain socket. The stop removes it.
     socket_file: Option<SocketFile>,
     /// The address of the admin port, when the server has one.
@@ -198,6 +208,209 @@ pub struct Server {
     /// The times of the stop. The stop sets them once.
     #[cfg(test)]
     stop_times: Arc<std::sync::OnceLock<StopTimes>>,
+}
+
+/// The ports that a standby does not open.
+struct Ports {
+    /// The ZEO port, with the address that it took.
+    listener: Listener,
+    address: Address,
+    socket_file: Option<SocketFile>,
+    /// The MCP listener and the replication port. Each accepts after the
+    /// open of the stores.
+    mcp: Option<(TcpListener, SocketAddr)>,
+    replication: Option<(TcpListener, SocketAddr)>,
+}
+
+impl Ports {
+    /// Listen on each address that `options` give, in `runtime`.
+    fn bind(runtime: &Runtime, options: &ServeOptions) -> Result<Self, Error> {
+        let _enter = runtime.enter();
+        let failed = |error| Error::Listen(options.listen.clone(), error);
+        let (listener, socket_file) = Listener::bind(&options.listen).map_err(failed)?;
+        let address = listener.address().map_err(failed)?;
+        Ok(Self {
+            listener,
+            address,
+            socket_file,
+            mcp: Self::bind_tcp(options.mcp_listen, Error::McpListen)?,
+            replication: Self::bind_tcp(options.replication_listen, Error::ReplicationListen)?,
+        })
+    }
+
+    /// Listen on `listen`, when the options give it. Return the listener
+    /// with the address that it took.
+    fn bind_tcp(
+        listen: Option<SocketAddr>,
+        failed: fn(SocketAddr, io::Error) -> Error,
+    ) -> Result<Option<(TcpListener, SocketAddr)>, Error> {
+        let Some(listen) = listen else {
+            return Ok(None);
+        };
+        bind_tcp(listen)
+            .and_then(|listener| {
+                let addr = listener.local_addr()?;
+                Ok(Some((listener, addr)))
+            })
+            .map_err(|error| failed(listen, error))
+    }
+}
+
+/// What makes the storage of each store: the options, and what the start
+/// opened before the stores.
+struct Builder {
+    options: Arc<ServeOptions>,
+    resolution_log: Option<Arc<ResolutionLog>>,
+    conflict_log: Option<Arc<ConflictLog>>,
+    /// The embedding provider and the maker of the external vector indexes
+    /// of each storage.
+    embedders: Vec<Option<Arc<zoe_vectors::Embedder>>>,
+    externals: Vec<Option<zoe_vectors::index::Externals>>,
+}
+
+impl Builder {
+    /// Return the storage number `n` of the options, with the open store
+    /// `store`. A standby embeds no text: it gets the vectors of its leader.
+    fn storage(&self, n: usize, store: Arc<Store>, standby: bool) -> NamedStorage {
+        let options = &*self.options;
+        let storage = &options.storages[n];
+        let read_only = options.is_read_only(storage);
+        let embedder = self.embedders[n].clone();
+        let mut catalog = options.catalog_config();
+        catalog.vectors = Some(zoe_vectors::index::HolderConfig {
+            external: self.externals[n].clone(),
+            ..storage.vectors.holder()
+        });
+        // The follower of the vectors calls the provider of the store (ADR
+        // 0071, section 6).
+        let embeds = embedder.as_ref().filter(|_| !standby);
+        catalog.follower = embeds.map(|embedder| zoe_vectors::follower::Config {
+            models: vec![zoe_vectors::follower::Model::of(embedder)],
+            read_only,
+            ..zoe_vectors::follower::Config::default()
+        });
+        NamedStorage::new(&storage.name, &storage.path, store, options.queues)
+            .read_only(read_only)
+            .resolution_log(self.resolution_log.clone())
+            .conflict_log(self.conflict_log.clone())
+            .shared_blob_dir(options.shared_blob_dir)
+            .timeout(!options.idle_timeout.is_zero() || !options.transaction_timeout.is_zero())
+            .transaction_timeout(
+                (!options.transaction_timeout.is_zero()).then_some(options.transaction_timeout),
+            )
+            .catalog(catalog)
+            .embedder(embedder)
+    }
+
+    /// Return the storage number `n` as one of a standby, with the walks of
+    /// the scrub of its store. The mirrors of a store that is not whole
+    /// start after the end of its copy.
+    fn standby(&self, n: usize, store: Arc<Store>) -> io::Result<Opened> {
+        let whole = store.standby() == Some(zoe_core::Standby::Complete);
+        let named = self.storage(n, store, true);
+        // The metrics give the role from now on.
+        named.lag();
+        let scrubber = Scrubber::start(
+            vec![protocol::scrub::target(&named)],
+            self.options.scrub_interval,
+            zoe_core::Pace::new(self.options.scrub_rate),
+        )?;
+        if whole {
+            named.start_catalog();
+        }
+        Ok(Opened::new(named, scrubber))
+    }
+}
+
+/// Tell if a server with a peer leads (ADR 0075, section 6). `stores` are
+/// its open stores, in the order of `options`.
+///
+/// A store with the row `standby` follows the peer, and so does a server
+/// whose stores are all empty: it copies them. A server with another store
+/// leads. A server has one role, so a standby beside a store that leads is
+/// an error.
+fn leads(options: &ServeOptions, stores: &[Arc<Store>]) -> Result<bool, Error> {
+    let find = |of: fn(&Store) -> bool| {
+        let n = stores.iter().position(|store| of(store))?;
+        Some(options.storages[n].name.as_str())
+    };
+    let standby = find(|store| store.standby().is_some());
+    let leader =
+        find(|store| store.standby().is_none() && store.last_transaction() != zoe_core::Tid::ZERO);
+    match (leader, standby) {
+        (Some(leader), Some(standby)) => Err(Error::Peer(format!(
+            "the store of the storage {standby} is a standby, and the store of the storage \
+             {leader} holds transactions of its own: a server follows its peer with every store, \
+             or with none"
+        ))),
+        (leader, _) => Ok(leader.is_some()),
+    }
+}
+
+/// Follow `peer` with each store of `stores`, one task for each. `tasks`
+/// counts the tasks. The call runs in the context of the runtime.
+fn follow(
+    builder: Builder,
+    peer: &Peer,
+    stores: Vec<Arc<Store>>,
+    health: &Arc<Health>,
+    stopping: &Stopping,
+    tasks: &Arc<Tasks>,
+) -> Result<(), Error> {
+    let runtime: Arc<dyn crate::runtime::Runtime> = Arc::new(Tokio);
+    let threads = NonZeroUsize::new(stores.len() * Standby::THREADS);
+    let pool = Pool::new(threads.unwrap_or(NonZeroUsize::MIN));
+    let builder = Arc::new(builder);
+    let mut opened = Vec::with_capacity(stores.len());
+    for (n, store) in stores.into_iter().enumerate() {
+        match builder.standby(n, store) {
+            Ok(next) => opened.push(next),
+            Err(error) => {
+                // The mirrors that started hold their stores.
+                for opened in opened {
+                    opened.close(&*runtime);
+                }
+                return Err(Error::Runtime(error));
+            }
+        }
+    }
+    health.follows();
+    health.measured(opened.iter().map(Opened::exported).collect());
+    for (n, opened) in opened.into_iter().enumerate() {
+        let storage = builder.options.storages[n].name.clone();
+        let standby = Standby {
+            name: storage.clone(),
+            peer: peer.address.clone(),
+            dial: crate::replication::dial(peer.address.clone(), peer.tls.clone()),
+            open: {
+                let (builder, health) = (Arc::clone(&builder), Arc::clone(health));
+                Arc::new(move |renews| {
+                    let storage = &builder.options.storages[n];
+                    let options = builder.options.store_options(storage);
+                    let store = if renews {
+                        Store::renew_standby(&storage.path, options)
+                    } else {
+                        Store::open_with(&storage.path, options)
+                    };
+                    let store = store.map_err(|error| error.to_string())?;
+                    log_cut(&storage.name, &store);
+                    let opened = builder.standby(n, Arc::new(store));
+                    let opened = opened.map_err(|error| error.to_string())?;
+                    health.measured_again(opened.exported());
+                    Ok(opened)
+                })
+            },
+            runtime: Arc::clone(&runtime),
+            pool: pool.clone(),
+            stopping: stopping.clone(),
+        };
+        let running = tasks.start();
+        tokio::spawn(async move {
+            standby.run(opened).await;
+            drop(running);
+        });
+    }
+    Ok(())
 }
 
 /// The times of a stop that the shutdown timeout bounds. The tests of the
@@ -275,17 +488,18 @@ impl Server {
             .transpose()
             .map_err(Error::Tls)?
             .map(Arc::new);
+        if let Some(tls) = options.peer.as_ref().and_then(|peer| peer.tls.as_ref()) {
+            zoe_client::Tls::load(tls).map_err(|error| Error::Peer(format!("TLS: {error}")))?;
+        }
         // Listen first: a server that cannot listen changes nothing on
         // disk, except a stale socket file that goes. A start that fails
-        // later drops the socket file, which removes it.
-        let (listener, socket_file) = {
-            let _enter = runtime.enter();
-            Listener::bind(&options.listen)
-                .map_err(|error| Error::Listen(options.listen.clone(), error))?
+        // later drops the socket file, which removes it. A server with a
+        // peer opens its stores first: they tell if it is a standby, which
+        // listens on the admin port only.
+        let ports = match options.peer {
+            None => Some(Ports::bind(&runtime, &options)?),
+            Some(_) => None,
         };
-        let address = listener
-            .address()
-            .map_err(|error| Error::Listen(options.listen.clone(), error))?;
         let (stop_signal, stopping) = Stopping::new();
         // The admin port answers from now on, 503 until the stores are
         // open. It is not a task of the stop: it stays open until the
@@ -301,32 +515,6 @@ impl Server {
                     .map_err(|error| Error::AdminListen(admin_listen, error))?;
                 runtime.spawn(admin::serve(listener, Arc::clone(&health)));
                 Some(admin)
-            }
-            None => None,
-        };
-        // The MCP listener binds before the stores open too, so a port that
-        // does not bind creates no store. It accepts after they open.
-        let mcp_listener = match options.mcp_listen {
-            Some(mcp_listen) => {
-                let _enter = runtime.enter();
-                let listener =
-                    bind_tcp(mcp_listen).map_err(|error| Error::McpListen(mcp_listen, error))?;
-                let addr = listener
-                    .local_addr()
-                    .map_err(|error| Error::McpListen(mcp_listen, error))?;
-                Some((listener, addr))
-            }
-            None => None,
-        };
-        // The replication port binds before the stores open and accepts
-        // after, as the MCP listener does.
-        let replication_listener = match options.replication_listen {
-            Some(listen) => {
-                let _enter = runtime.enter();
-                let failed = |error| Error::ReplicationListen(listen, error);
-                let listener = bind_tcp(listen).map_err(failed)?;
-                let addr = listener.local_addr().map_err(failed)?;
-                Some((listener, addr))
             }
             None => None,
         };
@@ -386,91 +574,88 @@ impl Server {
             .collect::<Result<Vec<_>, _>>()?;
         // This thread is not a thread of the runtime. Each store has its
         // own lock manager, and each storage its own invalidations.
-        let mut storages = Vec::with_capacity(options.storages.len());
         let mut stores = Vec::with_capacity(options.storages.len());
-        // A store that does not open stops the catalog mirrors of the
-        // stores that opened before it, so no build keeps their stores.
-        let opened = (|| -> Result<(), Error> {
-            let each = options.storages.iter().zip(embedders).zip(externals);
-            for ((storage, embedder), external) in each {
-                let read_only = options.is_read_only(storage);
-                let store = if read_only {
-                    open_read_only(&storage.name, &storage.path, options.store_options(storage))?
-                } else {
-                    open(&storage.name, &storage.path, options.store_options(storage))?
-                };
-                // The open cut the damaged last entry of the write-ahead log: a
-                // crash stopped its finish, or a damage of the disk destroyed
-                // it after its sync. Its commits are lost (ADR 0056).
-                if let Some((previous, last)) = store.cut_at_open() {
-                    tracing::error!(
-                        storage = storage.name.as_str(),
-                        previous_tid = format_args!("{:016x}", previous.0),
-                        last_tid = format_args!("{:016x}", last.0),
-                        "the open cut the damaged last entry of the write-ahead log: \
-                         the commits after previous_tid up to last_tid are lost"
-                    );
+        for storage in &options.storages {
+            stores.push(open_store(
+                &options,
+                storage,
+                conflict_log.is_some(),
+                &mut open,
+            )?);
+        }
+        let options = Arc::new(options);
+        let builder = Builder {
+            options: Arc::clone(&options),
+            resolution_log,
+            conflict_log,
+            embedders,
+            externals,
+        };
+        let found: Vec<_> = options
+            .storages
+            .iter()
+            .zip(&stores)
+            .map(|(storage, store)| StoreHealth {
+                name: storage.name.clone(),
+                no_stale_locks: store.lock_table_is_empty(),
+            })
+            .collect();
+        let ports = match (&options.peer, ports) {
+            (Some(peer), None) if leads(&options, &stores)? => {
+                tracing::warn!(
+                    peer = peer.address.as_str(),
+                    "the server leads: it does not compare its terms with those of its peer, so \
+                     check that the peer does not lead too"
+                );
+                Ports::bind(&runtime, &options)?
+            }
+            (Some(peer), None) => {
+                tracing::info!(
+                    peer = peer.address.as_str(),
+                    "the server is a standby: it follows its peer, and listens on the admin port \
+                     only"
+                );
+                let tasks = Arc::new(Tasks::default());
+                {
+                    let _enter = runtime.enter();
+                    follow(builder, peer, stores, &health, &stopping, &tasks)?;
                 }
-                // The blob directory gets its layout file before a client of
-                // the shared directory creates the directory of an oid there.
-                if options.shared_blob_dir && !read_only {
-                    store
-                        .blob_temp_dir()
-                        .map_err(|error| Error::Store(storage.path.clone(), error))?;
-                }
-                // A record holds pickles in plain bytes, outside the sealed
-                // frames of an encrypted store (ADR 0068, section 4).
-                if conflict_log.is_some() && store.is_encrypted() {
-                    return Err(Error::SealedConflictLog(storage.name.clone()));
-                }
-                stores.push(StoreHealth {
-                    name: storage.name.clone(),
-                    no_stale_locks: store.lock_table_is_empty(),
+                health.opened(found);
+                return Ok(Self {
+                    runtime: Some(runtime),
+                    storages: None,
+                    address: options.listen.clone(),
+                    peer: Some(peer.address.clone()),
+                    socket_file: None,
+                    admin,
+                    mcp: None,
+                    replication: None,
+                    mcp_server: None,
+                    stop_signal,
+                    scrubber: None,
+                    tasks,
+                    shutdown_timeout: options.shutdown_timeout,
+                    signals,
+                    #[cfg(test)]
+                    stop_times: Arc::default(),
                 });
-                let named = NamedStorage::new(&storage.name, &storage.path, store, options.queues);
-                let mut catalog = options.catalog_config();
-                catalog.vectors = Some(zoe_vectors::index::HolderConfig {
-                    external,
-                    ..storage.vectors.holder()
-                });
-                // The follower of the vectors calls the provider of the
-                // store (ADR 0071, section 6).
-                catalog.follower =
-                    embedder
-                        .as_ref()
-                        .map(|embedder| zoe_vectors::follower::Config {
-                            models: vec![zoe_vectors::follower::Model::of(embedder)],
-                            read_only,
-                            ..zoe_vectors::follower::Config::default()
-                        });
-                let named = named
-                    .read_only(read_only)
-                    .resolution_log(resolution_log.clone())
-                    .conflict_log(conflict_log.clone())
-                    .shared_blob_dir(options.shared_blob_dir)
-                    .timeout(
-                        !options.idle_timeout.is_zero() || !options.transaction_timeout.is_zero(),
-                    )
-                    .transaction_timeout(
-                        (!options.transaction_timeout.is_zero())
-                            .then_some(options.transaction_timeout),
-                    )
-                    .catalog(catalog)
-                    .embedder(embedder);
+            }
+            (_, Some(ports)) => ports,
+            (None, None) => unreachable!("a server without a peer bound its ports"),
+        };
+        let stores = stores.into_iter().enumerate();
+        let storages: Vec<_> = stores
+            .map(|(n, store)| {
+                let named = builder.storage(n, store, false);
                 // The catalog mirrors of a registered catalog build in the
                 // background, so the start does not wait for them.
                 named.start_catalog();
-                storages.push(Arc::new(named));
-            }
-            Ok(())
-        })();
-        if let Err(error) = opened {
-            protocol::stop_catalogs(&storages);
-            return Err(error);
-        }
+                Arc::new(named)
+            })
+            .collect();
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
         health.measured(exported.clone());
-        let (mcp, mcp_server) = match mcp_listener {
+        let (mcp, mcp_server) = match ports.mcp {
             Some((listener, addr)) => {
                 let http = Arc::new(mcp::http(
                     exported.clone(),
@@ -527,7 +712,7 @@ impl Server {
         // it.
         let accepting = tasks.start();
         let accept = accept(
-            listener,
+            ports.listener,
             Arc::clone(&storages),
             options.max_frame_size.get(),
             (!options.idle_timeout.is_zero()).then_some(options.idle_timeout),
@@ -539,7 +724,7 @@ impl Server {
             accept.await;
             drop(accepting);
         });
-        let replication = replication_listener.map(|(listener, addr)| {
+        let replication = ports.replication.map(|(listener, addr)| {
             let accepting = tasks.start();
             let accept = replication::accept(listener, leader, tls, stopping, Arc::clone(&tasks));
             runtime.spawn(async move {
@@ -549,12 +734,13 @@ impl Server {
             addr
         });
         // Each open loaded the last tid of its store.
-        health.opened(stores);
+        health.opened(found);
         Ok(Self {
             runtime: Some(runtime),
             storages: Some(storages),
-            address,
-            socket_file,
+            address: ports.address,
+            peer: None,
+            socket_file: ports.socket_file,
             admin,
             mcp,
             replication,
@@ -585,8 +771,16 @@ impl Server {
         }
     }
 
+    /// The address of the peer that the server follows as a standby (ADR
+    /// 0075), as its options give it. `None` for a server that serves its
+    /// stores. A standby listens on its admin port only.
+    pub fn follows(&self) -> Option<&str> {
+        self.peer.as_deref()
+    }
+
     /// The address that the server listens on: the TCP address with the
-    /// port that it took, or the path of its unix domain socket.
+    /// port that it took, or the path of its unix domain socket. A standby
+    /// does not listen, and gives the address of its options.
     pub fn address(&self) -> &Address {
         &self.address
     }
@@ -760,6 +954,9 @@ fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
     if options.replication_listen.is_some() {
         places += Leader::threads(options.storages.len());
     }
+    if options.peer.is_some() {
+        places += options.storages.len() * Standby::THREADS;
+    }
     let threads = protocol::server_threads(options.pool_threads(), places);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -767,6 +964,57 @@ fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
         .max_blocking_threads(threads)
         .build()
         .map_err(Error::Runtime)
+}
+
+/// Open the store of `storage`, with `open` when it is not read-only, and
+/// check it. `logs_conflicts` tells if the server has a conflict log.
+fn open_store(
+    options: &ServeOptions,
+    storage: &StorageOptions,
+    logs_conflicts: bool,
+    open: &mut impl FnMut(&str, &Path, Options) -> Result<Arc<Store>, Error>,
+) -> Result<Arc<Store>, Error> {
+    let read_only = options.is_read_only(storage);
+    let store = if read_only {
+        open_read_only(&storage.name, &storage.path, options.store_options(storage))?
+    } else {
+        open(&storage.name, &storage.path, options.store_options(storage))?
+    };
+    log_cut(&storage.name, &store);
+    // The blob directory gets its layout file before a client of the shared
+    // directory creates the directory of an oid there.
+    if options.shared_blob_dir && !read_only {
+        store
+            .blob_temp_dir()
+            .map_err(|error| Error::Store(storage.path.clone(), error))?;
+    }
+    // A record holds pickles in plain bytes, outside the sealed frames of an
+    // encrypted store (ADR 0068, section 4).
+    if logs_conflicts && store.is_encrypted() {
+        return Err(Error::SealedConflictLog(storage.name.clone()));
+    }
+    if options.peer.is_some() && store.fork_info().is_some() {
+        return Err(Error::Peer(format!(
+            "the store of the storage {} is a fork, which gives no stream",
+            storage.name
+        )));
+    }
+    Ok(store)
+}
+
+/// Log what the open of `store` cut. The open cut the damaged last entry of
+/// the write-ahead log: a crash stopped its finish, or a damage of the disk
+/// destroyed it after its sync. Its commits are lost (ADR 0056).
+fn log_cut(storage: &str, store: &Store) {
+    if let Some((previous, last)) = store.cut_at_open() {
+        tracing::error!(
+            storage,
+            previous_tid = format_args!("{:016x}", previous.0),
+            last_tid = format_args!("{:016x}", last.0),
+            "the open cut the damaged last entry of the write-ahead log: \
+             the commits after previous_tid up to last_tid are lost"
+        );
+    }
 }
 
 /// Open the store in `path` for writes with `options`. Create a store that

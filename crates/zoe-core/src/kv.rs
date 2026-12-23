@@ -397,6 +397,11 @@ impl Store {
     /// (ADR 0064, sections 3 and 4). It holds the mutex of the outbox that a
     /// subscribe takes, from its first read of the consumers to its commit.
     ///
+    /// The step of a standby drops no consumer: its leader decides that. It
+    /// removes only messages at or before the tid of the consumers that the
+    /// stream gave last (ADR 0075). A consumer of the leader that this store
+    /// does not hold yet can need each later message.
+    ///
     /// A step that follows a write of the derivations commits with a sync
     /// also when it removes nothing, so it makes that write durable (ADR
     /// 0064, section 7). Any other empty step writes nothing.
@@ -418,12 +423,14 @@ impl Store {
         let stepped = (|| {
             let time = self.clock.now();
             // The mutex holds until the commit of the step.
-            let _outbox = outbox.then(|| self.lock_outbox());
-            let (until, stale) = if outbox {
-                let until = self.published();
-                (until, self.stale_consumers(time, until)?)
-            } else {
-                (Tid::ZERO, Vec::new())
+            let guard = outbox.then(|| self.lock_outbox());
+            let (until, stale) = match &guard {
+                Some(consumers) if self.standby().is_some() => (**consumers, Vec::new()),
+                Some(_) => {
+                    let until = self.published();
+                    (until, self.stale_consumers(time, until)?)
+                }
+                None => (Tid::ZERO, Vec::new()),
             };
             let mut write = self.backend.begin_write()?;
             let mut swept = if expiries {
@@ -440,7 +447,9 @@ impl Store {
                 return Ok(swept);
             }
             write.commit()?;
-            if !swept.dropped.is_empty() {
+            // A standby removes the same messages when it gets the consumers
+            // again, also those of a topic without a consumer.
+            if swept.messages > 0 || !swept.dropped.is_empty() {
                 self.note_consumers();
             }
             Ok(swept)

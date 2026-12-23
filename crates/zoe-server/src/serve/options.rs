@@ -14,6 +14,7 @@ use super::Error;
 use crate::defaults;
 use crate::protocol::catalog::CatalogConfig;
 use crate::protocol::{self, Pool, Queues};
+use crate::replication::Peer;
 use crate::settings::StoreSettings;
 use crate::tls::TlsOptions;
 
@@ -186,6 +187,7 @@ pub struct ServeOptions {
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
     pub(super) replication_listen: Option<SocketAddr>,
+    pub(super) peer: Option<Peer>,
     pub(super) mcp_principal: Option<zoe_mcp::Principal>,
     pub(super) mcp_answers_memory: usize,
     pub(super) feed_connections: NonZeroUsize,
@@ -232,6 +234,7 @@ impl ServeOptions {
             admin_listen: None,
             mcp_listen: None,
             replication_listen: None,
+            peer: None,
             mcp_principal: None,
             mcp_answers_memory: defaults::MCP_ANSWERS_MEMORY,
             feed_connections: defaults::FEED_CONNECTIONS,
@@ -300,6 +303,35 @@ impl ServeOptions {
     #[must_use]
     pub fn replication_listen(mut self, addr: SocketAddr) -> Self {
         self.replication_listen = Some(addr);
+        self
+    }
+
+    /// Make the server one of a pair (ADR 0075), whose other server has its
+    /// replication port on `address`, as `HOST:PORT`. The server resolves
+    /// the host at each connection. Without this call, the server has no
+    /// peer.
+    ///
+    /// A server whose stores are empty, or are the stores of a standby,
+    /// follows its peer and keeps its ZEO port closed. Another server leads.
+    /// `Server::start` fails with `Error::Peer` for a shared blob directory,
+    /// a read-only storage and a fork.
+    #[must_use]
+    pub fn peer(mut self, address: impl Into<String>) -> Self {
+        self.peer = Some(Peer {
+            address: address.into(),
+            tls: None,
+        });
+        self
+    }
+
+    /// Speak TLS on the connection to the peer. The certificate of the peer
+    /// must be valid for the host of its address. It has no use without
+    /// [`ServeOptions::peer`], which comes first.
+    #[must_use]
+    pub fn peer_tls(mut self, tls: zoe_client::TlsOptions) -> Self {
+        if let Some(peer) = &mut self.peer {
+            peer.tls = Some(tls);
+        }
         self
     }
 
@@ -614,6 +646,7 @@ impl ServeOptions {
         options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
+        options.open_standby = self.peer.is_some();
         options
     }
 
@@ -641,6 +674,23 @@ impl ServeOptions {
                     storage.name
                 )));
             }
+        }
+        if self.peer.is_none() {
+            return Ok(());
+        }
+        // ADR 0075, section 10. A fork shows only when its store is open.
+        if self.shared_blob_dir {
+            return Err(Error::Peer(
+                "a server with a peer has no shared blob directory (--shared-blob-dir): the \
+                 clients would mount the directory of one server"
+                    .to_owned(),
+            ));
+        }
+        if let Some(storage) = self.storages.iter().find(|s| self.is_read_only(s)) {
+            return Err(Error::Peer(format!(
+                "the storage {} is read-only: a standby writes what its leader sends",
+                storage.name
+            )));
         }
         Ok(())
     }

@@ -195,6 +195,39 @@ zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
 
 The mode does not survive a restart: a server that starts serves every storage. A SIGTERM during a drain stops the server as usual. [The zoe command](../reference/cli.md#zoe-admin) gives the options.
 
+## A standby
+
+A second server can follow the first one and keep a second copy of its stores. The first server is the leader: it serves the clients. The second one is its standby.
+
+**What is not built yet.** The leader does not wait for the standby, so a loss of the leader can lose its last commits. No command turns the standby into a leader, and its store does not open for writes without `--peer`. So keep your [backups](backup-restore.md).
+
+Give each server a replication port, and the address of the replication port of the other one. Start the server that holds the stores first:
+
+```sh
+zoe serve --path var/zoe --listen 192.0.2.10:8100 --admin-listen 127.0.0.1:8101 \
+  --replication-listen 192.0.2.10:8102 --peer 192.0.2.11:8102 \
+  --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem --peer-tls-ca server-ca.pem
+```
+
+Start the standby on the other host with an empty store and the same options, with the addresses changed. It writes:
+
+```text
+admin 127.0.0.1:8101
+standby 192.0.2.10:8102
+```
+
+- **The role comes from the stores.** A server whose stores are empty, or are the stores of a standby, follows its peer. Another server leads. It does not ask its peer first, so never start two servers with `--peer` on two copies of one store: both would lead. Two servers whose stores are all empty wait for each other: start the first one once without `--peer`, and commit.
+- **The storages.** Each storage of the standby follows the storage of the same name. A server has one role for all of them.
+- **The ports.** The standby opens its admin port only. `/healthz` gives 200, and `/readyz` gives 503, both with the line `1: standby`. Use `/healthz` for a liveness probe. The feed and the admin calls give 503 with the code `standby`.
+- **The certificate.** With `--tls-cert`, the standby shows its own certificate to its leader. So the CA of `--tls-client-ca` or of `--tls-read-only-client-ca` must sign it too.
+- **A pack** of the leader runs on the standby after it, with the option `--pack-gc` of the leader. Give both servers the same options. A server that was away during a pack asks its own `--pack-gc`.
+- **A standby that was away** follows from its last transaction. When a pack of the leader removed what it misses, it drops its store and copies the store of the leader again. The log says so at WARN. The copy needs the time and the network of the whole store.
+- **Its work.** The standby keeps its own catalog mirrors, text indexes and vector indexes, so it needs the memory of the leader. It removes the expired keys and the read messages itself, so its clock must be right. It embeds nothing: the vectors come from the leader. With Qdrant, give each server its own `--qdrant-prefix`, or both write the same collections.
+- **Encryption.** Each store has its own key, and an encrypted leader needs TLS on the port. When only the standby is encrypted, it holds no vectors.
+- A fork, `--read-only` and `--shared-blob-dir` do not go with `--peer`.
+
+[Monitoring](monitoring.md#the-lag-of-a-standby) gives the metrics of the lag.
+
 ## Stop
 
 SIGTERM and SIGINT stop the server. At a stop, the server:

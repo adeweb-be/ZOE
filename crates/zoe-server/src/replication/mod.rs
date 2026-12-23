@@ -2,13 +2,28 @@
 //! server gives its stores there as streams.
 //!
 //! `leader` serves the port. `message` holds the messages of the stream.
-//! `reader` reads a stream, and `backup` writes it into a dump, for
-//! `zoe backup --server`.
+//! `reader` reads a stream. `backup` writes it into a dump, for
+//! `zoe backup --server`, and `standby` into the store of a server that
+//! follows its peer. `lag` holds the metrics of the replication.
 
 mod backup;
+mod lag;
 mod leader;
 mod message;
 mod reader;
+mod standby;
 
 pub(crate) use backup::{Settings, backup};
+pub(crate) use lag::{Lag, render};
 pub(crate) use leader::{Leader, STREAMS, serve};
+pub(crate) use standby::{Opened, Standby, dial};
+
+/// The other server of a pair.
+#[derive(Clone, Debug)]
+pub(crate) struct Peer {
+    /// The address of its replication port, as `HOST:PORT`.
+    pub(crate) address: String,
+    /// The TLS of the connection. The certificate of the peer must be valid
+    /// for the host of `address`.
+    pub(crate) tls: Option<zoe_client::TlsOptions>,
+}

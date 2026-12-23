@@ -21,13 +21,18 @@
 //!    state is only what those commits wrote, as the notes tell
 //!    (`notes`), or the whole state when notes are lost.
 //!
+//! A standby applies the stream (`apply`).
+//!
 //! The caller lets no pack run while `Stream::is_live` is false: a pack
 //! removes records that the stream did not give yet. The live part needs
 //! no such care.
 //!
 //! The stream gives content, never a stored frame, so a reader can hold
-//! another key. It gives no removal of a pack or of a sweep.
+//! another key. It gives no removal of a pack or of a sweep. After a sweep
+//! step that removed messages, it gives the consumers again. Their tid
+//! tells a standby which messages it can remove.
 
+mod apply;
 mod notes;
 mod state;
 
@@ -44,6 +49,7 @@ use crate::store::Store;
 use crate::text::TextDelta;
 use crate::types::{Oid, Tid};
 
+pub use apply::{Apply, Packs};
 pub(crate) use notes::{Derived, Note, Notes, Touched};
 use notes::{Reader, Wake};
 use state::{Section, State};
@@ -243,7 +249,8 @@ pub enum RowsOf {
     Vectors,
     /// The derivations.
     Derivations,
-    /// The pack watermark. This row ends a state.
+    /// The pack watermark. This row ends a state. Rows without an item
+    /// start a catch-up in the live part (`Stream::announce`).
     Watermark,
 }
 
@@ -257,7 +264,8 @@ pub struct Rows {
     /// True when the rows replace every row of `of`, or of the namespace
     /// `name`. The next `Rows` of the same `of` and `name` add to them.
     pub replace: bool,
-    /// The tid that the rows are as of.
+    /// The tid that the rows are as of. The rows `Consumers` come whole, and
+    /// hold each subscription with a position before this tid.
     pub tid: Tid,
     /// The rows.
     pub items: Vec<Item>,
@@ -338,7 +346,9 @@ struct Pending {
     consumers: bool,
     /// True when notes are lost. The whole state then follows.
     lost: bool,
-    packed: VecDeque<(Tid, bool)>,
+    /// The packs that ended: the tid, true for a pack that collected
+    /// garbage, and the last tid of the store at the end of the pack.
+    packed: VecDeque<(Tid, bool, Tid)>,
     /// The derived rows of the last commit that came from the tables.
     own: VecDeque<Derived>,
     /// The derived rows that the notes name.
@@ -353,6 +363,8 @@ pub struct Stream {
     position: Tid,
     part: Part,
     pending: Pending,
+    /// True to give the start of a catch-up in the live part.
+    announces: bool,
 }
 
 impl Stream {
@@ -365,6 +377,15 @@ impl Stream {
     /// new commits follow. While it is false, no pack may run.
     pub fn is_live(&self) -> bool {
         matches!(self.part, Part::Live)
+    }
+
+    /// Give rows `Watermark` without an item each time that the live part
+    /// goes back to the tables, before the transactions that come from
+    /// there. These transactions are not whole before the end of the state
+    /// that follows them, and a standby must know it before it confirms
+    /// them.
+    pub fn announce(&mut self) {
+        self.announces = true;
     }
 
     /// Tell if the stream gives a state now. It then holds a snapshot of
@@ -391,7 +412,9 @@ impl Stream {
                     self.pending.touched.insert(tid, touched);
                 }
                 Note::Consumers => self.pending.consumers = true,
-                Note::Packed { tid, garbage } => self.pending.packed.push_back((tid, garbage)),
+                Note::Packed { tid, garbage, last } => {
+                    self.pending.packed.push_back((tid, garbage, last));
+                }
             }
         }
     }
@@ -429,6 +452,11 @@ impl Out {
         self.size >= self.most
     }
 
+    fn rows(&mut self, rows: Rows) {
+        let size = rows.items.iter().map(Item::size).sum();
+        self.push(size, Streamed::Rows(rows));
+    }
+
     /// Give the derived row `item` of `of`, at `tid`.
     fn derived(&mut self, of: RowsOf, tid: Tid, item: Item) {
         let rows = Rows {
@@ -461,6 +489,7 @@ impl Store {
             position: after,
             part: Part::Tables(Box::new(Tables::new(after, true))),
             pending: Pending::default(),
+            announces: false,
         })
     }
 
@@ -580,7 +609,11 @@ impl Store {
             stream.take_notes();
             whole |= std::mem::take(&mut stream.pending.lost);
             self.fold()?;
-            let tables = self.backend.frozen()?;
+            let (tables, published) = {
+                let _outbox = self.lock_outbox();
+                let published = self.published();
+                (self.backend.frozen()?, published)
+            };
             // A batch notes its state under the sequencer after its write.
             // So the notes hold each commit of the snapshot from here.
             drop(self.lock_sequencer());
@@ -600,7 +633,7 @@ impl Store {
             } else {
                 Section::touched(written.into_values(), from)
             };
-            return Ok(State::new(tables, sections));
+            return Ok(State::new(tables, published, sections));
         }
     }
 
@@ -710,6 +743,16 @@ impl Store {
                 .logged_commits(stream.position, last, out.most as u64)?
         };
         let Some(commits) = commits else {
+            if stream.announces {
+                let start = Rows {
+                    of: RowsOf::Watermark,
+                    name: None,
+                    replace: false,
+                    tid: stream.position,
+                    items: Vec::new(),
+                };
+                out.push(ITEM_FIXED, Streamed::Rows(start));
+            }
             stream.part = Part::Tables(Box::new(Tables::new(stream.position, false)));
             return Ok(());
         };
@@ -720,15 +763,16 @@ impl Store {
         stream.pending.touched.retain(|&tid, _| tid > given);
         if stream.pending.consumers {
             stream.pending.consumers = false;
-            let rows = state::consumers(&**self.backend, stream.position)?;
-            out.push(
-                rows.items.iter().map(Item::size).sum(),
-                Streamed::Rows(rows),
-            );
+            let _outbox = self.lock_outbox();
+            let most = stream.position.min(self.published());
+            out.rows(state::consumers(&**self.backend, most)?);
         }
         let position = stream.position;
-        while let Some(&(tid, garbage)) = stream.pending.packed.front()
-            && tid <= position
+        // A commit during the pack can link an object that nothing linked at
+        // its tid, and the pack then keeps the object. A reader that packs
+        // needs each of these commits first.
+        while let Some(&(tid, garbage, last)) = stream.pending.packed.front()
+            && last <= position
         {
             stream.pending.packed.pop_front();
             out.push(ITEM_FIXED, Streamed::Packed { tid, garbage });

@@ -65,8 +65,8 @@ pub(crate) enum Note {
     Commit(Tid, Touched),
     /// A consumer of the outbox or of the feed changed.
     Consumers,
-    /// A pack ended.
-    Packed { tid: Tid, garbage: bool },
+    /// A pack at `tid` ended, when the last tid of the store was `last`.
+    Packed { tid: Tid, garbage: bool, last: Tid },
 }
 
 /// The key of derived rows: a stream reads the rows when it gives them.
