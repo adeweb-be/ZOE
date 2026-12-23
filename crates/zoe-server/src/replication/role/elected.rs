@@ -10,8 +10,9 @@
 //! - **Follow** (`elected`): the server takes an expired Lease that names it
 //!   as in sync, when it lost its leader too.
 //! - **Lead** (`leads_by_lease`): the orders take the place of
-//!   `Leading::drive`. So a leader goes alone only after the Lease says that
-//!   no standby is in sync.
+//!   `Leading::drive`. So a store gets the row `solo` only after the Lease
+//!   says that no standby is in sync, and the Lease names the standby only
+//!   after the row is gone.
 //!
 //! **The way to the lead** has one order. The port says `Doing::Takes`, then
 //! the server asks its peer, then it writes the Lease, and only then it opens
@@ -25,7 +26,9 @@
 //! **A leader that lost the Lease and its standby** closes the ports of its
 //! clients. Its stores stay open, and its replication port too, so its
 //! standby can come back. It asks its peer each `ASK`, because the peer can
-//! lead by now, and nothing else tells it.
+//! lead by now, and nothing else tells it. It also asks when a connection of
+//! its standby is there: a proxy can keep the connection of a server that is
+//! gone.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -358,6 +361,7 @@ impl Role {
                     standby: confirms.then(|| peer.clone()),
                     near: leading.whole(),
                     waited,
+                    silent: leading.silent(),
                     solo: match solo {
                         Solo::No => election::Solo::No,
                         Solo::Row => election::Solo::Row,
@@ -377,15 +381,7 @@ impl Role {
                 () = self.runtime.sleep(LOOK) => None,
             };
             let done = match order {
-                Some(Order::StepDown { keep_solo }) => {
-                    if !keep_solo
-                        && leading.solo() == Solo::Row
-                        && let Err(error) = leading.remove_solo().await
-                    {
-                        tracing::error!("the row solo stays in a store: {error}");
-                    }
-                    return Leaves::Replaced(election.term());
-                }
+                Some(Order::StepDown) => return Leaves::Replaced(election.term()),
                 Some(Order::WriteSolo) => leading.write_solo().await,
                 Some(Order::GoAlone) => {
                     let done = leading.go_alone().await;
@@ -402,8 +398,7 @@ impl Role {
                     let done = leading.remove_solo().await;
                     if done.is_ok() {
                         tracing::info!(
-                            "the standby is in sync, and the Lease names it: each commit waits \
-                             for its confirmation"
+                            "the standby is in sync: each commit waits for its confirmation"
                         );
                     }
                     done
@@ -432,7 +427,7 @@ impl Role {
             }
             // Without the Lease, only the peer can tell that it leads.
             let now = self.runtime.now();
-            if serving.is_none() && !leading.connected() && now.saturating_sub(asked) >= ASK {
+            if serving.is_none() && now.saturating_sub(asked) >= ASK {
                 let closed = || facts(false);
                 let higher = tokio::select! {
                     biased;

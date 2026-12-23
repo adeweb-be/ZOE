@@ -1300,7 +1300,7 @@ impl Role {
             };
             if matches!(given, Err(Kept::Leads(_))) {
                 for storage in storages {
-                    storage.maintenance().cancel();
+                    storage.maintenance().keep();
                 }
                 leading.gives(false);
                 self.port.does(Doing::Leads(Arc::clone(leader)));
@@ -1334,7 +1334,7 @@ impl Role {
     async fn quiet(&self, storages: &[Arc<NamedStorage>], timeout: Duration) -> Result<(), String> {
         let now = self.runtime.now();
         // All enter at once, so one deadline holds for all of them.
-        let enter = |storage: &Arc<NamedStorage>| storage.maintenance().enter(now, timeout);
+        let enter = |storage: &Arc<NamedStorage>| storage.maintenance().give(now, timeout);
         let drains: Vec<_> = storages.iter().map(enter).collect();
         // `stopping` below tells the stop.
         let (_never, mut never) = watch::channel(false);

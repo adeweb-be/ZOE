@@ -124,10 +124,12 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - `rules.rs` does no I/O and reads no clock. Never compare a time of the Lease with a clock: the clocks of two hosts can differ. A Lease is expired when it did not change for its duration.
 - A leader starts to publish alone only when the Lease names it and no standby. Otherwise a standby can take its place, and commits that a client saw are lost. A leader that is alone stays so while the API server is away and when the Lease is deleted.
+- A store has the row `solo` only while the Lease names no standby. So `WriteSolo` comes after the write of the Lease without a standby, and `RemoveSolo` before the write that names it. With another order, a leader that dies between the two has a row for commits that no client saw, and its store stops for a person.
 - A write of the Lease sends back the whole object of the last read, with its `resourceVersion` and its `uid`. Without the `uid`, a late write brings a deleted Lease back.
 - After the request left, a failure of a write is `Failure::Unknown`, never `NotDone`: the write can still land, and `rules.rs` waits for that.
 - The way to the lead has one order: `Doing::Takes`, the last question to the peer, the write of the Lease, the open of the stores. A server that does not get the Lease leaves `Doing::Takes` within seconds: its peer gets no state from it meanwhile, and waits.
 - With an election, only the orders of `rules.rs` call the steps of `Leading` to solo and back. `Leading::drive` does not run: it goes alone without the Lease.
+- A standby that owes an answer (`Leading::silent`) counts only in `rules.rs`, and only while the leader does not have the Lease. In `drive`, it would put an idle server of a host alone.
 - A wait of `role/elected.rs` that can take longer than a second runs inside `Election::during`, which renews the Lease. Without it, the standby takes the Lease of a leader that opens a large store.
 - A leader that closes its clients keeps its stores and its replication port open: its standby must be able to come back. So it calls `Serving::close`, not `stop`, which ends the followers of the vectors for good.
 
@@ -221,6 +223,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - Send the rows `consumers` in one message (`message::rows`). The apply refuses a part of them.
 - `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
 - Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
+- A `beat` goes through the queue of the apply and gets its `confirm` there. A confirmation from the read of the stream would say that messages are durable that still wait.
 - Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
 - The ports for clients listen only while the server leads. A standby that opens its ZEO port gives old data as current.
 - A store that a failed apply halted opens again before the next stream. A halted store follows nothing.

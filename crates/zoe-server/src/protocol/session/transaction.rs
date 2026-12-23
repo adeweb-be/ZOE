@@ -555,6 +555,14 @@ impl Transaction {
         {
             return Err(Fault::transaction("transaction status is not supported"));
         }
+        // The new watermark waits for the confirmation of the commit, and
+        // the stream does not carry it.
+        if copies_packed(args) && self.session.storage.confirmations().is_some() {
+            return Err(Fault::storage(
+                "a server with a peer takes no copy of a packed storage: copy it before the \
+                 server gets its peer",
+            ));
+        }
         let user = text_bytes(&args.values[1])?;
         let description = text_bytes(&args.values[2])?;
         let ext = extension::pickle(&args.values[3]).map_err(Fault::type_error)?;
