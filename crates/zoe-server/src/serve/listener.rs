@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream};
+use zoe_client::liveness;
 
 use super::Address;
 use super::failures::AcceptFailures;
@@ -58,11 +59,15 @@ impl Listener {
         }
     }
 
-    /// Accept the next connection.
+    /// Accept the next connection. A TCP connection has keepalive, so it
+    /// ends when the host of its client dies.
     async fn accept(&self) -> io::Result<Accepted> {
         match self {
             Self::Tcp(listener) => {
                 let (stream, peer) = listener.accept().await?;
+                // They fail only when the client is gone already.
+                let _ = stream.set_nodelay(true);
+                let _ = liveness::keep_alive(&stream);
                 Ok(Accepted::Tcp(stream, peer))
             }
             Self::Unix(listener, path) => {
@@ -221,44 +226,37 @@ pub(super) async fn accept(
                 );
                 spawn_counted(&tasks, stopping, connection);
             }
-            Accepted::Tcp(stream, peer) => {
-                let _ = stream.set_nodelay(true);
-                match &tls {
-                    Some(tls) => {
-                        let socket = stream.as_raw_fd();
-                        let connection = Connection::tokio(
-                            peer.to_string(),
-                            socket,
-                            max_frame_size,
-                            idle_timeout,
-                        );
-                        spawn_counted(
-                            &tasks,
-                            stopping.clone(),
-                            serve_tls(
-                                stream,
-                                Arc::clone(tls),
-                                connection,
-                                newcomer,
-                                storages,
-                                stopping,
-                            ),
-                        );
-                    }
-                    None => spawn_counted(
+            Accepted::Tcp(stream, peer) => match &tls {
+                Some(tls) => {
+                    let socket = stream.as_raw_fd();
+                    let connection =
+                        Connection::tokio(peer.to_string(), socket, max_frame_size, idle_timeout);
+                    spawn_counted(
                         &tasks,
                         stopping.clone(),
-                        protocol::serve_connection(
+                        serve_tls(
                             stream,
-                            storages,
-                            max_frame_size,
-                            idle_timeout,
+                            Arc::clone(tls),
+                            connection,
                             newcomer,
+                            storages,
                             stopping,
                         ),
-                    ),
+                    );
                 }
-            }
+                None => spawn_counted(
+                    &tasks,
+                    stopping.clone(),
+                    protocol::serve_connection(
+                        stream,
+                        storages,
+                        max_frame_size,
+                        idle_timeout,
+                        newcomer,
+                        stopping,
+                    ),
+                ),
+            },
         }
     }
 }
@@ -297,8 +295,9 @@ async fn serve_tls(
     mut stopping: Stopping,
 ) {
     let peer = connection.peer.as_str();
+    let (reader, writer) = liveness::split(stream);
     // The count is under TLS: it holds the bytes that the socket takes.
-    let stream = Counted::new(stream);
+    let stream = Counted::new(tokio::io::join(reader, writer));
     let taken = stream.taken();
     let handshake = tokio::select! {
         biased;
@@ -369,5 +368,31 @@ impl Drop for Running {
         if *running == 0 {
             self.0.ended.notify_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use socket2::SockRef;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_accepted_connection_has_keepalive() {
+        let listener = Listener::Tcp(bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap());
+        let Address::Tcp(addr) = listener.address().unwrap() else {
+            panic!("not a TCP address");
+        };
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let Accepted::Tcp(stream, _) = listener.accept().await.unwrap() else {
+            panic!("not a TCP connection");
+        };
+        let socket = SockRef::from(&stream);
+        assert!(socket.tcp_nodelay().unwrap());
+        assert!(socket.keepalive().unwrap());
+        // The time of a dead client, from the options of the system.
+        let probes =
+            socket.tcp_keepalive_interval().unwrap() * socket.tcp_keepalive_retries().unwrap();
+        assert!(socket.tcp_keepalive_time().unwrap() + probes < liveness::BOUND);
     }
 }
