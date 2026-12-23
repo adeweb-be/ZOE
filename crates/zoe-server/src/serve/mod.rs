@@ -567,6 +567,10 @@ impl Server {
                     protocol::stop_catalogs(&storages);
                 }
                 server.clients = Some(clients?);
+                // The port answers `busy` for a store that it does not know.
+                for (n, storage) in storages.iter().enumerate() {
+                    port.opened(n, storage.store());
+                }
                 port.does(Doing::Leads(Arc::new(Leader::new(
                     &storages,
                     port_stopping,
