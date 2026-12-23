@@ -6,7 +6,8 @@
 //!   commit of the live part, and after commits that the leader reads from
 //!   its tables. So do two stores with other keys.
 //! - A pack of the leader and a pack of the standby at the same tid leave
-//!   the same rows, also when the standby was away during the pack.
+//!   the same rows. When the standby was away during the pack, they can
+//!   leave other rows at or before that tid, until the next pack.
 //! - Each state that a crash of the standby leaves, in a copy, in a
 //!   catch-up, in the live part and in a pack, opens as a standby that goes
 //!   on, and never as a store that serves. It then follows the leader to
@@ -358,15 +359,46 @@ fn a_pack_leaves_the_same_rows_on_both_stores() {
     leader.pack(leader.last_transaction()).unwrap();
     write_everything(&leader);
     let standby = open_standby(vfs);
-    Link::open(&leader, &standby).drain(&leader, &standby);
-    assert_same(&leader, &standby, true, "a pack while the standby was away");
+    let mut link = Link::open(&leader, &standby);
+    link.drain(&leader, &standby);
+    // The standby packs after the later commits, so its pack sees more than
+    // the one of the leader: a commit that writes a collected object again,
+    // and a consumer that passed more rows. The next pack removes the rest.
+    let watermark = leader.pack_watermark().unwrap();
+    assert_eq!(standby.pack_watermark().unwrap(), watermark);
+    let found = testing::differences(&contents(&leader).unwrap(), &contents(&standby).unwrap());
+    assert_none(
+        found,
+        |difference| !left_by_a_pack(difference, watermark),
+        "a pack while the standby was away",
+    );
     // A copy of a packed store has nothing to pack.
     let copy = open_standby(MemVfs::new());
-    let mut link = Link::open(&leader, &copy);
-    while let Some(packs) = link.step(&leader, &copy) {
+    let mut copying = Link::open(&leader, &copy);
+    while let Some(packs) = copying.step(&leader, &copy) {
         assert!(packs.is_empty(), "{packs:?}");
     }
     assert_same(&leader, &copy, true, "a copy of a packed store");
+    leader.pack(leader.last_transaction()).unwrap();
+    link.drain(&leader, &standby);
+    assert_same(&leader, &standby, true, "the pack after it");
+}
+
+/// Tell if `difference`, between a leader and its standby, is a row that one
+/// of their packs at `watermark` left and the other one removed: a revision
+/// at or before `watermark` that only the standby holds, or a transaction
+/// row there.
+fn left_by_a_pack(difference: &Difference, watermark: Tid) -> bool {
+    let key = &difference.key;
+    // The key of a record ends with its tid, and the two others start with
+    // it.
+    let (tid, allowed) = match difference.of {
+        "records" => (&key[8..], difference.first.is_none()),
+        "index keys" => (&key[..8], difference.first.is_none()),
+        "txns" => (&key[..], true),
+        _ => return false,
+    };
+    allowed && Tid(u64::from_be_bytes(tid.try_into().unwrap())) <= watermark
 }
 
 /// A pack without garbage collection keeps the garbage on both stores.
