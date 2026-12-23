@@ -226,20 +226,25 @@ impl Core {
     /// Insert the commits `commits` of `entry`, an entry of the log that is
     /// durable, into the table and the backlog, and count `new_oids` new
     /// oids and the rows that the commits become. Then store the published
-    /// tid.
-    fn publish(&self, entry: LogEntry, commits: &[wal::Commit], new_oids: u64) {
-        let Some(last) = commits.last().map(|commit| commit.tid) else {
-            return;
-        };
+    /// tid. Return the bytes of the backlog before the insert and after it.
+    fn publish(&self, entry: LogEntry, commits: &[wal::Commit], new_oids: u64) -> (u64, u64) {
         let now = self.clock.monotonic();
+        let (before, after);
         {
             let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+            // The fold empties the backlog under this lock. So a fold that
+            // saw an empty backlog gives 0 here, and the caller wakes it.
+            before = self.backlog_bytes();
             let frames = self.redb.frames();
             let rows = table.publish(Arc::new(entry), commits, now, &self.counters, frames);
             self.redb.add_objects(new_oids);
             self.redb.add_logged(rows);
+            after = self.backlog_bytes();
         }
-        self.published.fetch_max(last.0, Ordering::AcqRel);
+        if let Some(last) = commits.last() {
+            self.published.fetch_max(last.tid.0, Ordering::AcqRel);
+        }
+        (before, after)
     }
 }
 
@@ -738,9 +743,7 @@ impl WriteTxn for LogWrite<'_> {
             ops,
             commits,
         } = entry;
-        let before = core.backlog_bytes();
-        core.publish(LogEntry { bytes, ops }, &commits, self.new_oids);
-        let after = core.backlog_bytes();
+        let (before, after) = core.publish(LogEntry { bytes, ops }, &commits, self.new_oids);
         let fold_bytes = core.settings.fold_bytes;
         // A fold that saw an empty backlog waits with no limit. The first
         // commit gives it an age to wait for, so the leader wakes it.
