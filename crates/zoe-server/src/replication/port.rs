@@ -316,6 +316,16 @@ impl Port {
         }
     }
 
+    /// Return the pack of the leader that the open store number `n` did not
+    /// end (`Store::missed_pack`).
+    pub(super) fn missed_pack(&self, n: usize) -> Option<Tid> {
+        let store = match &lock(&self.storages)[n].seen {
+            Seen::Open(store) => store.upgrade(),
+            Seen::Unknown | Seen::Closed(_) => None,
+        };
+        store?.missed_pack()
+    }
+
     /// Return the state of the store number `n`, or `None` when no store
     /// exists. A store that opens or closes has none yet: that is an error,
     /// because the answer would say that the store is empty. The call can

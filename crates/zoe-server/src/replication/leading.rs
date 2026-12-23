@@ -38,8 +38,8 @@
 //! **The lead goes to the standby** (section 6). The standby asks for the
 //! lead on the connection of each storage. The role of the server first ends
 //! the work of its clients. Then `give_away` checks that the standby holds
-//! each commit, and writes the row `standby` into each store, in one piece of
-//! work on the thread of the steps. So no step puts the server alone between
+//! each commit and that each pack ended, and writes the row `standby` into
+//! each store, in one piece of work on the thread of the steps. So no step puts the server alone between
 //! the check and the row. After the row, no step can: a standby takes no row
 //! `solo`. The answer (`Word`) goes to the standby after that.
 //!
@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
-use zoe_core::{Standby as Row, Store, Tid, ZoeError};
+use zoe_core::{OpenPack, Standby as Row, Store, Tid, ZoeError};
 
 use crate::protocol::invalidation::Invalidations;
 use crate::protocol::metrics::Metrics;
@@ -103,6 +103,19 @@ pub(crate) enum Kept {
     /// A store did not take the row `standby`, and another one can hold it.
     /// So the server leads no more.
     Halted(String),
+}
+
+/// Return why a pack of `store` keeps the lead at this server, or `None`. The
+/// standby hears of a pack at its end only, so it would lead with a lower
+/// pack watermark, and this server would take a new copy.
+pub(super) fn open_pack(store: &Store) -> Option<String> {
+    Some(match store.open_pack()? {
+        OpenPack::Runs => "a pack runs: run the command again after its end".to_owned(),
+        OpenPack::Stopped(tid) => format!(
+            "the pack at {} did not end: pack the storage again, then run the command again",
+            tid.repr()
+        ),
+    })
 }
 
 /// A message that waits for its confirmation.
@@ -741,7 +754,8 @@ impl Leading {
     }
 
     /// Write the row `standby` into each store, when the standby holds each
-    /// commit of each storage, and return the last tid of each store. The
+    /// commit of each storage and each pack of the server ended, and return the
+    /// last tid of each store. The
     /// caller ended the work of the clients, so no commit comes meanwhile.
     pub(crate) async fn give_away(&self) -> Result<Vec<Tid>, Kept> {
         let storages = self.storages.clone();
@@ -753,6 +767,10 @@ impl Leading {
                 let store = store.ok_or_else(|| Kept::Halted(failed("the store closed")))?;
                 if let Some(why) = storage.lacks(&store) {
                     return Err(Kept::Leads(failed(why)));
+                }
+                // The end of the clients can have stopped a pack.
+                if let Some(why) = open_pack(&store) {
+                    return Err(Kept::Leads(failed(&why)));
                 }
                 stores.push((storage.name.clone(), store));
             }
@@ -941,7 +959,7 @@ mod tests {
 
     use zoe_core::testing::{commit, new_oid};
     use zoe_core::vfs::{CrashImage, MemVfs};
-    use zoe_core::{Options, SystemClock, WriteLog};
+    use zoe_core::{Oid, Options, SystemClock, WriteLog};
 
     use super::*;
     use crate::protocol::Queues;
@@ -1159,6 +1177,36 @@ mod tests {
         leading.step().await.unwrap();
         assert_eq!(leading.solo(), Solo::No);
         assert_eq!((stores[0].solo(), stores[1].solo()), (None, None));
+    }
+
+    /// The end of the work of the clients can stop a pack after the first
+    /// look of the server.
+    #[tokio::test]
+    async fn a_server_gives_the_lead_away_only_after_the_end_of_its_packs() {
+        let clock = Clock::new();
+        let stores = [open(&MemVfs::new()), open(&MemVfs::new())];
+        let ends = stores.each_ref().map(|store| {
+            let root = Oid(0);
+            let first = commit(store, root, Tid::ZERO, b"one");
+            let last = commit(store, root, first, b"two");
+            store.confirm(last);
+            last
+        });
+        let (leading, sides) = lead(&stores, &clock);
+        let _wires = [0, 1].map(|n| Wire::whole(&sides[n], ends[n]));
+        // The pack without garbage collection needs no root object.
+        let stopped = stores[1].pack_as(ends[1], false, || true);
+        assert!(matches!(stopped, Err(ZoeError::Closed)), "{stopped:?}");
+        let Err(Kept::Leads(reason)) = leading.give_away().await else {
+            panic!("the server gives the lead away with an open pack");
+        };
+        assert!(reason.contains("did not end"), "{reason}");
+        assert!(stores.iter().all(|store| store.standby().is_none()));
+
+        stores[1].pack_as(ends[1], false, || false).unwrap();
+        assert_eq!(leading.give_away().await, Ok(ends.to_vec()));
+        let rows = stores.each_ref().map(|store| store.standby());
+        assert_eq!(rows, [Some(Row::Complete); 2]);
     }
 
     #[tokio::test]
