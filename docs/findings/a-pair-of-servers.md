@@ -69,4 +69,5 @@ The native client and `zoe serve` end a connection whose peer went silent: TCP k
 
 - No run used two hosts, two disks or a real network. `kind` runs its nodes as containers of one machine, so a "lost node" is a container that stops.
 - The stores were small. A large store takes longer to open and to copy.
+- The clients on the cluster were native ones. The stock client has numbers from two servers on a host only. When a host is gone, it needs the settings of the operating system to be under the bound.
 - The runs do not cover a disk that fails or fills. A leader whose store stops on an error keeps the Lease until its pod restarts ([known issues](../guide/known-issues.md)).

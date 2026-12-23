@@ -57,6 +57,7 @@ When the host of the server loses its power, a stock ZEO client waits about 15 m
 - A store whose copy, catch-up or return stopped in its middle cannot lead before it followed its leader to the end.
 - A standby that starts without its leader serves no reads before the leader is back or somebody promotes it. It cannot know what the leader published last.
 - When the leader dies right after a commit, the stock client can know a commit that the standby did not show yet. It then does not read from the standby before the promotion, and the native client tries it again.
+- A leader confirms a new consumer of the outbox, or a new named consumer of the change feed, without its standby. When the standby takes the lead at that moment, it does not know the consumer. The next subscribe then starts at its last commit, and the consumer misses the messages between the two. The position that each subscribe returns tells it: it is after the one before. A consumer that got a message does not start again.
 - The clients of the [read port](server.md#reads-from-both-servers) of a standby lose their connection for a moment when the standby takes what it missed.
 - A server that was away when its leader wrote vectors for old texts embeds these texts again after its promotion.
 
