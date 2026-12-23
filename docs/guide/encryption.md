@@ -104,6 +104,7 @@ On Kubernetes, mount the key from a secret as a file, and give its path. A secre
 | `zoe backup`, `zoe verify --backup` | needed: the dumps of an encrypted store are sealed (see [Backup and restore](backup-restore.md#an-encrypted-store)) |
 | `zoe restore` | with a key, the new store is encrypted; sealed dumps need the key that made them. With a new key (`--new-key-file` or `--new-key-command`, as for `zoe rekey`), the new key alone seals the new store, and the key opens the sealed dumps only |
 | `zoe rekey` | the current key and the new key |
+| `zoe new-identity` | needed: it opens the store for writes |
 | `zoe scrub` | none: it checks the stored bytes of the frames and of the blob files, and opens no seal. Without the key, it checks the outer frame of a kept revision and of a row of a retention window, and does not read the sealed blob file of a kept revision |
 | `zoe migrate` | none: it reads the format of the store first |
 | `zoe catalog rebuild-text` | refused: an encrypted store has no text index |

@@ -1,6 +1,6 @@
 # 0023. The blob record and the blob directory
 
-Status: accepted.
+Status: accepted. Amended by ADR 0075, section "What format 7 declares": the file `.identity` of the blob directory holds the identity of the store, and a writer open refuses another identity.
 
 ## Context
 
@@ -70,7 +70,7 @@ A crash before the backend commit leaves only temporary files and blob files tha
 - The S3 blob store and dedup by hash (F38) can use the hash in every blob record.
 - A copy of a store with another blob directory needs a copy of that directory, as with FileStorage.
 - A wrong or missing `blob_dir` fails the open of a store with blobs, and deletes no blob file.
-- Two cases stay open: a store without a blob record, and a copy of a store that gets the blob directory of the original. When it opens by mistake with the blob directory of a crashed store, it can remove a blob file that the crashed store committed. Only a store identity, a format change, would tell them apart. So each store needs its own blob directory.
+- Two cases stay open: a store without a blob record, and a copy of a store that gets the blob directory of the original. When it opens by mistake with the blob directory of a crashed store, it can remove a blob file that the crashed store committed. Only a store identity, a format change, would tell them apart. So each store needs its own blob directory. ADR 0075 adds that identity: the first case is closed, and the second one for a copy that got its own identity.
 
 ## Alternatives
 

@@ -38,6 +38,10 @@ A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe ver
 
 After a process ends without a close, the next open repairs the database file. The repair reads every page of the file, shows no progress and cannot stop. On a large store, it takes long. Give the startup probe of a server time.
 
+## A copy of the files of a store
+
+A copy of the folder of a store has the identity of the original. ZOE does not see that it is a copy, so the copy opens with the blob directory of the original when an option names it, and can remove a blob file there. Run [`zoe new-identity`](../reference/cli.md#zoe-new-identity) on the copy first. A restore, a fork and a conversion need nothing: each makes a new identity.
+
 ## The KV namespaces outside ZOE
 
 A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `zodbconvert`, and a copy through the ZODB iterator leave them out: the queue of queued indexing, the locks of edit forms, and the records of a moved registry. See [Plone](plone.md#uninstall) before you leave ZOE.
