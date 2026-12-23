@@ -825,9 +825,8 @@ impl Store {
     /// The new store keeps the identity and the terms, and its row
     /// `standby` says that it is not whole. One rename replaces the store,
     /// so a crash leaves the store of before or an empty standby. The blob
-    /// files go after the rename. A crash can leave some of them: no record
-    /// names them, and the copy writes over those that the leader still
-    /// has.
+    /// files go after the rename. When a crash stops their removal, the next
+    /// open of the store that is not whole removes the rest.
     ///
     /// A store without the row `standby` fails with `Protocol` and stays as
     /// it is. The directory must hold a store that no process has open.
@@ -872,11 +871,7 @@ impl Store {
             }
             write.commit()
         })?;
-        let store = Self::open_parts(vfs, clock(), options.clone(), relocated()?)?;
-        if let Err(error) = store.blobs().remove_all() {
-            tracing::warn!(%error, "some blob files of the replaced standby stay");
-        }
-        Ok(store)
+        Self::open_parts(vfs, clock(), options.clone(), relocated()?)
     }
 
     /// Open the store in `vfs` as `open_parts` does, also when it is a fork
@@ -1012,9 +1007,17 @@ impl Store {
             )),
             None => Box::new(logged),
         };
-        Self::assemble(
+        let store = Self::assemble(
             backend, next_oid, dir, clock, options, false, blob_dir, link,
-        )
+        )?;
+        // A new copy that stopped leaves blob files of the store that it
+        // replaced.
+        if pair.standby == Some(Standby::Copying)
+            && let Err(error) = store.blobs().remove_unknown(&**store.backend)
+        {
+            tracing::warn!(%error, "some blob files of a replaced standby stay");
+        }
+        Ok(store)
     }
 
     /// Open the base of the fork in the folder `folder` whose rows are
