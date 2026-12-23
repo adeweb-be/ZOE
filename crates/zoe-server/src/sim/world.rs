@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use zoe_core::Store;
 
-use super::net::Conn;
+use super::net::{Conn, is_link};
+use super::pair;
 use super::pool::PoolLog;
 use super::rng::Rng;
 use super::{Faults, Report};
@@ -71,6 +72,9 @@ pub(crate) struct ThreadState {
     /// The name of a thread of the store, which `Clock::spawn` started.
     /// Such a thread waits for its work, not for a lock.
     pub(crate) name: Option<String>,
+    /// The waiter on which the thread waits for its channels. It waits on
+    /// another one only in the core.
+    pub(crate) own: u64,
     pub(crate) wait: Wait,
 }
 
@@ -106,6 +110,10 @@ pub(crate) enum Timer {
     Restart,
     /// The late sync of the deliberate durability bug.
     Flush { generation: u32 },
+    /// The server of this number of a pair starts again.
+    Start { node: usize },
+    /// A person promotes the server of this number of a pair.
+    Promote { node: usize },
 }
 
 /// The driver side of a thread.
@@ -217,6 +225,10 @@ pub(crate) struct State {
     pub(crate) frames: u64,
     pub(crate) fault_plan: BTreeMap<u64, Vec<NetFault>>,
     pub(crate) server: ServerState,
+    /// The generation of each server process that runs.
+    pub(crate) live: BTreeSet<u32>,
+    /// The two servers of a run of a pair, and what its clients saw.
+    pub(crate) pair: pair::World,
     pub(crate) trace: Vec<String>,
     pub(crate) acked: Vec<Acked>,
     /// The newest acknowledged tid of each oid.
@@ -342,6 +354,15 @@ impl State {
         self.rng.between(low, high)
     }
 
+    /// Return a one-way delay of the network for a frame of `client`. The
+    /// link of a pair can have a delay of its own.
+    pub(crate) fn latency_of(&mut self, client: usize) -> Duration {
+        match self.pair.link_delay.filter(|_| is_link(client)) {
+            Some(delay) => self.rng.between(delay / 2, delay),
+            None => self.latency(),
+        }
+    }
+
     /// Return the end of the partition of `client`, if it is cut now.
     pub(crate) fn partitioned(&self, client: usize) -> Option<Duration> {
         self.partitions
@@ -366,6 +387,14 @@ impl State {
         };
         self.crash_plan.remove(i);
         true
+    }
+
+    /// Return the name of the server process `generation` in the trace.
+    pub(crate) fn server_name(&self, generation: u32) -> String {
+        match self.pair.of(generation) {
+            Some(node) => pair::name(node),
+            None => "s".to_owned(),
+        }
     }
 
     /// Return the report of the run so far.
@@ -485,6 +514,8 @@ impl Shared {
                 frames: 0,
                 fault_plan,
                 server: ServerState::default(),
+                live: BTreeSet::from([0]),
+                pair: pair::World::default(),
                 trace: Vec::new(),
                 acked: Vec::new(),
                 known: BTreeMap::new(),
@@ -556,7 +587,9 @@ impl Future for Sleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut state = self.shared.lock();
-        if state.now >= self.until {
+        // The time does not go on while a process ends. So a sleep on one of
+        // its threads ends after one wait, which lets the others run.
+        if state.now >= self.until || (self.armed && killed()) {
             return Poll::Ready(());
         }
         if !self.armed {
@@ -650,10 +683,35 @@ pub(crate) fn killed() -> bool {
 /// connection `conn` of `client`, and return its id. The thread waits for
 /// the baton before it runs `work`. It waits for its channels on a waiter
 /// of the simulation. When `work` returns, the thread tells the driver
-/// that it ended.
+/// that it ended. A thread that first runs after the death of its process
+/// drops `work`.
 pub(crate) fn spawn_thread(
     shared: &Arc<Shared>,
     generation: u32,
+    client: Option<usize>,
+    conn: Option<u64>,
+    work: Box<dyn FnOnce() + Send>,
+) -> u64 {
+    start_thread(shared, generation, None, client, conn, work)
+}
+
+/// Start the thread `name` of the store of the server generation
+/// `generation`, as `spawn_thread` does. It serves no connection. It runs
+/// its work also after the death of its process, because the close of the
+/// store waits for the end of that work.
+pub(crate) fn spawn_store_thread(
+    shared: &Arc<Shared>,
+    generation: u32,
+    name: &str,
+    work: Box<dyn FnOnce() + Send>,
+) {
+    start_thread(shared, generation, Some(name), None, None, work);
+}
+
+fn start_thread(
+    shared: &Arc<Shared>,
+    generation: u32,
+    name: Option<&str>,
     client: Option<usize>,
     conn: Option<u64>,
     work: Box<dyn FnOnce() + Send>,
@@ -665,12 +723,14 @@ pub(crate) fn spawn_thread(
     let waiter = super::disk::SimWaiter::new(&mut state, shared);
     let (resume_send, resume) = mpsc::channel();
     let yields = state.yields.clone();
+    let of_store = name.is_some();
     state.threads.insert(
         id,
         ThreadState {
             generation,
             client,
-            name: None,
+            name: name.map(str::to_owned),
+            own: waiter.id(),
             wait: Wait::Ready,
         },
     );
@@ -703,7 +763,7 @@ pub(crate) fn spawn_thread(
                 }
             }
             let _ended = Ended(id);
-            if first == Resume::Killed {
+            if first == Resume::Killed && !of_store {
                 drop(work);
             } else {
                 work();
@@ -718,18 +778,4 @@ pub(crate) fn spawn_thread(
         },
     ));
     id
-}
-
-/// Start the thread `name` of the store of the server generation
-/// `generation`, as `spawn_thread` does. It serves no connection.
-pub(crate) fn spawn_store_thread(
-    shared: &Arc<Shared>,
-    generation: u32,
-    name: &str,
-    work: Box<dyn FnOnce() + Send>,
-) {
-    let id = spawn_thread(shared, generation, None, None, work);
-    if let Some(thread) = shared.lock().threads.get_mut(&id) {
-        thread.name = Some(name.to_owned());
-    }
 }

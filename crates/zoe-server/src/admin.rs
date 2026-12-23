@@ -907,10 +907,13 @@ async fn drain(
 }
 
 /// End the maintenance mode of each of `storages`. Return the state of
-/// each, or 409 when one of them drains.
+/// each, or 409 when one of them drains, or when the server gives its lead
+/// away.
 fn resume(storages: &[&Exported]) -> Result<Vec<Json>, Reply> {
     let busy = |name: &str| {
-        let message = format!("the storage {name} drains: resume it after the end of the drain");
+        let message = format!(
+            "the storage {name} drains, or the server gives its lead away: resume it after that"
+        );
         feed::refusal(Status::Conflict, "conflict", &message, Json::Null)
     };
     if let Some(storage) = storages
