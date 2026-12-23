@@ -16,7 +16,8 @@
 //! give the same JSON.
 //!
 //! Each list has a limit. The JSON gives the full count next to it, but for
-//! the transactions of a summary: `more` tells that the store has more.
+//! the transactions of a summary and the revisions of an object: `more`
+//! tells that the store has more.
 
 use std::collections::BTreeMap;
 
@@ -192,11 +193,25 @@ fn summary(txn: &Commit) -> Value {
     })
 }
 
+/// Return the newest revisions of `oid`, at most `limit` of them, and tell
+/// if the store has more.
+pub(crate) fn newest_revisions(
+    source: &dyn Source,
+    oid: Oid,
+    limit: usize,
+) -> Result<(Vec<Revision>, bool), ToolError> {
+    let mut revisions = source.revisions(oid, limit + 1)?;
+    let more = revisions.len() > limit;
+    revisions.truncate(limit);
+    Ok((revisions, more))
+}
+
 /// Return the newest revisions of `oid`, at most [`REVISION_LIMIT`] of
-/// them, with the class of its current record. `revisions` gives the
-/// number of revisions in Loupe's history, at most [`HISTORY_LIMIT`].
+/// them, with the class of its current record. `revisions` counts the
+/// revisions of the object, up to [`HISTORY_LIMIT`]. `more` tells if the
+/// store has more than it counts.
 pub(crate) fn recent_writers(source: &dyn Source, oid: Oid) -> Result<Value, ToolError> {
-    let mut revisions = source.history(oid)?;
+    let (mut revisions, more) = newest_revisions(source, oid, HISTORY_LIMIT)?;
     let count = revisions.len();
     revisions.truncate(REVISION_LIMIT);
     // A deletion has no current record, so it has no class.
@@ -209,6 +224,7 @@ pub(crate) fn recent_writers(source: &dyn Source, oid: Oid) -> Result<Value, Too
         "oid": oid_repr(oid),
         "class": class,
         "revisions": count,
+        "more": more,
         "newest": serde_json::to_value(revisions)?,
     }))
 }
@@ -427,6 +443,7 @@ mod tests {
         assert_eq!(writers["oid"], "0x01");
         assert_eq!(writers["class"], "m.Doc");
         assert_eq!(writers["revisions"], 3);
+        assert_eq!(writers["more"], false);
         assert_eq!(writers["newest"][0]["tid"], tid_repr(third));
         assert_eq!(writers["newest"][1]["tid"], tid_repr(second));
 
@@ -442,6 +459,21 @@ mod tests {
         let newest = writers["newest"].as_array().unwrap();
         assert_eq!(newest.len(), REVISION_LIMIT);
         assert_eq!(newest[0]["tid"], tid_repr(folder.last_tid()));
+    }
+
+    #[test]
+    fn the_newest_revisions_tell_that_the_store_has_more() {
+        let (dir, [first, second, third]) = store("newest");
+        let folder = Folder::open(&dir).unwrap();
+        for (limit, expected, more) in [
+            (2, &[third, second][..], true),
+            (3, &[third, second, first][..], false),
+            (4, &[third, second, first][..], false),
+        ] {
+            let (revisions, found) = newest_revisions(&folder, Oid(1), limit).unwrap();
+            let tids: Vec<Tid> = revisions.iter().map(|revision| revision.tid).collect();
+            assert_eq!((&tids[..], found), (expected, more), "limit {limit}");
+        }
     }
 
     #[test]

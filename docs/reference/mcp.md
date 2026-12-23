@@ -8,7 +8,7 @@
 - Oids and tids are strings in ZODB form, such as `0x00` or `0x03f0b0c0d0e0f000`.
 - A path starts at `root["Application"]`, such as `/plone/folder/doc`.
 - Each tool gives its JSON as the structured content of the result, and as text.
-- The growth of `space`, the findings of `verify` and the objects of `explain_conflict` have a limit, and the result gives the full count next to them. `history` gives the newest 4,096 revisions, without a count. No result holds pickle bytes. Only `object_get` and `diff` give a decoded state.
+- The growth of `space`, the findings of `verify` and the objects of `explain_conflict` have a limit, and the result gives the full count next to them. `history` gives the newest 4,096 revisions, and `more` tells if the object has older ones. No result holds pickle bytes. Only `object_get` and `diff` give a decoded state.
 - An error of a tool is a result with `isError` and a message, and the session goes on.
 - With `zoe serve --mcp-listen` on a server with several storages, each tool and each prompt also takes the argument `storage`, which is necessary.
 
@@ -75,7 +75,7 @@ Each prompt gives one user message: a request, and the JSON of its tools in a fe
 | Prompt | Arguments | What it carries |
 | --- | --- | --- |
 | `explain_transaction` | `tid` | the result of `explain_conflict` for `tid` |
-| `why_conflict` | `oid` | the class and the newest 32 revisions of the object |
+| `why_conflict` | `oid` | the class, the newest 32 revisions of the object, and their number, up to 4,096: `more` tells if the object has older ones |
 | `summarise_changes` | `since`, a tid | at most 50 transactions after `since`, oldest first, each with the count of its records by class and at most 16 of its objects |
 
 A bad argument of a prompt is the JSON-RPC error -32602. An error of the store is -32603.
