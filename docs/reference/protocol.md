@@ -318,7 +318,7 @@ POST /admin/promote?leader-is-stopped=yes HTTP/1.1
 | Call | Parameters | Reply |
 | --- | --- | --- |
 | `POST /admin/drain` | `storage`; `timeout`, the whole seconds that the transactions whose first vote started have to finish, the `--shutdown-timeout` of the server by default | when each storage is quiet, `{"storages": [{"storage", "state": "drained", "connections_closed", "transactions_finished", "transactions_aborted", "last_tid"}, ...]}`. A drain of a drained storage gives its report again. A failed check of the store gives 503 `unavailable`, and the storage stays in the drain: a new drain tries again. |
-| `POST /admin/resume` | `storage` | `{"storages": [{"storage", "state": "serving"}, ...]}`. While one of the storages drains, 409 `conflict`, and no storage changes. A resume of a storage that serves changes nothing. |
+| `POST /admin/resume` | `storage` | `{"storages": [{"storage", "state": "serving"}, ...]}`. While one of the storages drains, or while the server gives its lead away, 409 `conflict`, and no storage changes. A resume of a storage that serves changes nothing. |
 | `POST /admin/subscribe` | `storage`, `consumer`; `from`, a tid in ZODB form, the last published tid by default | `{"consumer", "position"}`. A new named consumer of the feed starts at `from`; a live one keeps its position; a dropped one becomes live again at `from`. A `from` after the last published tid gets 400, and a `from` whose row a pack removed 410 `packed`, with `first` and `watermark`. A read-only storage gets 409 `read_only`. |
 | `POST /admin/acknowledge` | `storage`, `consumer`, `tid` | `{"consumer", "position"}`: the position moves to `tid`, never back. A `tid` after the last published tid gets 400, an unknown consumer 404 `unknown_consumer`, a dropped one 410 `consumer_dropped`. |
 | `POST /admin/unsubscribe` | `storage`, `consumer` | `{"consumer", "removed"}`: `removed` is false for an unknown consumer. |
@@ -407,7 +407,7 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `tls` | the store is encrypted, and the connection has no TLS |
 | `identity` | the reader has the identity of another store |
 | `fork` | the store is a fork |
-| `read_only` | the reader says `standby`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate |
+| `read_only` | the reader says `standby` or `asks`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate, and its term counts for nothing |
 | `term` | the reader says `standby`, and has a higher term: this server was replaced, and stops to lead |
 | `standby` | the server follows its peer |
 | `waiting` | the server asks its peer, or waits for a promotion |
