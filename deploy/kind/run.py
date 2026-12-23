@@ -225,12 +225,13 @@ class Cluster:
             "docker", "inspect", f"--format={path}", self.control_plane
         ).strip()
 
-    def keep_logs(self):
-        """Copy the logs of the nodes and of the servers out of the cluster."""
-        export = ("kind", "export", "logs", str(self.logs), "--name", self.name)
-        self.call(*export, check=False)
-        if self.logs.is_dir():
-            say(f"the logs of the cluster are in {self.logs}")
+    def keep_logs(self, name):
+        """Copy the logs of the nodes and of the servers out of the cluster,
+        into the directory `name` of the logs of the run."""
+        logs = self.logs / name
+        self.call("kind", "export", "logs", str(logs), "--name", self.name, check=False)
+        if logs.is_dir():
+            say(f"the logs of the cluster are in {logs}")
 
     def remove(self):
         """Remove what the run made. A command that Ctrl-C ended can still
@@ -652,10 +653,15 @@ def run(cluster, given):
     cluster.start()
     pair = Pair(cluster)
     try:
-        names = given.scenario or SCENARIOS
-        return [name for name in names if pair.run(SCENARIOS[name]) > BOUND]
+        late = []
+        for name in given.scenario or SCENARIOS:
+            if pair.run(SCENARIOS[name]) > BOUND:
+                late.append(name)
+                # A later scenario can remove the servers with their logs.
+                cluster.keep_logs(name)
+        return late
     except Exception:
-        cluster.logs.mkdir()
+        cluster.logs.mkdir(exist_ok=True)
         (cluster.logs / "looks.txt").write_text("".join(pair.watch.history))
         raise
     finally:
@@ -678,7 +684,7 @@ def main():
         status = 130
     except Exception:
         traceback.print_exc()
-        cluster.keep_logs()
+        cluster.keep_logs("end")
     finally:
         # Nothing stops the end of the cluster.
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

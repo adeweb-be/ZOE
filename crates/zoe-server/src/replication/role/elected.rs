@@ -41,11 +41,26 @@ use super::super::standby::{Seat, Shown};
 use super::super::start::{Held, Start};
 use super::super::terms::last_term;
 use super::{ASK, Answer, Clients, Decided, Leaves, Next, PATIENCE, Role, Serving, held};
-use crate::election::{self, Election, Facts, LEASE_DURATION, Order, StandbyRow};
+use crate::election::{
+    self, Election, Facts, LEASE_DURATION, Order, READ_EVERY, REQUEST_TIMEOUT, StandbyRow,
+};
 use crate::protocol::NamedStorage;
 
 /// The time between two looks of a server that follows at its own stores.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// The longest wait for the answer of the peer before a server takes the
+/// Lease. The Lease decides, and the answer only spares a write that fails.
+/// The host of a lost leader gives no answer.
+const ANSWER: Duration = Duration::from_secs(1);
+
+/// A client waits for at most 10 seconds after the loss of a leader
+/// (ADR 0075). The Lease ends, a read shows it, the peer gives no answer, and
+/// the write of the Lease takes its longest time.
+const _: () = assert!(
+    LEASE_DURATION.as_secs() + READ_EVERY.as_secs() + ANSWER.as_secs() + REQUEST_TIMEOUT.as_secs()
+        < 10
+);
 
 /// The reason of a leader that closed its clients.
 const NEITHER: &str = "the server leads, and has neither its standby nor the Lease: its standby \
@@ -136,6 +151,12 @@ impl Role {
     /// stores `own`.
     async fn peer_says(&self, own: &[Option<Standing>]) -> Says {
         let answers = self.ask(own).await;
+        self.means(own, answers)
+    }
+
+    /// Return what the `answers` of the peer say to the server with the
+    /// stores `own`.
+    fn means(&self, own: &[Option<Standing>], answers: Vec<Result<Answer, String>>) -> Says {
         let changes = answers.iter().flatten().any(Answer::changes);
         let leads = own.iter().zip(&answers).any(|(own, answer)| {
             let leads = |answer: &Answer| answer.role == LEADS;
@@ -177,7 +198,21 @@ impl Role {
     ) -> Option<u64> {
         let nothing = Says::nothing(own);
         let waits = || facts(own, nothing, hears(), false);
-        let says = election.during(&waits, self.peer_says(own)).await;
+        let asks = async {
+            // Only the peer tells if an empty store has a leader with data.
+            if has_empty(own) {
+                return self.peer_says(own).await;
+            }
+            let answers = tokio::select! {
+                biased;
+                answers = self.ask(own) => answers,
+                () = self.runtime.sleep(ANSWER) => {
+                    vec![Err("the peer does not answer in time".to_owned()); own.len()]
+                }
+            };
+            self.means(own, answers)
+        };
+        let says = election.during(&waits, asks).await;
         election.hears(says.term);
         if says.busy || says.replaced || says.blank {
             return None;
