@@ -36,6 +36,7 @@ use zoe_core::{Oid, Options, Standby, Store, Tid, undo_id};
 mod common;
 
 use common::admin::{get_status, id_of, json_of, pack_steps, request, sample};
+use common::ports::free_address;
 use common::records::references;
 use common::streams::stderr;
 use common::{
@@ -61,12 +62,6 @@ const QUIET: Duration = Duration::from_millis(500);
 
 /// A `--replication-timeout` that never ends in a test.
 const NEVER: &str = "10m";
-
-/// Return an address that nothing listens on.
-fn free_address() -> SocketAddr {
-    // The port of a listener that closed is free for the next one.
-    TcpListener::bind(LOCAL).unwrap().local_addr().unwrap()
-}
 
 /// One server of a pair: its directory and its ports, which stay the same.
 struct Node {

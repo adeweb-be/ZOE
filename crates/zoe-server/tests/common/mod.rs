@@ -14,6 +14,7 @@
 //! - `keys`: the keys of encrypted stores.
 //! - `loupe`: the store that the tests of Loupe read.
 //! - `mcp`: a client of `zoe mcp` over its stdio.
+//! - `ports`: the address of a server before its start.
 //! - `process`: the memory, the CPU time and the end of a process.
 //! - `qdrant`: the address of the Qdrant of the tests.
 //! - `random`: generators of numbers and of bytes.
@@ -67,6 +68,7 @@ pub mod frames;
 pub mod keys;
 pub mod loupe;
 pub mod mcp;
+pub mod ports;
 pub mod process;
 pub mod qdrant;
 pub mod random;
