@@ -11,9 +11,10 @@
 //! follows the commits after their publication in tid order through
 //! `Store::text_changed`. A rebuild starts for a missing directory, one
 //! that tantivy cannot open, a file that fails its checksum, a tid before
-//! the pack watermark or after the last tid, a change of the layout, and a
-//! clear delta of the catalog. The writer commits every 500 ms or every
-//! 10,000 deltas, with one indexing thread and a budget of 256 MB.
+//! the pack watermark, a tid that is not in the past of the store
+//! (`Store::has_passed`), a change of the layout, and a clear delta of the
+//! catalog. The writer commits every 500 ms or every 10,000 deltas, with
+//! one indexing thread and a budget of 256 MB.
 //!
 //! The index holds a cap of pack at its tid. A pack that ran while the cap
 //! was taken is not held: after each catch-up, the thread reads the pack
@@ -1061,6 +1062,9 @@ fn open_existing(
     let watermark = store.pack_watermark().map_err(Refused::Check)?;
     if Tid(tid) < watermark {
         return Err("its tid is before the pack watermark".into());
+    }
+    if !store.has_passed(Tid(tid)).map_err(Refused::Check)? {
+        return Err("the store does not hold the commit of its tid".into());
     }
     Ok((index, tid))
 }
