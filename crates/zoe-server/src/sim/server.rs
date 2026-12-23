@@ -145,7 +145,8 @@ pub(crate) struct Closing {
     pub(crate) stopping: Stopping,
     /// True once each connection must drop.
     dropped: watch::Receiver<bool>,
-    /// The share of a connection that runs.
+    /// The share of a connection that runs. `Closer::close` waits for the
+    /// drop of each one.
     _open: Arc<()>,
 }
 
@@ -179,6 +180,16 @@ impl Closing {
     pub(crate) fn never() -> Self {
         Self::new().1
     }
+
+    /// Run `serve`, which serves a connection of the port, until it ends or
+    /// must drop. The future holds its share of the port until then.
+    async fn runs(mut self, serve: impl Future<Output = ()>) {
+        tokio::select! {
+            biased;
+            Ok(_) = self.dropped.wait_for(|dropped| *dropped) => {}
+            () = serve => {}
+        }
+    }
 }
 
 impl Closer {
@@ -210,7 +221,7 @@ pub(crate) fn accept(
     generation: u32,
     stream: SimStream,
     storages: Arc<Storages>,
-    mut closing: Closing,
+    closing: Closing,
 ) -> Task {
     let runtime = SimRuntime::server(shared, generation, Some(client), Some(conn));
     let connection = Connection {
@@ -232,14 +243,13 @@ pub(crate) fn accept(
         storages,
         stopping.clone(),
     );
-    Box::pin(async move {
+    Box::pin(closing.runs(async move {
         tokio::select! {
             biased;
             () = stopping.dropped() => {}
-            Ok(_) = closing.dropped.wait_for(|dropped| *dropped) => {}
             () = serve => {}
         }
-    })
+    }))
 }
 
 /// Return the task that serves the connection `conn` of `client` to the
@@ -287,4 +297,19 @@ pub(crate) fn accept_link(
         never,
         Arc::new(runtime),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_holds_its_port_until_its_end() {
+        let (closer, closing) = Closing::new();
+        let connection = closing.clone().runs(std::future::pending());
+        drop(closing);
+        assert_eq!(closer.open.strong_count(), 1);
+        drop(connection);
+        assert_eq!(closer.open.strong_count(), 0);
+    }
 }
