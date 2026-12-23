@@ -132,3 +132,37 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::metrics::tests::exported;
+
+    #[test]
+    fn a_standby_has_a_sample_of_each_family_and_a_leader_two() {
+        let (leads, follows) = (exported("1"), exported("2"));
+        let lag = follows.metrics.standby.get_or_init(Lag::default);
+        lag.leader(Tid(0x040c_8044_0de1_d2aa));
+        lag.waits(3, 700);
+        lag.applied(1, 200);
+        lag.packed(Tid(9));
+        let text = render(&[leads, follows]);
+        assert_eq!(text.matches("# TYPE ").count(), 8);
+        assert_eq!(text.matches("{storage=\"1\"} ").count(), 2, "{text}");
+        for line in [
+            "zoe_replication_role{storage=\"1\"} 1\n",
+            "zoe_replication_role{storage=\"2\"} 0\n",
+            "zoe_replication_term{storage=\"1\"} 0\n",
+            "zoe_replication_term{storage=\"2\"} 0\n",
+            "zoe_replication_applied_tid{storage=\"2\"} 0\n",
+            // Each digit of a tid.
+            "zoe_replication_leader_tid{storage=\"2\"} 291749105651274410\n",
+            "zoe_replication_last_message_seconds{storage=\"2\"} 0\n",
+            "zoe_replication_lag_tids{storage=\"2\"} 2\n",
+            "zoe_replication_waiting_bytes{storage=\"2\"} 500\n",
+            "zoe_replication_packed_tid{storage=\"2\"} 9\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+    }
+}

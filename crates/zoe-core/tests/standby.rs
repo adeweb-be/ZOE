@@ -11,6 +11,7 @@
 //!   catch-up, in the live part and in a pack, opens as a standby that goes
 //!   on, and never as a store that serves. It then follows the leader to
 //!   the same content.
+//!   A crash between two parts of one namespace is one of them.
 //! - A store that says that it is whole holds what the leader held at its
 //!   last tid, with every write of each transaction. A store that does not
 //!   say so refuses the promotion.
@@ -541,6 +542,61 @@ fn every_crash_image_of_a_catch_up_goes_on() {
         assert_eq!(states.last(), Some(&Some(Standby::Complete)));
         assert_eq!(states.contains(&Some(Standby::Copying)), held == 1);
     }
+}
+
+/// The rows of a namespace come in more than one part. The first part
+/// replaces the rows of the standby, and the next ones add to it.
+#[test]
+fn every_crash_image_between_two_parts_of_a_namespace_goes_on() {
+    let (leader, files) = leader();
+    let set = |keys: std::ops::Range<u8>, value: &[u8]| {
+        commit_with(&leader, |txn| {
+            let hour = Some(Duration::from_secs(3600));
+            for key in keys {
+                txn.kv_set(Flavour::Durable, "settings", &[key], value, None)
+                    .unwrap();
+                txn.kv_set(Flavour::Ephemeral, "sessions", &[key], value, hour)
+                    .unwrap();
+            }
+        });
+    };
+    let mut history = History::new();
+    set(0..20, b"old");
+    note(&leader, &files, &mut history);
+    let base = copied(&leader);
+    // The standby misses these writes.
+    commit_with(&leader, |txn| {
+        for key in 0..10 {
+            txn.kv_delete(Flavour::Durable, "settings", &[key]).unwrap();
+            txn.kv_delete(Flavour::Ephemeral, "sessions", &[key])
+                .unwrap();
+        }
+    });
+    set(10..30, b"new");
+    note(&leader, &files, &mut history);
+
+    let vfs = base.durable_copy();
+    let standby = open_standby(vfs.clone());
+    let mut link = Link::open(&leader, &standby);
+    // Each part goes into the store in a write of its own.
+    link.one_by_one = true;
+    link.apply.hold_at_most(1, 1);
+    link.drain(&leader, &standby);
+    assert_same(&leader, &standby, true, "the parts of a namespace");
+    let images = images(&vfs);
+    let mut between = 0;
+    for image in &images {
+        let store = open_standby(image.vfs());
+        // The state gives this namespace first, with small reads.
+        let new = |key: &u8| {
+            let value = store.kv_get(Flavour::Ephemeral, "sessions", &[*key]);
+            value.unwrap().is_some_and(|value| value == b"new")
+        };
+        between += usize::from((1..20).contains(&(10..30).filter(new).count()));
+        drop(store);
+        check_image(&leader, Some(&history), image);
+    }
+    assert!(between > 0, "no crash came between two parts");
 }
 
 #[test]

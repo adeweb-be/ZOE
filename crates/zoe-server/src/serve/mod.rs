@@ -363,7 +363,16 @@ fn follow(
     let builder = Arc::new(builder);
     let mut opened = Vec::with_capacity(stores.len());
     for (n, store) in stores.into_iter().enumerate() {
-        opened.push(builder.standby(n, store).map_err(Error::Runtime)?);
+        match builder.standby(n, store) {
+            Ok(next) => opened.push(next),
+            Err(error) => {
+                // The mirrors that started hold their stores.
+                for opened in opened {
+                    opened.close(&*runtime);
+                }
+                return Err(Error::Runtime(error));
+            }
+        }
     }
     health.follows();
     health.measured(opened.iter().map(Opened::exported).collect());

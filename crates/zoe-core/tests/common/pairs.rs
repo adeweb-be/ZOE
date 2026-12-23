@@ -33,6 +33,8 @@ pub fn open_standby(vfs: MemVfs) -> Store {
 pub struct Link {
     stream: Stream,
     pub apply: Apply,
+    /// True when each part goes to the apply alone.
+    pub one_by_one: bool,
     packs: Packs,
 }
 
@@ -54,6 +56,7 @@ impl Link {
         Self {
             stream,
             apply,
+            one_by_one: false,
             packs: Packs::new(),
         }
     }
@@ -67,10 +70,16 @@ impl Link {
         if live && self.stream.is_live() && parts.is_empty() {
             return None;
         }
-        for part in &parts {
-            self.blobs(leader, standby, part);
+        let size = if self.one_by_one { 1 } else { parts.len() };
+        let mut packs = Packs::new();
+        let mut parts = parts.into_iter().peekable();
+        while parts.peek().is_some() {
+            let next: Vec<_> = parts.by_ref().take(size).collect();
+            for part in &next {
+                self.blobs(leader, standby, part);
+            }
+            packs.extend(standby.apply(&mut self.apply, next).unwrap());
         }
-        let packs = standby.apply(&mut self.apply, parts).unwrap();
         self.packs.extend(&packs);
         Some(packs)
     }
