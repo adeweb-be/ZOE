@@ -24,6 +24,9 @@
 //! for the fold (through a waiter of the simulation), when the core syncs
 //! the database file or a file of the write-ahead log, and when it ends.
 //!
+//! The module `pair` runs two servers, a leader and its standby, on the same
+//! network, tasks and threads.
+//!
 //! Only the dev-dependency of this crate on itself turns the feature `sim`
 //! on, so only test builds have this module.
 
