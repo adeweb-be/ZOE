@@ -79,3 +79,4 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0072](0072-the-embedding-providers.md) | The embedding providers: the trait, the endpoint and the opt-in of a remote host, the local ONNX provider behind the flag `onnx`, and the model of the runs | accepted | |
 | [0073](0073-the-vector-index-and-hybrid-search.md) | The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search` | accepted | |
 | [0074](0074-the-content-tools-and-the-answer-cache.md) | The content tools and the answer cache: a principal of tokens, the security clauses first, and answers that a lookup checks | accepted | |
+| [0075](0075-replication.md) | Replication: a standby that confirms each commit, terms, promotion, the copy of a running store, and ZOE format 7 | proposed | |

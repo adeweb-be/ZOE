@@ -20,7 +20,7 @@ ZOE (Zope Object Engine) is a ZODB storage written in Rust that Plone can use un
 4. **ACID** (N1, N2): a commit is atomic, and durable when `tpc_finish` returns, except a deferred restore (see "Tids"). Each connection reads a snapshot. After a crash, the last durable commit is the state. The replicated acknowledgement is not built.
 5. **Fewer `ConflictError`s**: a lock for each object, optional early locks, and merges in Rust. Python resolves only the rest, never in the server.
 6. **Two shapes of one store**: in the process of Zope, or behind a server. A restart changes the shape, not the files.
-7. **Kubernetes in three tiers**: one replica; a leader and followers with a failover; stateless fronts over FoundationDB or TiKV. Only the first is built.
+7. **Kubernetes in three tiers**: one replica; a leader and a standby with a failover; stateless fronts over FoundationDB or TiKV. Only the first is built.
 8. **Ready for free-threading** (N8): the threads of one Zope process commit in parallel.
 9. **Loupe**, a desktop app that inspects and edits a store without Python, and converters, so that ZOE replaces `Data.fs`. The converter from RelStorage is not built.
 10. **A faster catalog** behind the ZCatalog API: a mirror that answers in Rust, and a native text index. The projection, which ends the conflicts on buckets, is not built.
@@ -140,7 +140,7 @@ Every requirement has a test that decides it; the [test plan](testing.md) says w
 | F24 | Forks: a copy-on-write overlay store (`zoe fork`), the native DemoStorage, for test layers, upgrade rehearsals and sandboxes on real data | should (phase 7) | a fork of a production copy opens without copying it and a Plone upgrade runs on it; `plone.app.testing` layers run on forks |
 | F25 | Data tools in Rust: `zoe verify` (references, classes, checksums), `zoe rename-class` (zodbupdate without Python: the current records only, at most 1,000 records in a transaction, a name inside an opaque node reported and not changed), `zoe export --parquet` for chosen classes and attributes | should (verify phase 2; rename-class and export phase 7) | same findings as `zodbverify` and `zodbupdate` on the corpus; the Parquet export loads in DuckDB |
 | F26 | Pack safety: dry-run report, a retention window before physical deletion, incremental pack with no pack weekend | should (dry-run phase 1; the retention window and incremental pack phase 7) | the dry-run report matches what the pack removes; a pack is reverted inside its window (`zoe pack --revert`); incremental pack keeps p99 reads inside the benchmark budget |
-| F27 | Read-only and maintenance modes: `zoe serve --read-only`, read-only fallback while a follower is promoted, a maintenance mode that drains clients cleanly | must (read-only phase 2; fallback phase 5; maintenance phase 7) | ZEO read-only tests green; reads continue through a failover; a drain completes every in-flight `tpc_finish` (built: `zoe admin drain` and `zoe admin resume`, see "Modes") |
+| F27 | Read-only and maintenance modes: `zoe serve --read-only`, read-only fallback while a standby is promoted, a maintenance mode that drains clients cleanly | must (read-only phase 2; fallback phase 5; maintenance phase 7) | ZEO read-only tests green; reads continue through a failover; a drain completes every in-flight `tpc_finish` (built: `zoe admin drain` and `zoe admin resume`, see "Modes") |
 | F28 | Native Rust client for Python: `zoe.zeo.ClientStorage` as a drop-in for `ZEO.ClientStorage`, built on `zoe-client`, with an mmap'd persistent cache of raw entries, and the extensions on by default. The native client is the default of `zoe.zeo.ClientStorage` and `<zoeclient>`; `native=False` keeps the asyncio client of ZEO inside, and so does a stock ZEO server that speaks only the pickle protocol `Z5` when `native` is not given (see "The native client (F28)"). A load that the server serves prefetches the objects that its record refers to, one level deep, at most 256 for a record of at most 16 KiB (`prefetch-references`, on by default; see "Prefetch-then-touch") | should (phase 3) | ZEO client tests green against it; beats `ZEO.ClientStorage` on the client benchmark (B7), cold and warm cache and commits: in every row against `zoe serve`, a higher rate and a lower client CPU per object |
 | F29 | Sequences: storage.sequence(name).next() monotonic per store, allocated outside the 2PC lock path, in-process and over the protocol; zoe.plone gives `portal_uidgenerator` (the `UniqueIdGeneratorTool` of Products.CMFUid, which gives the history ids of CMFEditions), the one shared id counter that new content writes in Plone 6.1, its ids from a sequence | must (primitive phase 1; protocol and zoe.plone wiring phase 2) | 0 ConflictErrors on `portal_uidgenerator` with 50 concurrent creators of Documents, in-process and through `zoe serve`; history ids unique; ZEO conformance unchanged |
 | F30 | Merge primitives as strategies of tier 2 (ADR 0046): append-only fields (`append`, with the option `state` that refuses two changes of state of one workflow from one state), CRDT sets (`union`) and registers (`lww`), with no change of the wire or the format; counters are the sequences of F29; the stored primitive append(oid, field, record), materialised on load, only if B5 shows that rewriting the history costs too much; zoe.plone behaviours for workflow\_history, comments and audit entries: `zoe.plone.history` for workflow\_history; comments need none, because they are BTrees and a `Length`, which tier 1 merges; Plone 6.1 keeps no audit log in the ZODB | should (phase 4) | 0 conflicts on workflow\_history on replay; the merged history equals, byte for byte, the history of the same transitions one after the other |
@@ -662,7 +662,7 @@ One process serves any number of stores, as ZEO does: `zoe serve --storage main=
 
 ### Modes
 
-**Read-only** (F27). `--read-only` makes every store read-only, and `read-only = true` in a `[storages.NAME]` table one store. The server repairs a store that a killed writer left open (ADR 0028), and holds its lock. Each write fails with `ReadOnlyError`: a `register` to write, a vote, `new_oids`, `pack`, and the writes of the extensions. The connection stays open, so a client with `read_only_fallback` registers again read-only. A follower of Tier 2 serves read-only until it holds the lease, so reads go on through a failover.
+**Read-only** (F27). `--read-only` makes every store read-only, and `read-only = true` in a `[storages.NAME]` table one store. The server repairs a store that a killed writer left open (ADR 0028), and holds its lock. Each write fails with `ReadOnlyError`: a `register` to write, a vote, `new_oids`, `pack`, and the writes of the extensions. The connection stays open, so a client with `read_only_fallback` registers again read-only. A standby of Tier 2 (not built) serves read-only clients on a port of its own, so reads go on through a failover (ADR 0075).
 
 **Maintenance** (F27). A drain takes the clients off one storage, or every storage, while the process and the other storages go on. See the [guide](../guide/server.md#maintenance-mode) and the [protocol](../reference/protocol.md#the-admin-calls).
 
@@ -1213,7 +1213,7 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 | --- | --- | --- | --- |
 | 0 | one Plone pod, in-process storage, PVC, `Recreate` strategy | simplest possible site, no server | no horizontal scaling of Plone |
 | 1 | StatefulSet ×1 for the server, one PVC (redb + blobs), Plone as a stateless Deployment | horizontal Plone scaling, seconds of downtime on a reschedule, full observability | a single point of failure for writes |
-| 2 | leader + follower StatefulSet ×2, two PVCs, log shipping, leader election through the Lease API, a Service that follows the lease | automatic failover in seconds, read-only clients served by the follower at a lagged tid | more disk, a replication lag to watch |
+| 2 | leader + standby StatefulSet ×2, two PVCs, a stream of every write, leader election through the Lease API, clients that list both servers | automatic failover in seconds, read-only clients served by the standby | more disk, the memory of a second server, a round trip in each commit |
 | 3 | server Deployment ×N, FoundationDB or TiKV cluster as backend, S3 for blobs | stateless fronts, no PVC on the server, durability and failover owned by the KV cluster | an extra network hop per operation; the FDB transaction limits |
 
 ### Tier 1 manifest essentials
@@ -1227,7 +1227,15 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 
 ### Tier 2 mechanics
 
-The follower streams transactions from the leader's log (`iterator_start` from its own last tid, kept open) and applies them with `restore`; it is read-only to clients. Both pods renew a `coordination.k8s.io/Lease`; the holder serves writes. On lease loss the old leader closes client connections, and clients reconnect through the Service, which selects by the `zoe/role=leader` label that a sidecar sets from the lease. Promotion requires the follower to be at the leader's last acknowledged tid; with `replication acks=1`, a leader acknowledges a commit only after the follower confirmed it, which also replaces fsync on slow cloud disks.
+Not built. [ADR 0075](../adr/0075-replication.md) gives the design.
+
+A pair of servers, a leader and a standby, each with its own store. The leader streams every write to the standby. A commit is acknowledged, and visible to the clients, only when it is durable in both stores. So a failover loses no commit that a client saw.
+
+- **The clients** list both servers. The standby keeps its ZEO port closed until its promotion, so a client finds the new leader by itself, on Kubernetes and on a host alike.
+- **Without its standby**, the leader goes on alone, and records it first. A standby that is not in sync is never promoted by itself.
+- **On Kubernetes**, a Lease decides who leads, and a standby that is in sync takes over. **On a host**, a person promotes the standby with `zoe admin promote`. The same command changes the roles for an upgrade, with no loss.
+- **An old leader that comes back** knows from the term that it was replaced. It drops the commits that no client saw, and becomes the standby.
+- **The same stream gives a backup of a running store** (`zoe backup --server`).
 
 ### Backup and point-in-time recovery
 
