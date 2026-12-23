@@ -27,8 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zoe_core::{Pace, Progress, Scrubbed, Store};
 
-use super::Storages;
 use super::metrics::Metrics;
+use super::{NamedStorage, Storages};
 
 /// A store that the scrub walks.
 pub(crate) struct Target {
@@ -40,15 +40,17 @@ pub(crate) struct Target {
 /// Return each store of `storages`, with its name and its metrics. The
 /// scrub writes nothing, so it walks the read-only stores too.
 pub(crate) fn stores(storages: &Storages) -> Vec<Target> {
-    storages
-        .storages
-        .iter()
-        .map(|storage| Target {
-            name: storage.name.clone(),
-            store: Arc::downgrade(&storage.store),
-            metrics: Arc::clone(&storage.metrics),
-        })
-        .collect()
+    let storages = storages.storages.iter();
+    storages.map(|storage| target(storage)).collect()
+}
+
+/// Return the store of `storage`, with its name and its metrics.
+pub(crate) fn target(storage: &NamedStorage) -> Target {
+    Target {
+        name: storage.name.clone(),
+        store: Arc::downgrade(&storage.store),
+        metrics: Arc::clone(&storage.metrics),
+    }
 }
 
 /// The stop of the thread of the scrub.

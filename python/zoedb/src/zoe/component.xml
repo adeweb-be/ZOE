@@ -1117,6 +1117,39 @@
         answer_store. The default is 64MB. 0 turns the cache and its tools off.
       </description>
     </key>
+    <key name="replication-listen" datatype="string">
+      <description>
+        The address of the replication port, as HOST:PORT. zoe backup
+        --server reads the stores there while the server runs. Without it,
+        the server opens no replication port. The port takes tls-cert and
+        the client CA keys as the ZEO port does. An encrypted store needs
+        tls-cert there.
+      </description>
+    </key>
+    <key name="peer" datatype="string">
+      <description>
+        The replication port of the other server of a pair, as HOST:PORT.
+        The server asks its peer at its start, then leads, waits, or
+        follows as a standby, with its ZEO port closed. A server whose
+        stores are empty follows. It needs replication-listen. A server
+        with a peer refuses shared-blob-dir, read-only and a fork.
+      </description>
+    </key>
+    <key name="peer-tls-ca" datatype="string">
+      <description>
+        The CA certificates that the certificate of the peer must chain to,
+        as PEM. With it or with tls-cert, the connection to the peer speaks
+        TLS. Without it, the CA certificates of the system. A leading ~ is
+        the home directory. It needs peer.
+      </description>
+    </key>
+    <key name="replication-timeout" datatype="string">
+      <description>
+        The longest time that a leader waits for its standby, in whole
+        seconds, 1 or more, such as 5s. The default is 5. Past it, the
+        server acknowledges the commits alone.
+      </description>
+    </key>
     <key name="feed-connections" datatype="string">
       <description>
         The most streams of the feed that the admin port serves at once,

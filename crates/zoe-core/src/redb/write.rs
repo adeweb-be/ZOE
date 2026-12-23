@@ -649,6 +649,10 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {
         self.change += text::remove(&self.txn, key)?;
+        self.remove_vectors(key)
+    }
+
+    fn remove_vectors(&mut self, key: &[u8]) -> Result<()> {
         let (_, _, change) = vectors::remove_of_delta(&self.txn, key)?;
         self.change += change;
         Ok(())
@@ -725,6 +729,16 @@ impl WriteTxn for RedbWrite<'_> {
         let (removed, change) = outbox::remove_consumer(&self.txn, key)?;
         self.change += change;
         Ok(removed)
+    }
+
+    fn put_vectors(&mut self, write: &VectorWrite<'_>) -> Result<()> {
+        self.stage_vectors(write, &derivation::NoBacklog)?;
+        Ok(())
+    }
+
+    fn put_derivations(&mut self, write: &DerivationWrite<'_>) -> Result<()> {
+        self.stage_derivations(write, &derivation::NoBacklog)?;
+        Ok(())
     }
 
     fn put_mark(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {

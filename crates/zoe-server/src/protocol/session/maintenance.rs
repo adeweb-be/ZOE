@@ -275,6 +275,14 @@ impl Maintenance {
         Ok(())
     }
 
+    /// Serve again, also when a drain runs. That drain ends without a
+    /// report. A server that keeps the lead calls it after a drain that did
+    /// not end in time (ADR 0075, section 6).
+    pub(crate) fn cancel(&self) {
+        self.lock().mode = Mode::Serving;
+        self.notify();
+    }
+
     /// Run `drain` of `enter` to its end: wait for the voted transactions,
     /// close the connections, wait until no connection is left, and check
     /// the store. Return the report. `store` is the store of the storage,
@@ -303,6 +311,15 @@ impl Maintenance {
             |state: &State, running: &Running| state.voted == 0 || running.closed_at.is_some();
         self.wait(drain, &mut changes, runtime, stop, voted, Some(deadline))
             .await?;
+        // The clients of the leader of a pair get their replies after the
+        // confirmations of the standby, until the deadline.
+        while drain.report().is_none() && runtime.now() < deadline && waits_for_standby(store) {
+            tokio::select! {
+                biased;
+                () = stopped(stop) => return Err(Unsettled::Stopping),
+                () = runtime.sleep(LOCK_PAUSE) => {}
+            }
+        }
         // Each connection closes as at a stop. A connection that did not end
         // after `GRACE` drops. A pack of a closed connection ends after its
         // step: the wake ends its pause.
@@ -472,10 +489,21 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Tell if a commit of `store` waits for the confirmation of a standby.
+fn waits_for_standby(store: &Weak<Store>) -> bool {
+    store
+        .upgrade()
+        .is_some_and(|store| store.last_transaction() < store.last_committed())
+}
+
 /// Fold the log of `store` and read its lock table. Return its last tid
-/// when the table is empty, `None` when a lock is held, or the error of a
-/// store that closed or whose fold failed.
+/// when the table is empty, `None` when a lock is held or a commit waits for
+/// the confirmation of a standby, or the error of a store that closed or
+/// whose fold failed.
 fn quiet(store: &Weak<Store>) -> Result<Option<Tid>, String> {
+    if waits_for_standby(store) {
+        return Ok(None);
+    }
     let store = store.upgrade().ok_or("the store closed")?;
     store
         .fold()

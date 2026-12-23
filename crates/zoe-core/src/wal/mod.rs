@@ -10,15 +10,18 @@
 //! directly.
 //!
 //! `segments` holds the files of the log, `table` the unfolded table,
-//! `replay` the reading of the log at an open, `fold` the fold, and `read`
-//! the read paths of the backend.
+//! `replay` the reading of the log at an open, `fold` the fold, `read` the
+//! read paths of the backend, and `tail` the commits that only the log of a
+//! closed store holds.
 
 mod fold;
 mod read;
 mod replay;
 mod scrub;
 mod segments;
+mod stream;
 mod table;
+mod tail;
 
 use std::io;
 use std::path::Path;
@@ -41,6 +44,7 @@ use crate::vfs::Dir;
 use replay::Kind;
 use segments::{Opened, Seg, Segments, SyncMark};
 use table::{Counters, LogEntry, Table};
+pub(crate) use tail::Tail;
 
 /// The name of the fold thread.
 const FOLD_THREAD: &str = "zoe-fold";
@@ -73,6 +77,12 @@ pub(super) struct Core {
     /// The published tid P: the last tid whose commit the table holds
     /// whole, or that a direct batch wrote.
     published: AtomicU64,
+    /// The last tid that a standby confirmed, or `Tid::MAX` for a store that
+    /// waits for no standby. The fold takes no commit after it, so the
+    /// tables never hold one.
+    confirmed: AtomicU64,
+    /// The fold waits for a confirmation. The next one wakes it.
+    held: AtomicBool,
     segments: Segments,
     mark: SyncMark,
     /// The waiter of the fold thread.
@@ -88,6 +98,37 @@ impl Core {
     /// Return the published tid.
     fn published(&self) -> Tid {
         Tid(self.published.load(Ordering::Acquire))
+    }
+
+    /// Return the last tid that a standby confirmed, or `Tid::MAX`.
+    fn confirmed(&self) -> Tid {
+        Tid(self.confirmed.load(Ordering::SeqCst))
+    }
+
+    /// Raise the confirmed tid to `tid`, and wake the fold when it waits for
+    /// it.
+    fn confirm(&self, tid: Tid) {
+        self.confirmed.fetch_max(tid.0, Ordering::SeqCst);
+        // The fold sets `held` before it reads the confirmed tid again.
+        if self.held.swap(false, Ordering::SeqCst) {
+            self.fold_waiter.wake();
+        }
+    }
+
+    /// Tell if no standby confirmed the commit `tid`. The fold then waits:
+    /// the next confirmation wakes it.
+    fn holds(&self, tid: Tid) -> bool {
+        if tid <= self.confirmed() {
+            return false;
+        }
+        self.held.store(true, Ordering::SeqCst);
+        // A confirmation before the store above woke nothing.
+        tid > self.confirmed()
+    }
+
+    /// Tell if the backlog has room for `bytes` more bytes.
+    fn has_room(&self, bytes: u64) -> bool {
+        self.empty() || self.backlog_bytes().saturating_add(bytes) <= self.settings.backlog_bytes
     }
 
     /// Tell if the backlog holds no commit.
@@ -255,11 +296,16 @@ impl Logged {
     /// it is missing, remove the `.new` files that a crash left, replay the
     /// commits after the folded tid, prepare a spare when none is ready and
     /// start the fold thread.
+    ///
+    /// With `awaits`, the store waits for a standby from the start: the
+    /// confirmed tid is the folded tid, so the fold takes no replayed commit
+    /// before its confirmation.
     pub(crate) fn open(
         redb: RedbBackend,
         dir: Arc<dyn Dir>,
         clock: Arc<dyn Clock>,
         settings: WriteLog,
+        awaits: bool,
     ) -> Result<Self> {
         let folded = redb.last_tid();
         if !dir.exists(wal::DIR)? {
@@ -380,6 +426,8 @@ impl Logged {
             table: RwLock::new(table),
             counters,
             published: AtomicU64::new(replayed.last.0),
+            confirmed: AtomicU64::new(if awaits { folded.0 } else { Tid::MAX.0 }),
+            held: AtomicBool::new(false),
             segments,
             mark: SyncMark::new(Arc::clone(&fold_waiter)),
             fold_waiter,
@@ -431,11 +479,14 @@ impl Logged {
     /// Fold the whole backlog on the calling thread, slice by slice, then
     /// write the state "spare" into each header that says "in use", and
     /// remove the spares beyond two (ADR 0056, section 13).
+    ///
+    /// A commit that no standby confirmed stays in the log, as after a
+    /// crash. The next open replays it.
     fn fold_all(&self) -> Result<()> {
         let core = &self.core;
         while !core.empty() {
             if fold::slice(core, &*core.fold_waiter)?.is_none() {
-                break;
+                return Ok(());
             }
         }
         core.segments.close(core.published())?;
@@ -447,6 +498,18 @@ impl Drop for Logged {
     fn drop(&mut self) {
         Backend::close(self, false);
     }
+}
+
+/// Remove each segment of the log of the closed store in `dir`, and sync
+/// `wal/`. The tables of the store hold each commit of the log.
+pub(crate) fn remove_segments(dir: &dyn Dir) -> Result<()> {
+    for name in dir.list_files(wal::DIR)? {
+        if wal::parse_name(&name).is_some() {
+            dir.remove(&format!("{}/{name}", wal::DIR))?;
+        }
+    }
+    dir.sync_dir_at(wal::DIR)?;
+    Ok(())
 }
 
 /// Read the log of the store in `dir` for a read-only open, through
@@ -484,23 +547,19 @@ fn read_only_files(dir: &Path) -> Result<Vec<(u64, std::fs::File)>> {
 pub(crate) fn fold_into(dir: &Path, redb: &RedbBackend, slice_bytes: u64) -> Result<()> {
     let files = read_only_files(dir)?;
     let replayed = replay::replay(files, redb.last_tid(), true)?;
+    let (mut table, counters) = new_table(replayed.entries, redb.frames());
+    fold::all(&mut table, &counters, redb, Tid::MAX, slice_bytes)
+}
+
+/// Return an unfolded table with `entries`, what the replay of a log gave,
+/// and its counters. `frames` are the frames of the store.
+fn new_table(entries: Vec<(LogEntry, Vec<wal::Commit>)>, frames: &Frames) -> (Table, Counters) {
     let mut table = Table::default();
     let counters = Counters::default();
-    for (entry, commits) in replayed.entries {
-        let frames = redb.frames();
+    for (entry, commits) in entries {
         table.publish(Arc::new(entry), &commits, Duration::ZERO, &counters, frames);
     }
-    loop {
-        let picked = table.pick(Tid::MAX, slice_bytes);
-        if picked.is_empty() {
-            return Ok(());
-        }
-        fold::check(&picked, redb.frames())?;
-        let mut write = redb.begin_write()?;
-        fold::write_commits(&mut *write, &picked)?;
-        write.commit()?;
-        table.remove_front(picked.len(), &counters);
-    }
+    (table, counters)
 }
 
 /// The write of a commit batch on the log path: it encodes the ops of the
@@ -697,16 +756,20 @@ impl WriteTxn for LogWrite<'_> {
 
 impl Logged {
     /// Return the write of a commit batch (ADR 0056, sections 4 and 10).
+    ///
+    /// While the store waits for its standby, each batch goes into the log:
+    /// a direct batch would put a commit into the tables before its
+    /// confirmation (ADR 0075, section 3).
     fn batch(&self, plan: &BatchPlan) -> Result<Box<dyn WriteTxn + '_>> {
         let core = &*self.core;
         if core.failed.load(Ordering::Acquire) {
             return Err(ZoeError::Halted);
         }
         let settings = &core.settings;
-        let direct = !settings.enabled
-            || plan.deferred
+        let awaits = core.confirmed() != Tid::MAX;
+        let direct = plan.deferred
             || core.redb.unsynced()
-            || plan.estimate > settings.backlog_bytes / 2;
+            || !awaits && (!settings.enabled || plan.estimate > settings.backlog_bytes / 2);
         if direct {
             // A direct batch needs an empty backlog, so that the tables hold
             // each commit before it.
@@ -715,14 +778,11 @@ impl Logged {
             return core.redb.begin_write();
         }
         let large = plan.large_bytes > 0 && plan.large_bytes.saturating_mul(2) >= plan.pickle_bytes;
-        if large && core.empty() {
+        if large && core.empty() && !awaits {
             return core.redb.begin_write();
         }
-        let bound = settings.backlog_bytes;
         let estimate = plan.estimate;
-        let waited = core.wait_for(core.published(), |core| {
-            core.empty() || core.backlog_bytes().saturating_add(estimate) <= bound
-        })?;
+        let waited = core.wait_for(core.published(), |core| core.has_room(estimate))?;
         core.waited(waited);
         let capacity = usize::try_from(estimate).unwrap_or(usize::MAX).min(1 << 30);
         Ok(Box::new(LogWrite {

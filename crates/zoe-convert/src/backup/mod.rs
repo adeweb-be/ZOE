@@ -1,4 +1,5 @@
-//! Dumps of a store: [`backup`], [`restore`] and [`verify_backup`].
+//! Dumps of a store: [`backup`], [`StreamBackup`], [`restore`] and
+//! [`verify_backup`].
 //!
 //! A backup directory holds a chain of dump files. The first one is the
 //! full dump: every transaction of the store up to its last tid. Each later
@@ -20,6 +21,10 @@
 //! restore and a check of sealed dumps need the key. A restore with a new
 //! key ([`restore_with_keys`]) opens the dumps with the key of the dumps,
 //! and wraps the data key of the new store under the new key only.
+//!
+//! A backup of a store that another process holds takes the parts of a
+//! stream of it ([`StreamBackup`], ADR 0075, section 9), and writes the same
+//! dump.
 //!
 //! A backup reads the store through its transaction iterator. It writes a
 //! dump file once, under a temporary name, syncs it and renames it into
@@ -45,12 +50,15 @@ mod chain;
 mod check;
 mod dump;
 mod restore;
+mod scratch;
+mod stream;
 #[cfg(test)]
 mod tests;
 
 pub use backup::{Backup, backup};
 pub use check::{BackupCheck, verify_backup, verify_backup_with};
 pub use restore::{Restored, restore, restore_with, restore_with_keys};
+pub use stream::{Source, StreamBackup};
 
 /// One dump file of a backup directory, as [`dumps`] gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]

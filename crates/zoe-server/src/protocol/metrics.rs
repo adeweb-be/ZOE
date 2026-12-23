@@ -60,6 +60,12 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
+//! - `zoe_replication_in_sync`: 1 while the standby holds each commit that
+//!   the leader published, and 0 while it does not or the leader
+//!   acknowledges alone (ADR 0075). A storage that no standby follows gives
+//!   no sample.
+//! - `zoe_replication_confirm_seconds`: the time from the write of a commit
+//!   to the standby to its confirmation.
 //! - `zoe_maintenance`: 1 while the storage drains or is drained, 0 while
 //!   it serves (F27).
 //! - `zoe_long_locks_total`, `zoe_slow_transactions_total`: the locks held
@@ -113,7 +119,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use zoe_core::{Store, Tid};
@@ -123,6 +129,7 @@ use zoe_vectors::index::Observation;
 use super::invalidation::Invalidations;
 use super::session::maintenance::Maintenance;
 use super::status::Stats;
+use crate::replication::Lag;
 
 /// The content type of the Prometheus text format.
 pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -279,6 +286,16 @@ pub(crate) struct Metrics {
     pub(crate) feed_clients: AtomicU64,
     /// The messages that the streams of the feed of the storage wrote.
     pub(crate) feed_messages: AtomicU64,
+    /// The open streams of the replication port of the storage.
+    pub(crate) replication_streams: AtomicU64,
+    /// True while the standby of the storage is in sync. Empty when the
+    /// server leads no pair.
+    replication_in_sync: OnceLock<AtomicBool>,
+    /// The time from the write of a commit to the standby to its
+    /// confirmation.
+    pub(crate) replication_confirm: Histogram,
+    /// What a standby knows of its leader. Empty for another storage.
+    pub(crate) standby: OnceLock<Lag>,
     /// The locks held longer than `lock-warn`.
     pub(crate) long_locks: AtomicU64,
     /// The transactions open longer than `transaction-warn`.
@@ -569,6 +586,10 @@ impl Default for Metrics {
             shadow_verifications: Default::default(),
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
+            replication_streams: AtomicU64::new(0),
+            replication_in_sync: OnceLock::new(),
+            replication_confirm: Histogram::new(SECONDS),
+            standby: OnceLock::new(),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
             scrub_frames: AtomicU64::new(0),
@@ -586,6 +607,14 @@ impl Default for Metrics {
             vector_qdrant: AtomicBool::new(false),
             vector_failures: Default::default(),
         }
+    }
+}
+
+impl Metrics {
+    /// Record that the server leads a pair, and if its standby is in sync.
+    pub(crate) fn standby_in_sync(&self, in_sync: bool) {
+        let gauge = self.replication_in_sync.get_or_init(AtomicBool::default);
+        gauge.store(in_sync, Ordering::Relaxed);
     }
 }
 
@@ -919,6 +948,12 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The time of each lock_intent call to take its locks, a wait past the lock timeout included, in seconds.",
         &|m| &m.intent_lock_wait,
     );
+    histogram(
+        &mut out,
+        "zoe_replication_confirm_seconds",
+        "The time from the write of a commit to the standby to its confirmation, in seconds.",
+        &|m| &m.replication_confirm,
+    );
     let name = "zoe_conflicts_resolved_total";
     head(
         &mut out,
@@ -1084,6 +1119,26 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The number of messages that the streams of the feed of the storage wrote, without the heartbeats.",
         &|s| get(&s.metrics.feed_messages),
     );
+    scalar(
+        &mut out,
+        "zoe_replication_streams",
+        "gauge",
+        "The number of open streams of the storage on the replication port: a standby or a backup.",
+        &|s| get(&s.metrics.replication_streams),
+    );
+    let name = "zoe_replication_in_sync";
+    head(
+        &mut out,
+        name,
+        "gauge",
+        "1 while the standby holds each commit that the leader published, 0 while it does not or the leader acknowledges alone.",
+    );
+    for (storage, labels) in &storages {
+        if let Some(in_sync) = storage.metrics.replication_in_sync.get() {
+            let in_sync = u64::from(in_sync.load(Ordering::Relaxed));
+            let _ = writeln!(out, "{name}{{{labels}}} {in_sync}");
+        }
+    }
     scalar(
         &mut out,
         "zoe_maintenance",
@@ -1298,14 +1353,14 @@ pub(crate) fn escape(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::SystemTime;
 
     use zoe_core::{Observer, Tid};
 
     use super::*;
 
-    fn exported(name: &str) -> Exported {
+    pub(crate) fn exported(name: &str) -> Exported {
         Exported {
             name: name.to_owned(),
             stats: Arc::new(Stats::new(SystemTime::UNIX_EPOCH)),
@@ -1408,8 +1463,25 @@ mod tests {
         one.metrics
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
+        one.metrics.standby_in_sync(true);
+        one.metrics
+            .replication_confirm
+            .observe_duration(Duration::from_millis(2));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 52);
+        assert_eq!(text.matches("# TYPE ").count(), 55);
+        for line in [
+            "zoe_replication_in_sync{storage=\"1\"} 1\n",
+            "zoe_replication_confirm_seconds_count{storage=\"1\"} 1\n",
+            "zoe_replication_confirm_seconds_count{storage=\"a\\\"b\"} 0\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        // A storage that no standby follows gives no sample.
+        assert_eq!(text.matches("zoe_replication_in_sync{").count(), 1);
+        assert!(
+            text.contains("zoe_replication_streams{storage=\"1\"} 0\n"),
+            "{text}"
+        );
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),

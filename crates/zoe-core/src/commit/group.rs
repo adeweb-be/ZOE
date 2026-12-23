@@ -86,6 +86,7 @@ use crate::format;
 use crate::kv::{self, Flavour};
 use crate::lock::InFlight;
 use crate::store::Store;
+use crate::stream::{Note, Touched};
 use crate::types::{Oid, Tid};
 use crate::undo;
 
@@ -301,7 +302,9 @@ impl Drop for Lead<'_> {
 /// without an error. An error of the write leaves the sequencer empty, and
 /// a store that halted before the batch stays halted.
 fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
-    let mut sequencer = store.lock_sequencer();
+    // An error halts the store, so each member fails below.
+    let _ = store.leave_pair();
+    let mut sequencer = lock_with_room(store, &batch);
     let Some(start) = sequencer.take() else {
         return batch
             .into_iter()
@@ -377,6 +380,10 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
                         let oids = member.staged.iter().map(|(oid, _)| oid);
                         let marks = member.staged.mark_ops(finished.tid);
                         store.packing.note(finished.tid, oids, marks);
+                        if store.notes.read() {
+                            let touched = touched(&member.staged, finished.tid);
+                            store.notes.state(Note::Commit(finished.tid, touched));
+                        }
                         store.outbox.committed(member.staged.messages().len());
                     }
                 }
@@ -389,6 +396,9 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
         }
     }
     drop(sequencer);
+    if last != start {
+        store.notes.wake();
+    }
     if synced > 0
         && let Some(observer) = store.observer()
     {
@@ -398,6 +408,47 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
         .into_iter()
         .map(|(member, finished)| (Some(member), finished))
         .collect()
+}
+
+/// Take the commit sequencer for `batch`.
+///
+/// While the store waits for its standby, the log can stay full until the
+/// store goes on alone. The leader then waits for the room of the batch
+/// without the sequencer, because the write of the row `solo` takes it.
+fn lock_with_room<'s>(store: &'s Store, batch: &[(u64, Member)]) -> MutexGuard<'s, Option<Tid>> {
+    let mut bytes = None;
+    loop {
+        let sequencer = store.lock_sequencer();
+        if sequencer.is_none() || !store.awaits_standby() {
+            return sequencer;
+        }
+        let bytes = *bytes.get_or_insert_with(|| {
+            let members = batch.iter().map(|(_, member)| member);
+            plan(store, members, false, Tid::ZERO).estimate
+        });
+        if store.backend.has_room(bytes) {
+            return sequencer;
+        }
+        drop(sequencer);
+        // After a fold that failed, the next lock finds a halted store.
+        let _ = store.backend.wait_for_room(bytes);
+    }
+}
+
+/// Return the state that `staged`, the staging of the member with the tid
+/// `tid`, writes beside its records and its deltas.
+fn touched(staged: &Staging, tid: Tid) -> Touched {
+    let mut touched = Touched {
+        messages: !staged.messages().is_empty(),
+        marks: staged.mark_ops(tid).into_iter().next().is_some(),
+        ..Touched::default()
+    };
+    for (flavour, row, _, _) in staged.kv_lens() {
+        if let Some((name, _)) = format::split_kv_key(row) {
+            touched.namespace(flavour, name);
+        }
+    }
+    touched
 }
 
 /// Check that `undone`, the lowest tid that a member undoes, is after the
@@ -430,9 +481,9 @@ const KV_OP_FIXED: u64 = 1 + 2 + 4 + format::HEADER_LEN as u64 + 64;
 /// of a plain store is never below the size. On an encrypted store, each
 /// seal adds bytes that the estimate does not count. `previous` is the last
 /// tid of the store before the batch.
-fn plan(
+fn plan<'m>(
     store: &Store,
-    members: &[(Member, Result<Finished>)],
+    members: impl Iterator<Item = &'m Member>,
     deferred: bool,
     previous: Tid,
 ) -> BatchPlan {
@@ -440,10 +491,7 @@ fn plan(
     // The header of the entry and the zeros of its alignment.
     let mut estimate: u64 = 56 + 7;
     let (mut pickle_bytes, mut large_bytes) = (0u64, 0u64);
-    for (member, finished) in members {
-        if finished.is_err() {
-            continue;
-        }
+    for member in members {
         // The transaction row: its status, its count and three lengths.
         let fields = member.user.len() + member.description.len() + member.extension.len();
         estimate += OP_FIXED + 1 + 8 + 12 + fields as u64;
@@ -571,7 +619,13 @@ fn write(
     now_ms: u64,
     previous: Tid,
 ) -> Result<Vec<Option<String>>> {
-    let mut plan = plan(store, members, deferred, previous);
+    let with_tid = members.iter().filter(|(_, finished)| finished.is_ok());
+    let mut plan = plan(
+        store,
+        with_tid.map(|(member, _)| member),
+        deferred,
+        previous,
+    );
     if copies_namespace(store, members) {
         // The staging does not know the bytes of the copy. The largest
         // estimate sends the batch into the tables, not into the log.

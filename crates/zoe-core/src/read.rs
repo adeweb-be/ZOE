@@ -605,7 +605,7 @@ impl Store {
     /// others. The iterator reads one row at a time, so its memory does not
     /// grow with the number of rows. It reads no record.
     pub fn txn_rows(&self) -> impl Iterator<Item = Result<TxnMeta>> + '_ {
-        self.backend.iter_txns(Tid::ZERO, Tid::MAX)
+        self.backend.iter_txns(Tid::ZERO, self.backend.confirmed())
     }
 
     /// Return the blob record that `tid` wrote for `oid`, or `None`. A

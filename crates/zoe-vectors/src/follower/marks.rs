@@ -23,6 +23,24 @@ pub fn mark(catalog: u64, model: &str, provider: u32) -> String {
     format!("{catalog:016x}/{model}/{provider:08x}")
 }
 
+/// Make the next round of the follower look at each text of each lane of
+/// `store` again. It embeds only the texts without a vector. A server calls
+/// it before it takes the place of the leader that embedded (ADR 0075): its
+/// store can lack vectors that the leader wrote for older texts.
+///
+/// The call writes a mark for the provider of each consumer, in a write with
+/// a sync. A lane with a mark runs a pass, and a pass skips the texts that
+/// have the vectors of its own provider. The consumers stay, so an index
+/// still knows its provider and answers its queries.
+pub fn look_again(store: &Store) -> Result<(), ZoeError> {
+    let consumers = store.outbox_consumers()?;
+    for row in rows(&consumers).iter().filter(|row| !row.is_mark()) {
+        let mark = mark(row.catalog, &row.model, row.provider);
+        store.outbox_subscribe(MARKS, &mark)?;
+    }
+    Ok(())
+}
+
 /// The catalog, the model id and the provider of the mark `name`, or `None`
 /// for a name that the follower does not write.
 fn parse(name: &str) -> Option<(u64, String, u32)> {
@@ -101,6 +119,14 @@ pub(crate) fn providers(consumers: &[Consumer], catalog: u64, model: &str) -> BT
         .iter()
         .map(|r| r.provider)
         .collect()
+}
+
+/// The provider whose vectors the store holds for `catalog` and `model`,
+/// as the rows of the follower among `consumers` name it. `None` when no
+/// row names one, or when the rows name more than one.
+pub fn provider(consumers: &[Consumer], catalog: u64, model: &str) -> Option<u32> {
+    let mut providers = providers(consumers, catalog, model).into_iter();
+    providers.next().filter(|_| providers.next().is_none())
 }
 
 #[cfg(test)]

@@ -27,8 +27,8 @@ use std::time::Duration;
 use redb::{ReadTransaction, TableDefinition};
 
 use super::{
-    BLOBS, Db, KV_DURABLE, KV_EPHEMERAL, KV_EXPIRY, META, RECORDS, SEQUENCES, TXN_OIDS, TXNS,
-    backend, open_optional, text,
+    BLOBS, Db, KV_DURABLE, KV_EPHEMERAL, KV_EXPIRY, META, RECORDS, Reading, SEQUENCES, TXN_OIDS,
+    TXNS, backend, open_optional, text,
 };
 use crate::clock::{Clock, Waiter};
 use crate::error::{Result, ZoeError};
@@ -267,7 +267,7 @@ fn count(rows: &Rows, db: &Db, frames: &Frames, clock: &dyn Clock) -> Result<i64
 
 /// Take a snapshot of `db` when no write is between its two steps, and
 /// return it with the change of the tables that it holds.
-fn snapshot(rows: &Rows, db: &Db, clock: &dyn Clock) -> Result<(ReadTransaction, i64)> {
+fn snapshot(rows: &Rows, db: &Db, clock: &dyn Clock) -> Result<(Reading, i64)> {
     let pause = clock.waiter();
     loop {
         if rows.stop.load(Ordering::Acquire) {

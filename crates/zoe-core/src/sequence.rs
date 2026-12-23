@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Result, ZoeError};
 use crate::store::Store;
+use crate::stream::Note;
 
 /// The number of values that one reservation reserves.
 const BLOCK: u64 = 100;
@@ -90,6 +91,14 @@ impl<'a> Sequence<'a> {
     /// `ReadOnly`. A failed call gives no value and loses none: the next
     /// call gives the same value.
     pub fn next(&self) -> Result<u64> {
+        self.next_with_end().map(|(value, _)| value)
+    }
+
+    /// Return the next value of the sequence, as `next` does, with the end
+    /// of its block. A leader gives the value to a client only after its
+    /// standby confirmed that end (ADR 0075, section 3): else a failover
+    /// gives the value twice.
+    pub fn next_with_end(&self) -> Result<(u64, u64)> {
         self.store.writable()?;
         let mut slot = self.lock();
         let mut block = match *slot {
@@ -106,7 +115,7 @@ impl<'a> Sequence<'a> {
         let value = block.next;
         block.next += 1;
         *slot = Some(block);
-        Ok(value)
+        Ok((value, block.end))
     }
 
     /// Raise the sequence, so that its next value is at or above `end`.
@@ -147,7 +156,13 @@ impl<'a> Sequence<'a> {
     fn write_end(&self, end: u64) -> Result<()> {
         let mut write = self.store.backend.begin_write()?;
         write.put_sequence_end(&self.counter.name, end)?;
-        write.commit()
+        write.commit()?;
+        self.store.notes.state(Note::Sequence {
+            name: self.counter.name.clone(),
+            end,
+        });
+        self.store.notes.wake();
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Block>> {
@@ -215,6 +230,17 @@ mod tests {
         assert_eq!(stored(&store, "intids"), Some(1 + BLOCK));
         assert_eq!(sequence.next().unwrap(), BLOCK + 1);
         assert_eq!(stored(&store, "intids"), Some(1 + 2 * BLOCK));
+    }
+
+    #[test]
+    fn a_value_comes_with_the_end_of_its_block() {
+        let store = store();
+        let sequence = store.sequence("intids");
+        assert_eq!(sequence.next_with_end().unwrap(), (1, 1 + BLOCK));
+        assert_eq!(sequence.next_with_end().unwrap(), (2, 1 + BLOCK));
+        sequence.restore_end(1 + BLOCK).unwrap();
+        let next = sequence.next_with_end().unwrap();
+        assert_eq!(next, (1 + BLOCK, 1 + 2 * BLOCK));
     }
 
     #[test]

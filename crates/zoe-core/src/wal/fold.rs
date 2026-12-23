@@ -4,11 +4,12 @@
 //! The fold starts when the backlog reaches `fold_bytes`, when its oldest
 //! commit reaches `fold_age`, or on a request. A slice takes the oldest
 //! commits at or before the published tid, whole commits, up to
-//! `slice_bytes`. It checks each frame, writes the frames as they are in
-//! one backend write, waits for the end of a log sync that runs, and
-//! commits with a sync. Then its commits leave the table, the segments
-//! whose entries are all folded retire, and the waiters wake. The fold
-//! also prepares the spares and grows the current segment.
+//! `slice_bytes`. It takes no commit that waits for the confirmation of a
+//! standby (ADR 0075, section 3). It checks each frame, writes the frames
+//! as they are in one backend write, waits for the end of a log sync that
+//! runs, and commits with a sync. Then its commits leave the table, the
+//! segments whose entries are all folded retire, and the waiters wake. The
+//! fold also prepares the spares and grows the current segment.
 //!
 //! The fold never takes the commit sequencer, and holds no lock across a
 //! write, a sync or a wait. A failed slice, a failed growth, or a panic of
@@ -22,14 +23,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::backend::{Framed, WriteTxn};
+use crate::backend::{Backend, Framed, WriteTxn};
 use crate::clock::Waiter;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
+use crate::redb::RedbBackend;
+use crate::types::Tid;
 
-use super::table::{LogEntry, Picked};
+use super::table::{Counters, LogEntry, Picked, Table};
 use super::{Core, Ended};
 
 /// The wait of the fold when the backlog holds only commits that the
@@ -196,15 +199,13 @@ fn remove_doomed(core: &Core) {
 }
 
 /// Return `None` when a slice is due now, else the time until the oldest
-/// commit of the backlog reaches `fold_age`.
+/// commit of the backlog reaches `fold_age`. When that commit waits for the
+/// confirmation of a standby, the confirmation wakes the fold.
 fn due(core: &Core) -> Option<Duration> {
     if core.empty() {
         return Some(Duration::MAX);
     }
     let settings = &core.settings;
-    if core.backlog_bytes() >= settings.fold_bytes {
-        return None;
-    }
     let (front, oldest) = {
         let table = core.read_table();
         (table.front(), table.oldest())
@@ -212,6 +213,12 @@ fn due(core: &Core) -> Option<Duration> {
     let (Some(front), Some(oldest)) = (front, oldest) else {
         return Some(Duration::MAX);
     };
+    if core.holds(front) {
+        return Some(Duration::MAX);
+    }
+    if core.backlog_bytes() >= settings.fold_bytes {
+        return None;
+    }
     if front <= core.requests().target {
         return None;
     }
@@ -223,9 +230,9 @@ fn due(core: &Core) -> Option<Duration> {
 }
 
 /// Fold one slice: the oldest commits of the backlog at or before the
-/// published tid, up to `slice_bytes`. Return `None` when no commit is
-/// published. `waiter` is the waiter of the fold, for the wait for the end
-/// of a log sync that runs.
+/// published tid and the confirmed tid, up to `slice_bytes`. Return `None`
+/// when there is no such commit. `waiter` is the waiter of the fold, for the
+/// wait for the end of a log sync that runs.
 ///
 /// The observer gets the slice before the slice ends and the waiters wake.
 /// So a caller of `Store::fold` sees the slice in the observer.
@@ -245,7 +252,7 @@ pub(super) fn slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> 
 fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     let picked = core
         .read_table()
-        .pick(core.published(), core.settings.slice_bytes);
+        .pick(core.readable(), core.settings.slice_bytes);
     let Some(last) = picked.last().map(|commit| commit.tid) else {
         return Ok(None);
     };
@@ -274,6 +281,29 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
         bytes,
         duration,
     }))
+}
+
+/// Fold the commits of `table` up to `tid` into `redb`, the tables of a
+/// store that no thread writes, slice by slice, each with a sync. The
+/// counters of `table` are `counters`.
+pub(super) fn all(
+    table: &mut Table,
+    counters: &Counters,
+    redb: &RedbBackend,
+    tid: Tid,
+    slice_bytes: u64,
+) -> Result<()> {
+    loop {
+        let picked = table.pick(tid, slice_bytes);
+        if picked.is_empty() {
+            return Ok(());
+        }
+        check(&picked, redb.frames())?;
+        let mut write = redb.begin_write()?;
+        write_commits(&mut *write, &picked)?;
+        write.commit()?;
+        table.remove_front(picked.len(), counters);
+    }
 }
 
 /// Return the bytes of the rows that the log of the store whose frames are

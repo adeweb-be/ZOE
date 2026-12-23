@@ -1774,6 +1774,32 @@ fn a_restart_below_the_pack_watermark_rebuilds_the_index() {
 }
 
 #[test]
+fn an_index_with_a_commit_that_the_store_does_not_hold_is_built_again() {
+    // The store of an old leader that lost its last commits, and has later
+    // commits of its new leader since then: the last tid passed the tid of
+    // the index.
+    let dir = fresh_dir("text-lost-commit-store");
+    let mut site = Site::new("text-lost-commit", &settings(&["en"]));
+    let lost = site.commit(&[set("Title", 1, "kalo")]);
+    site.ready_at(lost);
+    site.mirrors.stop();
+    assert_eq!(payload_tid(&site.text_dir()), Some(lost));
+
+    site.store = Arc::new(Store::open(dir.path()).unwrap());
+    testing::commit_text(&site.store, CATALOG, &[], Some(&settings(&["en"])), true).unwrap();
+    let last = site.commit_quietly(&[set("Title", 2, "kalo")]);
+    assert!(lost < last);
+    let (builds, hooks) = counting();
+    site.restart(hooks);
+    site.ready_at(last);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        site.rids(site.now(), &clause_of("Title", atom(&["kalo"]))),
+        BTreeSet::from([2])
+    );
+}
+
+#[test]
 fn a_pack_that_started_before_the_cap_rebuilds_the_index() {
     let mut site = Site::without_gc("text-pack-race", &settings(&["en"]));
     let t1 = site.commit(&[set("Title", 1, "kalo"), set("Title", 2, "kalo")]);

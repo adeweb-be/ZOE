@@ -18,8 +18,9 @@ In `crates/zoe-core/src/`:
 - `undo/`: the undo. `pack/`: the pack, its marks (`keep.rs`) and its retention window (`window.rs`). `mark.rs`: the marks and the kept revisions of a store.
 - `blob/`: the blob files, and their recovery at the open.
 - `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store. `pair.rs`: the identity and the rows of a pair of servers.
-- `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `fork/`: the backend of a fork.
-- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers.
+- `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `wal/tail.rs` reads and removes the log of a closed store. `fork/`: the backend of a fork.
+- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers. `cut.rs`: the return of an old leader, on a closed store.
+- `stream/`: the stream of a store: its transactions, the state as of one tid, then each new commit. `state.rs` reads the state, `notes.rs` holds the notes of the writes for the streams. `wal/stream.rs` reads whole commits from the unfolded table. `apply.rs` writes the stream of a leader into the store of a standby.
 - `crypt/`: the keys, the seals and the sealed dump. `scrub/`: the scrub.
 - `clock.rs`, `vfs/`: the time, the threads and the files, real and simulated. `worker/`: a thread that follows the commits, for the other crates.
 - `testing.rs`: the hooks that rewrite stored bytes, with the feature `testing`.
@@ -135,6 +136,22 @@ In `crates/zoe-core/src/`:
 - The order of the locks: the sequencer, then `Store::pair`, then `BlobStore::ready`.
 - A write of these rows never folds the log, and waits at most for the slice of the fold that runs: a leader writes `solo` while the fold waits for its standby.
 - Only `Options::open_standby` opens a store with the row `standby` for writes. The refusal comes before the open creates `wal/`.
+- The log of a store that is not whole (`Standby::Copying`) does not count: a writer open removes the commits that only the log holds. So fold the log before you write that state on a store whose commits must stay.
+- A cut writes the state "not whole" before it removes a segment, and the blob intents before that write. Another order leaves, after a crash, a leader without a commit that it had, or a blob file without a record.
+- The term, the row `solo` and the end of the row `standby` of a promotion go into one write (`Store::promote_alone`). Another order leaves, after a crash, a leader that waits for a standby that is gone, or a standby with a term that it did not lead.
+- A store with terms that opens for writes outside its pair writes the row `solo` before its first commit (`Store::leave_pair`). A new way to commit goes through it. Else the return of the store cuts commits that a client saw.
+- A new row that a write outside a commit makes, or that names a tid, joins the table of rows in `cut.rs`. Else a cut leaves a row of a commit that is gone.
+- A file beside the store that records a tid asks `Store::has_passed` when it opens. After a cut, the last tid passes the tid of a commit that is gone.
+
+### The wait for a standby
+
+- While a store waits for its standby, `Backend::confirmed` bounds the fold and the readers. The tables never hold a commit after it, so each batch goes into the log, a large one too. Else a failover leaves a commit in the tables of the old leader, and only a new copy removes it.
+- Readers use `Store::last_transaction`. The commit path, the stream of the standby and the order of the tids use `Store::last_committed`: a vote must see a commit that waits.
+- A read of `Backend` that no caller bounds with a tid goes through `Core::confirmed_view`, never through `Core::view`. `backend.rs` lists these reads.
+- Never wait for the fold or for room in the log with the sequencer held while the store waits for its standby. The write of the row `solo` needs the sequencer, and only that row ends the wait when the standby is gone.
+- `Store::go_alone` comes after the row `solo` is durable, and the row goes only after the standby holds each commit up to the tid of `Store::await_standby`.
+- A state of a stream is never older than what its reader holds (`Store::waits_to_fold`): it would take writes from the reader. A live stream also stays live until its commits are confirmed, because a standby confirms nothing between the live part and the end of the next state.
+- A close leaves the commits that wait in the log.
 
 ### The object count and the transaction index
 
@@ -167,6 +184,7 @@ In `crates/zoe-core/src/`:
 - Sync the parent of a directory also when it exists: a killed process can stop between a mkdir and its sync.
 - The layout file is durable before any other file of the blob directory. The open recovers only a directory that has one. It takes the locks and checks the layout, the identity and the owner before it removes anything. It writes a missing `.identity` last: a directory that a check refuses gets no file.
 - In `blobs/tmp/`, remove only the names of `is_owned_name`. The ZEO clients of a shared blob directory keep uncommitted files there.
+- A call on a store that is not open, such as `Store::cut`, finds the leftovers of a crash in `blobs/tmp/`. It takes free names (`skip_temp_names`) and removes nothing there: the log can still name the blob files.
 - The hook `BeforeSync` takes `Waiting::state` inside a durable redb commit. Under that mutex, never take the commit sequencer and never open a backend write.
 - A staged blob stays when a store, a resolved conflict or a restore replaces the pickle of its oid. A deletion drops it.
 - Every operation on a blob file goes through `Vfs`, so the crash simulation sees it.
@@ -245,6 +263,8 @@ In `crates/zoe-core/src/`:
 
 - Give messages up to `Store::published` only, and each transaction whole. A position is a tid: a read that ends inside a transaction loses its other messages.
 - A sweep step holds the mutex of the outbox from its first read of the consumers to its commit. A subscribe takes it too. Else the step removes messages after the new position.
+- Take the mutex of the outbox after the sequencer, and before the rows of the pair and `begin_write`.
+- The sweep of a standby removes no message after the tid of the last consumers of the stream, and drops no consumer. Only the leader knows each consumer: a later message can be unread.
 - A consumer row that does not read keeps every message of its topic. A consumer key that does not parse keeps every message.
 
 ### The write-ahead log
@@ -258,6 +278,29 @@ In `crates/zoe-core/src/`:
 - A direct batch waits for an empty backlog. The open takes the last tid of the tables as folded, so it would drop an earlier commit that only the log holds.
 - Recover `blobs/tmp/` after the replay. Else the recovery removes the file of a blob record of the log.
 - The fold thread holds `Core`, never the store: else the store never closes. It holds no lock across a write, a sync or a wait. A failed slice halts the store. A spare that the fold cannot prepare does not.
+
+### The stream
+
+- The state of a stream comes from one snapshot of the tables, opened after a fold. Its tid is the last tid of that snapshot, because each commit writes its state and the last tid in one backend write. Never read a part of the state from another snapshot.
+- Hold the snapshot for the state only. During the transactions, it would make the file grow for the time of a whole copy.
+- A write of state outside a commit, or of a derived row, adds a note after it succeeded (`Notes`). Without the note, a live stream never gives that write. A new kind of state goes into `Touched` or `Note`, `Section`, `Item` and `RowsOf`.
+- The notes have bounds. A stream that lost notes of the state gives the whole state again: never drop such a note without that sign. A stream that lost notes of vectors or derivations leaves those rows out, because their writers make them again.
+- A stream does not hold back a pack. Its caller lets no pack run while `Stream::is_live` is false.
+- A stream gives content, never a stored frame: its reader can hold another key.
+- The rows `Consumers` carry the last published tid, and hold each subscription with a position before it. So read that tid, then the rows or their snapshot, under the mutex of the outbox. Without the mutex, a subscribe writes an older position after the read, and a standby removes its messages.
+- A write that changes the consumers, and a sweep step that removed messages, notes the consumers. A standby removes a message only after such a note.
+- A stream gives `Packed` after each commit that ended before the pack did. Such a commit can link an object that the pack then kept, and a standby that packs without it loses the object.
+
+### The apply of a standby
+
+- A store with the row `standby` 2 is whole: it holds each write of each transaction up to its last tid. A transaction from the tables of the leader comes without its namespace writes, messages and marks, so it never goes into a store with that row before the end of the state. Write the two in one backend write, or write the row 1 first (`Store::apply`).
+- The write of the end of the state sets the row to 2 itself. Never set it in a write of its own.
+- Fold the log before the write of the row 1. An open with that row can drop the log, and the log can hold transactions that the standby confirmed.
+- The apply gives the tid of the consumers to the sweep after their commit, and `Tid::ZERO` from the start of a catch-up to the end of its state. The consumers come in one part: a part of them would let the sweep remove unread messages.
+- The apply writes no transaction in part, and places each blob file before the write of its record.
+- `Apply::is_live` lets the leader acknowledge what an apply got. It is true only when a sync covers each part, a blob file without its transaction left out.
+- Only `Store::renew_standby` replaces a store, and only one with the row `standby`. The log goes before the tables: an empty store would read its entries again.
+- A new kind of row goes into `Out::row`, into `Out::remove_replaced` when it is state, and into `testing::contents`, which compares two stores without the stream.
 
 ### Marks and kept revisions
 
@@ -307,6 +350,7 @@ In `crates/zoe-core/src/`:
 - A method of `Vfs` with a default: `impl Vfs for Arc<V>` forwards it. The compiler does not find a missing forward.
 - A new name in `blobs/tmp/`: `is_owned_name` and `temp_name`.
 - An op of the log: `format/wal.rs`, `LogWrite`, `check` and `write_commits` of `wal/fold.rs`, `rows_of`, `publish` and `remove_front` of `wal/table.rs`, the filter of `wal/scrub.rs`, `plan` of `commit/group.rs`.
+- The reads that `Backend::confirmed` bounds: the doc of the method and the users of `Core::confirmed_view`.
 - A method with a default: `Logged` and `ForkBackend` for `Backend`, `LogWrite` and `ForkWrite` for `WriteTxn`. The compiler does not find a missing one.
 
 ## Known limits
