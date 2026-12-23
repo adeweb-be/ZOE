@@ -26,7 +26,9 @@
 //! 4. `remove_solo`: the standby holds each commit that a client saw, so
 //!    the row goes.
 //!
-//! On a host, `drive` takes these steps by itself. A crash between two
+//! On a host, `drive` takes these steps by itself. With an election, the
+//! rules of the Lease give each step (`role::elected`), because the Lease must
+//! say that no standby is in sync before step 2. A crash between two
 //! steps leaves the row `solo` in each store whose commits the standby can
 //! lack.
 //!
@@ -791,6 +793,35 @@ impl Leading {
         })
     }
 
+    /// Return the longest time that something waits for the standby, or zero.
+    pub(crate) fn waited(&self) -> Duration {
+        let waits = self.storages.iter().filter_map(|storage| {
+            let store = storage.store.upgrade()?;
+            storage.waits(&store).map(|(time, _)| time)
+        });
+        waits.max().unwrap_or_default()
+    }
+
+    /// Tell if a store waits for no standby.
+    pub(crate) fn alone(&self) -> bool {
+        (self.storages.iter()).any(|storage| storage.lock().visible.is_none())
+    }
+
+    /// Let each store wait for the standby again, with the row `solo`.
+    pub(crate) async fn waits_again(&self) -> Result<(), String> {
+        self.write_solo().await?;
+        self.wait_for_standby().await
+    }
+
+    /// Tell if a standby is connected to each storage and holds a whole
+    /// state.
+    pub(crate) fn whole(&self) -> bool {
+        self.storages.iter().all(|storage| {
+            let state = storage.lock();
+            state.link.as_ref().is_some_and(|link| link.whole)
+        })
+    }
+
     /// Tell if the standby of each storage confirms the commits of the time
     /// alone about as fast as the server publishes them.
     pub(crate) fn near(&self) -> bool {
@@ -862,7 +893,7 @@ impl Leading {
 
     /// Let the server take clients. The hubs then publish the commits that
     /// the open of the stores found.
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         if *self.opened.borrow() {
             return;
         }

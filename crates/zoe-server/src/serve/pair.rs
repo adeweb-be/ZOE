@@ -24,6 +24,9 @@ use crate::protocol::NamedStorage;
 use crate::replication::{Host, Opened, Opens, Serving, Shown, Stores};
 use crate::tls::Tls;
 
+#[cfg(test)]
+mod tests;
+
 /// A TCP address that the server listens on while it leads.
 struct Reserved {
     address: SocketAddr,

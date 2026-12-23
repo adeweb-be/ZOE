@@ -291,6 +291,10 @@ A leader that cannot end its transactions in the time of a drain keeps the lead,
 - **`/readyz` tells if the server takes clients**, so a standby gives 503. `/readyz?standby=ok` also gives 200 on a standby that can take over now: with an election, the Lease names it as in sync, else its stream is live. The probe of the Tier 2 manifests asks this. So a rolling update stops the second server only when the first one can take its place, and a drain does the same through the disruption budget.
 - **A leader that ran alone and is lost with its disk.** A person can name the standby as in sync in the Lease. The standby then leads, and the commits that it does not hold are lost. It is the `--leader-is-stopped` of a cluster.
 - **A standby that cannot read the Lease** gives 503 on `/readyz?standby=ok`: it cannot take over then.
+- **The order of a promotion** by the Lease: say at the replication port that the server takes the lead, ask the peer, take the Lease, stop the stream, write the new term. Section 6 stops the stream first. The Lease comes first, so that a server that does not get it goes on as a standby. A commit that the standby confirms between the two steps is in its store, so the promotion keeps it. A server that does not get the Lease within 5 seconds goes back, waits a moment and tries again.
+- **A leader that starts** takes the same steps, because the peer can take the Lease at that moment. A peer that says that it leads, or that it changes its role, stops them.
+- **A leader that closed its clients**, because it had neither its standby nor the Lease, keeps its stores and its replication port open. It opens the ports of its clients again when its standby confirms, or when it wrote the Lease. It asks its peer every 2 seconds, so it follows a peer that leads by now, also while the API server is away.
+- **A server that cannot open its stores to lead** takes no Lease for 10 seconds. The Lease ends before that, so its standby can take it.
 
 ## Amendment (ZOE-609): what "equal" means after a pack
 

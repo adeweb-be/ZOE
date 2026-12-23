@@ -17,8 +17,9 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication. `role.rs` moves a server with a peer between its roles, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication. `role.rs` moves a server with a peer between its roles, `role/elected.rs` does so with an election, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
+- `election/` (s): who leads a pair of servers on Kubernetes (ADR 0075). `rules.rs` decides, `kubernetes.rs` is the client of the Lease, and `driver.rs` runs both for `replication/role/elected.rs`. `testing.rs` is a Lease in memory for the tests.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
 - `sim/`: the simulator, with the feature `sim`.
@@ -116,6 +117,17 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - Start no thread before `block_stop_signals`. A signal that such a thread takes while the handlers are installed is lost, and the server never stops.
 - Give the key options no `env` of clap: a source in the configuration file must win over the variables.
 
+### The election
+
+- `rules.rs` does no I/O and reads no clock. Never compare a time of the Lease with a clock: the clocks of two hosts can differ. A Lease is expired when it did not change for its duration.
+- A leader starts to publish alone only when the Lease names it and no standby. Otherwise a standby can take its place, and commits that a client saw are lost. A leader that is alone stays so while the API server is away and when the Lease is deleted.
+- A write of the Lease sends back the whole object of the last read, with its `resourceVersion` and its `uid`. Without the `uid`, a late write brings a deleted Lease back.
+- After the request left, a failure of a write is `Failure::Unknown`, never `NotDone`: the write can still land, and `rules.rs` waits for that.
+- The way to the lead has one order: `Doing::Takes`, the last question to the peer, the write of the Lease, the open of the stores. A server that does not get the Lease leaves `Doing::Takes` within seconds: its peer gets no state from it meanwhile, and waits.
+- With an election, only the orders of `rules.rs` call the steps of `Leading` to solo and back. `Leading::drive` does not run: it goes alone without the Lease.
+- A wait of `role/elected.rs` that can take longer than a second runs inside `Election::during`, which renews the Lease. Without it, the standby takes the Lease of a leader that opens a large store.
+- A leader that closes its clients keeps its stores and its replication port open: its standby must be able to come back. So it calls `Serving::close`, not `stop`, which ends the followers of the vectors for good.
+
 ### The admin port
 
 - The port has no authentication. `route` calls `refusal_of_a_page` first, before the method, the parameters and the stores. A new path under `/admin/` gets its two checks. A new path elsewhere that changes the state, or shows more than the probes, needs the check of `Origin` there.
@@ -212,7 +224,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 ### The roles of a pair
 
-- `role.rs` decides nothing of its own: `start::start` and `start::promotion_term` decide the role, `terms::next_step` the return. `Role::ask_and_decide` is the one place where a server without a promotion takes the lead.
+- `role.rs` decides nothing of its own: `start::start` and `start::promotion_term` decide the role, `terms::next_step` the return. `Role::ask_and_decide` is the one place where a server without a promotion takes the lead. With an election, `election/rules.rs` decides in the place of `start::start` and of the person, and the lead starts in `role/elected.rs` only.
 - No store opens before the answer of the peer, except one with the row `standby` and an empty one. An open of a store that led folds and publishes commits that no standby confirmed. Read a closed store with `Store::standing`.
 - `role.rs`, `port.rs` and `standby.rs` use no socket, no path and no timer of tokio. They reach the stores and the clients through `Host`, `Stores` and `Serving`, the peer through `Dial`, and the time through `Runtime`. The simulator gives its own ones.
 - The order of a switchover on the leader: end the work of the clients, wait for the last confirmation, write the row `standby` into each store with a sync, then answer `yours`. An answer before the last sync gives two leaders after a crash.

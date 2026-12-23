@@ -38,6 +38,10 @@
 //! only when its store ends at the tid of the answer. After a lost answer,
 //! both servers are standbys, and the next promotion ends that.
 //!
+//! **With an election** (`elected`), the Lease gives the word of the person.
+//! A server then leads only after a write of the Lease, and a person promotes
+//! nothing.
+//!
 //! **A leader without a standby** asks its peer each `ASK`. A higher term,
 //! in an answer or in a `hello` of the peer, says that it was replaced. It
 //! then closes its clients. It does not wait for their transactions, because
@@ -47,9 +51,11 @@
 //! peer through a `Dial`, and its tasks, its threads and the time through
 //! `Runtime`. So the simulator can run two servers.
 
+mod elected;
+
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -64,6 +70,7 @@ use super::reader::{self, Reader};
 use super::standby::{Dial, Opened, Opens, Seat, Shown, Stage, Standby, Stores, close, hello, led};
 use super::start::{Held, Start, Storage, promotion_term, start};
 use super::terms::last_term;
+use crate::election::{Election, Elects, Named};
 use crate::protocol::{NamedStorage, Pool, Stopping};
 use crate::runtime::Runtime;
 
@@ -102,6 +109,10 @@ pub(crate) trait Serving: Send {
     /// the server received end before that, within the time of a stop. The
     /// call blocks.
     fn stop(self: Box<Self>);
+
+    /// Close the ports of the clients and each connection, as `stop` does,
+    /// for a server that still leads. `Host::serve` can open them again.
+    fn close(self: Box<Self>);
 }
 
 /// What a server does after its first decision.
@@ -140,23 +151,66 @@ fn refused<T>(code: &'static str, text: impl Into<String>) -> Result<T, Refused>
     Err(Refused { code, text })
 }
 
+/// The clients of a server that leads. A leader that closed them has none.
+type Clients = Option<Box<dyn Serving>>;
+
+/// What tells if a standby can take the lead now.
+#[derive(Default)]
+struct Ready {
+    /// The stream of each storage of a server that follows, else nothing.
+    seats: Mutex<Vec<Arc<Seat>>>,
+    /// What the Lease says, for a server with an election.
+    lease: OnceLock<Arc<Named>>,
+}
+
+impl Ready {
+    /// Take the streams of a server that follows. A server that stops to
+    /// follow gives none.
+    fn follows(&self, seats: &[Arc<Seat>]) {
+        *self.seats.lock().unwrap_or_else(PoisonError::into_inner) = seats.to_vec();
+    }
+}
+
 /// The way to promote a server.
 #[derive(Clone)]
-pub(crate) struct Promotions(UnboundedSender<Order>);
+pub(crate) struct Promotions {
+    orders: UnboundedSender<Order>,
+    ready: Arc<Ready>,
+}
 
 impl Promotions {
+    /// Tell if the server is a standby that can take the lead now. With an
+    /// election, the Lease names it as in sync. Without one, its streams are
+    /// live.
+    pub(crate) fn can_take_over(&self) -> bool {
+        let seats = self.ready.seats.lock();
+        let seats = seats.unwrap_or_else(PoisonError::into_inner);
+        let live = |seat: &Arc<Seat>| seat.stage() == Stage::Live;
+        !seats.is_empty()
+            && match self.ready.lease.get() {
+                Some(named) => named.get(),
+                None => seats.iter().all(live),
+            }
+    }
+
     /// Make the server lead, with the consent of its leader when that one
     /// answers. `leader_is_stopped` tells that a person looked at a leader
     /// that does not answer. The call returns once the server serves its
-    /// clients.
+    /// clients. With an election, the Lease alone decides.
     pub(crate) async fn promote(&self, leader_is_stopped: bool) -> Result<Promoted, Refused> {
+        if self.ready.lease.get().is_some() {
+            let text = "the Lease decides who leads (--election), and not a person. To move the \
+                        lead, delete the pod of the leader when the Lease names its standby as \
+                        in sync";
+            return refused("election", text);
+        }
         let (reply, replied) = oneshot::channel();
         let order = Order {
             leader_is_stopped,
             reply,
         };
         let stops = || refused("stopping", "the server stops");
-        if self.0.send(order).is_err() {
+        if self.orders.send(order).is_err() {
             return stops();
         }
         replied.await.unwrap_or_else(|_| stops())
@@ -210,6 +264,9 @@ pub(crate) struct Role {
     decided: watch::Sender<Option<Result<Decided, String>>>,
     /// The last text of `says` in the log.
     said: Option<String>,
+    ready: Arc<Ready>,
+    /// The election, until the role runs.
+    elects: Option<Elects>,
 }
 
 /// What the role does next.
@@ -283,6 +340,7 @@ impl Role {
     ) -> (Self, Promotions) {
         let threads = NonZeroUsize::new(settings.names.len() * Standby::THREADS);
         let (promotions, orders) = mpsc::unbounded_channel();
+        let ready = Arc::new(Ready::default());
         let role = Self {
             settings,
             dial,
@@ -295,8 +353,21 @@ impl Role {
             stopping,
             decided: watch::Sender::new(None),
             said: None,
+            ready: Arc::clone(&ready),
+            elects: None,
         };
-        (role, Promotions(promotions))
+        let promotions = Promotions {
+            orders: promotions,
+            ready,
+        };
+        (role, promotions)
+    }
+
+    /// Let the Lease of `elects` decide who leads, and no person. The call
+    /// comes before `run`.
+    pub(crate) fn elects(&mut self, elects: Elects) {
+        self.ready.lease.get_or_init(Arc::default);
+        self.elects = Some(elects);
     }
 
     /// Return the first decision, once the role took it.
@@ -307,11 +378,17 @@ impl Role {
     /// Run the role until the server stops, or until its first step fails.
     /// Return the open stores. The clients and the streams ended then.
     pub(crate) async fn run(mut self) -> Vec<Arc<NamedStorage>> {
+        let mut election = self.elects.take().map(|elects| {
+            let named = Arc::clone(self.ready.lease.get_or_init(Arc::default));
+            let runtime = Arc::clone(&self.runtime);
+            Election::new(elects, self.settings.timeout, runtime, named)
+        });
         let mut next = Next::Ask;
         loop {
+            let election = election.as_mut();
             next = match next {
-                Next::Ask => self.ask_and_decide().await,
-                Next::Lead(opened, promoted) => self.lead(opened, promoted).await,
+                Next::Ask => self.ask_and_decide(election).await,
+                Next::Lead(opened, promoted) => self.lead(opened, promoted, election).await,
                 Next::End(storages) => return storages,
             };
         }
@@ -459,7 +536,7 @@ impl Role {
 
     /// Read the closed stores, ask the peer, and do the step of
     /// `start::start`.
-    async fn ask_and_decide(&mut self) -> Next {
+    async fn ask_and_decide(&mut self, election: Option<&mut Election>) -> Next {
         if self.stopping.is_set() {
             return Next::End(Vec::new());
         }
@@ -469,6 +546,9 @@ impl Role {
         };
         if let Err(reason) = self.fits(&own) {
             return self.failed(reason).await;
+        }
+        if let Some(election) = election {
+            return self.ask_the_lease(own, election).await;
         }
         let mut stopping = self.stopping.clone();
         let started = self.runtime.now();
@@ -480,7 +560,7 @@ impl Role {
             };
             match step {
                 Start::Lead { term } => return self.open_leader(&own, term).await,
-                Start::Follow | Start::Return | Start::Copy => return self.follow(own).await,
+                Start::Follow | Start::Return | Start::Copy => return self.follow(own, None).await,
                 Start::Wait(reason) => {
                     let reason = match silent {
                         Some(why) => format!("{reason}: {why}"),
@@ -508,7 +588,7 @@ impl Role {
                         return Next::Ask;
                     }
                     let opened = own.iter().map(|_| None).collect();
-                    return self.promote(order, term, opened).await;
+                    return self.promote(Some(order), term, opened).await;
                 }
                 Err(refused) => {
                     self.port.does(Doing::Waits);
@@ -604,8 +684,12 @@ impl Role {
     }
 
     /// Follow the peer with each store, until a promotion or the stop. `own`
-    /// are the closed stores.
-    async fn follow(&mut self, own: Vec<Option<Standing>>) -> Next {
+    /// are the closed stores. With an election, the Lease promotes.
+    async fn follow(
+        &mut self,
+        own: Vec<Option<Standing>>,
+        mut election: Option<&mut Election>,
+    ) -> Next {
         let mut opened: Vec<Option<Opened>> = Vec::with_capacity(own.len());
         for (n, own) in own.iter().enumerate() {
             // The task of the storage opens a store that led, after an answer
@@ -660,15 +744,32 @@ impl Role {
             seats.push(seat);
             tasks.push(task);
         }
-        let promoted = self.promoted(&seats).await;
-        end.send_replace(true);
-        let mut opened = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            opened.push(task.await.ok().flatten());
-        }
-        match promoted {
-            Some((order, term)) => self.promote(order, term, opened).await,
-            None => Next::End(opened.into_iter().flatten().map(Opened::leads).collect()),
+        self.ready.follows(&seats);
+        let (promoted, facts) = match election.as_deref_mut() {
+            None => {
+                let promoted = self.promoted(&seats).await;
+                (promoted.map(|(order, term)| (Some(order), term)), None)
+            }
+            Some(election) => match self.elected(&seats, election).await {
+                Some((term, facts)) => (Some((None, term)), Some(facts)),
+                None => (None, None),
+            },
+        };
+        self.ready.follows(&[]);
+        let leads = async {
+            end.send_replace(true);
+            let mut opened = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                opened.push(task.await.ok().flatten());
+            }
+            match promoted {
+                Some((order, term)) => self.promote(order, term, opened).await,
+                None => Next::End(opened.into_iter().flatten().map(Opened::leads).collect()),
+            }
+        };
+        match election.zip(facts) {
+            Some((election, facts)) => elected::leads(election, facts, leads).await,
+            None => leads.await,
         }
     }
 
@@ -903,8 +1004,14 @@ impl Role {
     /// Start the term `term` in each store, then lead. `opened` holds the
     /// open ones. The port still says that the server takes the lead. A
     /// crash in the middle leaves the term in some of the stores. The next
-    /// promotion then starts a higher one in all.
-    async fn promote(&mut self, order: Order, term: u64, opened: Vec<Option<Opened>>) -> Next {
+    /// promotion then starts a higher one in all. The Lease gives the same
+    /// term again. `order` is the one of the person, if any.
+    async fn promote(
+        &mut self,
+        order: Option<Order>,
+        term: u64,
+        opened: Vec<Option<Opened>>,
+    ) -> Next {
         let names = self.settings.names.clone();
         let runtime = Arc::clone(&self.runtime);
         let done = match self.open_all(opened, Opens::Kept).await {
@@ -913,7 +1020,12 @@ impl Role {
                     let mut storages = Vec::with_capacity(opened.len());
                     for (open, name) in opened.iter().zip(names) {
                         let store = open.storage().store();
-                        match store.promote_alone(term) {
+                        let last = store.terms().last().copied();
+                        let started = match last.filter(|last| last.term == term) {
+                            Some(started) => Ok(started),
+                            None => store.promote_alone(term),
+                        };
+                        match started {
                             Ok(started) => {
                                 looks_again(&name, store);
                                 storages.push((name, started.before));
@@ -934,23 +1046,36 @@ impl Role {
         };
         match done {
             Ok((opened, promoted)) => {
+                let who = if order.is_some() {
+                    "a person"
+                } else {
+                    "the Lease"
+                };
                 tracing::warn!(
                     term,
-                    "a person promoted the server: it leads, and acknowledges alone until a \
-                     standby is in sync"
+                    "{who} promoted the server: it leads, and acknowledges alone until a standby \
+                     is in sync"
                 );
-                Next::Lead(opened, Some((order, promoted)))
+                Next::Lead(opened, order.map(|order| (order, promoted)))
             }
             Err(reason) => {
-                let _ = order.reply.send(refused("failed", reason.clone()));
+                if let Some(order) = order {
+                    let _ = order.reply.send(refused("failed", reason.clone()));
+                }
                 self.failed(reason).await
             }
         }
     }
 
     /// Serve the clients with the stores of `opened` until another server
-    /// leads or the server stops.
-    async fn lead(&mut self, opened: Vec<Opened>, promoted: Option<(Order, Promoted)>) -> Next {
+    /// leads or the server stops. With an election, the rules of the Lease
+    /// take the steps between the standby and the row `solo`.
+    async fn lead(
+        &mut self,
+        opened: Vec<Opened>,
+        promoted: Option<(Order, Promoted)>,
+        election: Option<&mut Election>,
+    ) -> Next {
         let changed = Arc::new(Notify::new());
         let storages: Vec<_> = opened.into_iter().map(Opened::leads).collect();
         for storage in &storages {
@@ -961,7 +1086,17 @@ impl Role {
         let (end, ending) = Stopping::new();
         let leader = Arc::new(Leader::new(&storages, ending.clone()));
         let (served, gate) = (storages.clone(), leading.opened());
-        let serving = self.on_host(move |host| host.serve(&served, gate)).await;
+        // A store with the row `solo` is alone from its open on. The Lease
+        // can name a standby, so nothing goes out before its rules say so.
+        let waits = if election.is_some() && leading.alone() {
+            leading.waits_again().await
+        } else {
+            Ok(())
+        };
+        let serving = match waits {
+            Ok(()) => self.on_host(move |host| host.serve(&served, gate)).await,
+            Err(reason) => Err(reason),
+        };
         let serving = match serving {
             Ok(serving) => serving,
             Err(reason) => {
@@ -969,13 +1104,19 @@ impl Role {
                     let text = format!("the server has the new term, and cannot serve: {reason}");
                     let _ = order.reply.send(refused("failed", text));
                 }
+                if let Some(election) = election {
+                    election.rests();
+                }
                 self.close_all(storages, None).await;
                 return self.failed(reason).await;
             }
         };
+        let mut serving = Some(serving);
         self.said = None;
-        self.runtime
-            .spawn(Box::pin(Arc::clone(&leading).drive(ending)));
+        if election.is_none() {
+            self.runtime
+                .spawn(Box::pin(Arc::clone(&leading).drive(ending)));
+        }
         self.port.does(Doing::Leads(Arc::clone(&leader)));
         self.decides(Ok(Decided::Leads));
         if let Some((order, promoted)) = promoted {
@@ -988,12 +1129,21 @@ impl Role {
             }
             let _ = order.reply.send(Ok(promoted));
         }
-        match self.leads(&storages, &leading, &leader).await {
+        let leaves = match election {
+            None => self.leads(&storages, &leading, &leader).await,
+            Some(election) => {
+                self.leads_by_lease(&storages, &leading, &mut serving, election)
+                    .await
+            }
+        };
+        match leaves {
             Leaves::End => {
                 // The standby confirms the last commits of the clients, so
                 // the streams end after the clients.
                 let stop = move |_: &dyn Host| {
-                    serving.stop();
+                    if let Some(serving) = serving {
+                        serving.stop();
+                    }
                     Ok(())
                 };
                 let _ = self.on_host(stop).await;
@@ -1033,12 +1183,14 @@ impl Role {
     async fn close_all(
         &self,
         storages: Vec<Arc<NamedStorage>>,
-        serving: Option<(Box<dyn Serving>, watch::Sender<bool>)>,
+        serving: Option<(Clients, watch::Sender<bool>)>,
     ) {
         let runtime = Arc::clone(&self.runtime);
         let work = move |_: &dyn Host| {
             if let Some((serving, streams)) = serving {
-                serving.stop();
+                if let Some(serving) = serving {
+                    serving.stop();
+                }
                 streams.send_replace(true);
             }
             for storage in storages {
@@ -1245,6 +1397,8 @@ fn answer(welcome: Welcome) -> Result<Answer, String> {
 
 #[cfg(test)]
 mod tests {
+    mod elected;
+
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -1330,6 +1484,8 @@ mod tests {
 
     impl Serving for NoClients {
         fn stop(self: Box<Self>) {}
+
+        fn close(self: Box<Self>) {}
     }
 
     /// The code that a reader of `port` gets now.
