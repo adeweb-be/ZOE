@@ -38,7 +38,13 @@ The store directory holds the database file `zoe.redb`, the write-ahead log `wal
 
 A commit is durable in `wal/` first, and goes to `zoe.redb` a moment later. A clean close moves every commit to `zoe.redb`. So while a process holds the store, and after a crash or a kill, `wal/` can hold commits that no other file has: a copy of `zoe.redb` alone loses them.
 
-To copy a store, use `zoe backup` (see [Back up and restore](backup-restore.md)). If you copy the files, copy the whole directory, with the blob directory when it is elsewhere, or copy nothing. Do it only while no process holds the store.
+To copy a store, use `zoe backup` (see [Back up and restore](backup-restore.md)). If you copy the files, copy the whole directory, with the blob directory when it is elsewhere, or copy nothing. Do it only while no process holds the store. Then give the copy its own identity, with its own blob directory, before you open it:
+
+```sh
+zoe new-identity var/zoe-copy
+```
+
+Without it, nothing stops the copy from opening with the blob directory of the original (see [`zoe new-identity`](../reference/cli.md#zoe-new-identity)).
 
 ## Settings
 

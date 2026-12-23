@@ -13,7 +13,7 @@
 //! a prefix of the commits, also while the fold runs. A batch of large
 //! records, a batch larger than half of the backlog and a batch of deferred
 //! restores go into the tables directly. An idle store folds by age. The
-//! format of such a store is `ZOE format 6` (ADR 0071), whose log is the
+//! format of such a store is `ZOE format 7` (ADR 0075), whose log is the
 //! log of `ZOE format 5` (ADR 0067): the log of `ZOE format 4` with the ops
 //! of format 5 declared.
 //!
@@ -101,12 +101,12 @@ impl Observer for Seen {
 }
 
 #[test]
-fn a_store_of_format_6_opens_and_a_store_of_format_2_is_refused() {
+fn a_store_of_format_7_opens_and_a_store_of_format_2_is_refused() {
     let vfs = MemVfs::new();
     let store = open(&vfs, WriteLog::default());
     let oid = new_oid(&store);
     let tid = commit(&store, oid, Tid::ZERO, b"pickle");
-    testing::write_meta(&store, "format", b"ZOE format 6").unwrap();
+    testing::write_meta(&store, "format", b"ZOE format 7").unwrap();
     drop(store);
 
     let store = open(&vfs, WriteLog::default());

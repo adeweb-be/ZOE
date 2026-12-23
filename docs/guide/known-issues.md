@@ -34,6 +34,10 @@ A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe ver
 - `zoe backup` needs the store free: stop the instance or the server for a backup;
 - `read-only true` in `<zoe>` does not let a second process open the store.
 
+## A copy of the files of a store
+
+A copy of the folder of a store has the identity of the original. ZOE does not see that it is a copy, so the copy opens with the blob directory of the original when an option names it, and can remove a blob file there. Run [`zoe new-identity`](../reference/cli.md#zoe-new-identity) on the copy first. A restore, a fork and a conversion need nothing: each makes a new identity.
+
 ## A slow first open after a crash
 
 After a process ends without a close, the next open repairs the database file. The repair reads every page of the file, shows no progress and cannot stop. On a large store, it takes long. Give the startup probe of a server time.

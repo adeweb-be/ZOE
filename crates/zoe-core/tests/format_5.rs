@@ -28,8 +28,9 @@
 //!   `Format`. An op 10, 11 or 12 of the log that breaks a rule of ADR
 //!   0067 fails the open that reads it with `Format`.
 //! - A new store holds none of the declared tables and none of the
-//!   declared rows. Its name is `ZOE format 6`: format 5 with the table
-//!   `vectors` (ADR 0071), which `tests/format_6.rs` tests.
+//!   declared rows. Its name is `ZOE format 7`: format 5 with the table
+//!   `vectors` (ADR 0071), which `tests/format_6.rs` tests, and the
+//!   identity of a store (ADR 0075), which `tests/format_7.rs` tests.
 
 mod common;
 
@@ -153,7 +154,7 @@ fn fill(store: &Store) {
 
 #[test]
 fn a_new_store_of_format_5_holds_no_declaration() {
-    assert_eq!(FORMAT_NAME, b"ZOE format 6");
+    assert_eq!(FORMAT_NAME, b"ZOE format 7");
     let vfs = MemVfs::new();
     let store = Store::open_vfs(vfs.clone()).unwrap();
     assert_eq!(store.stored_format().unwrap(), plain());

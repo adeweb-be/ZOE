@@ -50,6 +50,8 @@
 //! | `object_count` | the number of oids with a record in the tables, a deletion included (ADR 0033) |
 //! | `encryption` | the wrapped data key, in an encrypted store only (`seal`) |
 //! | `fork_base`, `fork_tid`, `fork_base_txn`, `fork_branch`, `fork_base_blob_dir` | in a fork only (`fork`) |
+//! | `identity` | the identity of the store, 16 random bytes (`pair`) |
+//! | `terms`, `standby`, `solo` | in a store of a pair of servers only (`pair`) |
 //!
 //! A frame is a 32-byte header, the typed-field slots, then the payload.
 //! The header fields are little-endian:
@@ -119,7 +121,10 @@
 //! `ZOE format 6` (ADR 0071) is format 5 with the table `vectors`, tag 6
 //! (`vectors`). This build has the vectors (`crate::vectors`). `declared` lists the
 //! declarations that make an open of a build without a mechanism refuse a
-//! store, and names the mechanism of each.
+//! store, and names the mechanism of each. `ZOE format 7` (ADR 0075) is
+//! format 6 with the row `identity` in each store, the rows `terms`,
+//! `standby` and `solo` of a pair of servers (`pair`), and the file
+//! `.identity` of the blob directory (`blob`).
 //!
 //! `Frames` gives how a store writes and reads its frames: the branch id
 //! of the store (ADR 0063), and the seal of an encrypted store (ADR 0065).
@@ -142,6 +147,7 @@ pub mod blob;
 pub mod declared;
 pub mod fork;
 pub mod outbox;
+pub mod pair;
 pub mod seal;
 pub(crate) mod text;
 pub mod vectors;
@@ -169,12 +175,18 @@ pub(crate) use codec::compressions;
 pub(crate) use codec::{decode as decode_payload, encode as encode_payload};
 
 /// The name and version of the format, in the `format` row of `meta`
-/// (ADR 0071, section "What format 6 declares"). A store of this format
+/// (ADR 0075, section "What format 7 declares"). A store of this format
 /// has the tables, the `meta` rows and the write-ahead log of
-/// `FORMAT_5_NAME`, and the table `vectors` when it uses the vectors. An
-/// open refuses a store with another name. `zoe migrate` moves a store of
+/// `FORMAT_6_NAME`, and the rows of `pair`. An open refuses a store with
+/// another name. `zoe migrate` moves a store of `FORMAT_6_NAME`,
 /// `FORMAT_5_NAME`, `FORMAT_4_NAME` or `FORMAT_3_NAME` to this format.
-pub const FORMAT_NAME: &[u8] = b"ZOE format 6";
+pub const FORMAT_NAME: &[u8] = b"ZOE format 7";
+
+/// The name of format 6 (ADR 0071): the tables, the `meta` rows and the
+/// write-ahead log of `FORMAT_5_NAME`, and the table `vectors` when the
+/// store uses the vectors. Its log is the log of this format. An open
+/// refuses it with a message that names `zoe migrate`.
+pub const FORMAT_6_NAME: &[u8] = b"ZOE format 6";
 
 /// The name of format 5 (ADR 0067): the tables, the `meta` rows and the
 /// write-ahead log of `FORMAT_4_NAME`, and the declarations of phase 7. Its

@@ -1610,7 +1610,8 @@ fn a_blob_directory_takes_one_open_store() {
     let parent = MemVfs::new();
     // This store opens before the blob directory exists.
     let late = Store::open_relocated(MemVfs::new(), parent.clone(), "shared").unwrap();
-    let first = Store::open_relocated(MemVfs::new(), parent.clone(), "shared").unwrap();
+    let own = MemVfs::new();
+    let first = Store::open_relocated(own.clone(), parent.clone(), "shared").unwrap();
     commit_new_blob(&first, b"committed");
     // A pending blob of the first store: a temporary file in tmp/.
     let pending = blob_file(&first, b"pending");
@@ -1634,7 +1635,7 @@ fn a_blob_directory_takes_one_open_store() {
 
     // The lock goes with the store that holds it.
     drop(first);
-    drop(Store::open_relocated(MemVfs::new(), parent, "shared").unwrap());
+    drop(Store::open_relocated(own, parent, "shared").unwrap());
 }
 
 #[test]

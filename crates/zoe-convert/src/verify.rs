@@ -334,12 +334,14 @@ pub fn missing_blob_dir(blobs: &Path) -> String {
     )
 }
 
-/// Return the message of a store with blob records whose blob directory
-/// `blobs` is the one of another store, for a tool that takes `--blob-dir`.
+/// Return the message of a store whose blob directory `blobs` is the one of
+/// another store, for a tool that takes `--blob-dir`.
 pub fn foreign_blob_dir(blobs: &Path) -> String {
     format!(
-        "the store has blobs, but the blob directory {} holds the blob files of another store: \
-         give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR)",
+        "the blob directory {} is the one of another store: \
+         give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR). \
+         When this directory is the one of the store, remove the file .identity in it: \
+         the next open for writes writes it again",
         blobs.display()
     )
 }

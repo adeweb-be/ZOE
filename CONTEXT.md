@@ -40,6 +40,10 @@ _Avoid_: attachment, binary
 The directory that holds the blob files of a store in ZODB's bushy layout: `blobs` in the store directory, or the directory that `blob-dir` gives; the store does not record it, so each open must give the same one.
 _Avoid_: blob store (that is the code of the core that reads and writes this directory; an S3 blob store is not built), blob cache
 
+**Identity**:
+16 random bytes that name one store, in its `meta` and in the file `.identity` of its blob directory; a copy of the files keeps it until `zoe new-identity` (ADR 0075).
+_Avoid_: store id, uuid, name (that is the name of a storage in `zoe serve`)
+
 **Backend**:
 The component that keeps the bytes of a store durable under the data model's keys; the core owns everything else.
 _Avoid_: driver, engine

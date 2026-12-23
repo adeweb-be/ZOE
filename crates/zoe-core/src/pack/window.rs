@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use crate::backend::{Back, Backend, Bytes, TxnMeta, WriteTxn};
 use crate::error::{Result, ZoeError};
+use crate::format::pair::{IDENTITY, Identity};
 use crate::format::window::{self, HEADER_LEN, WindowHeader, WindowState};
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::millis;
@@ -733,8 +734,10 @@ impl Store {
     /// counts the objects as a commit does. The last batch removes the
     /// header and sets W to the watermark that the header holds, or removes
     /// W when that is 0: the watermark before the pack, or a higher tid of
-    /// `Store::restore_pack_watermark`. A revert of a window whose revert
-    /// started goes on with no check.
+    /// `Store::restore_pack_watermark`. It also gives the store a new
+    /// identity (ADR 0075): a standby of the store does not follow a
+    /// revert. A revert of a window whose revert started goes on with no
+    /// check.
     ///
     /// A read-only store refuses it with `ReadOnly`, and a halted store
     /// with `Halted`. A batch of 0 is a batch of 1.
@@ -777,13 +780,22 @@ impl Store {
                 self.revert_kept(pack, batch, &mut report)?;
             }
         }
+        let identity = Identity::random()?;
+        let mut held = None;
         self.write_window(|write| {
             write.remove_window_row(&window::header_key(pack))?;
             match header.watermark {
-                Tid::ZERO => write.remove_pack_watermark(),
-                before => write.put_pack_watermark(before),
+                Tid::ZERO => write.remove_pack_watermark()?,
+                before => write.put_pack_watermark(before)?,
             }
+            let pair = lock(&self.pair);
+            held = Some((pair, self.blobs().change_identity(identity)?));
+            write.put_pair_row(IDENTITY, Some(identity.as_bytes()))
         })?;
+        if let Some((mut pair, change)) = held {
+            pair.identity = identity;
+            change.finish()?;
+        }
         Ok(report)
     }
 

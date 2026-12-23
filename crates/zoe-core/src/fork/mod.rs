@@ -51,6 +51,7 @@ use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
+use crate::format::pair::PairRows;
 use crate::format::{self, Frames, KeySpace, fork, outbox};
 use crate::kv::{self, Flavour, Swept};
 use crate::pack::PackCap;
@@ -784,6 +785,10 @@ impl WriteTxn for ForkWrite<'_> {
         self.inner.migrate_format()
     }
 
+    fn put_pair_row(&mut self, row: &'static str, value: Option<&[u8]>) -> Result<()> {
+        self.inner.put_pair_row(row, value)
+    }
+
     fn remove_derivations(&mut self, oid: Oid, tid: Tid) -> Result<u64> {
         self.inner.remove_derivations(oid, tid)
     }
@@ -1414,6 +1419,10 @@ impl Backend for ForkBackend {
         self.overlay.write_previous_format_for_test()
     }
 
+    fn pair_rows(&self) -> Result<PairRows> {
+        self.overlay.pair_rows()
+    }
+
     fn stored_format(&self) -> Result<Option<StoredFormat>> {
         self.overlay.stored_format()
     }
@@ -1696,8 +1705,8 @@ pub(crate) fn check_base_format(dir: &Path) -> Result<()> {
 
 /// Fail with `Fork` unless the base of the fork in the folder `dir`, with
 /// the fork rows `info`, is a store of the format of this build. `zoe
-/// migrate` calls it before it moves a fork of format 5 (ADR 0071, section
-/// "What format 6 declares"): a fork moves after its base. The call reads
+/// migrate` calls it before it moves a fork of format 6 or of format 5 (ADR
+/// 0075, section "What format 7 declares"): a fork moves after its base. The call reads
 /// the base with the read-only database of redb and never writes it. A
 /// fork outside a folder (`None`), a base in memory and a base that does
 /// not read fail too: the call moves no fork whose base it did not read.

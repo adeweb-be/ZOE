@@ -141,7 +141,7 @@ def test_an_aborted_blob_leaves_no_file_on_the_server(path, tmp_path):
         name
         for _, _, files in os.walk(path / "blobs")
         for name in files
-        if name != ".layout"
+        if name not in (".layout", ".identity")
     ]
     assert blob_files == []
 

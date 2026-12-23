@@ -56,7 +56,7 @@ The column "Not built" names each part of the design that does not exist yet. Th
 | Server | [`zoe serve`](../guide/server.md): the ZEO protocol and the ZOE extensions, named storages, read-only stores, TLS, unix sockets, the maintenance mode, the change feed; [health, metrics, logs and traces](../guide/monitoring.md) | the reload of a certificate; the readiness of a replica, and reads during a failover (F27); a fork made through the server |
 | Native client | [`zoe.zeo.ClientStorage`](../guide/clients.md): the storage API of ZEO's client, a connection pool, the cache in memory or in a file, blobs, TLS, several addresses | the shared cache of a node (F38); call timeouts in `zoe-client`; the awaitables of the async interface, such as `aprefetch`; an encrypted client key (`password-function`); v1 server certificates |
 | `zoe.plone` | the ids of `portal_uidgenerator`; the merge policy from the schemas; `WorkflowHistory` and `PrincipalProperties`; the opt-in [backends](../guide/plone.md#the-backends); `ZoeTextIndex`; `@search` over texts and vectors; the writes-on-GET report | a session data manager |
-| Tools | the [commands of `zoe`](../reference/cli.md): conversion from and to `Data.fs`, verify, scrub, migrate, rename, export, pack, fork, rekey, backup, restore, feed, admin, index rebuilds, replay | the RelStorage and ZOE-to-ZOE converters (F14); dumps to a bucket, a backup through the server, continuous backup with point-in-time recovery (N15) |
+| Tools | the [commands of `zoe`](../reference/cli.md): conversion from and to `Data.fs`, verify, scrub, migrate, new identity, rename, export, pack, fork, rekey, backup, restore, feed, admin, index rebuilds, replay | the RelStorage and ZOE-to-ZOE converters (F14); dumps to a bucket, a backup through the server, continuous backup with point-in-time recovery (N15) |
 | MCP | "MCP server, `zoe mcp`"; "The answer cache" | a role that writes; the gateway `@mcp` |
 | Loupe | on a store folder or a `zoe serve`, [the screens](../guide/loupe.md): objects, history, space, writes on GET, operations; the editor and the undo of one transaction, in expert mode; on a folder, inbound references; on a server, the live tail | lock waits, conflicts and sizes in the live tail; classes with no module in the integrity check; a point-in-time restore into a fork; a BTree insert that splits the root or an inner node, and a removal that empties the first bucket of an inner node; Plone-aware writes in a folder that keeps an order; the list of classes for a create; the create and copy of a blob; the undo of several transactions at once; the converter screen; on a server, inbound references, the dry run of a pack, the close of one client and the replication lag; a test on a real classic ZEO server |
 | Catalog and retrieval | the [catalog mirror](../guide/plone.md#the-catalog-backend) and `catalog_query`, in the process and through a server; the native [text index](../guide/plone.md#the-text-index); [vectors](../guide/plone.md#the-vectors-and-search) in `builtin` or `qdrant`, and hybrid search; the catalog repair | the projection (F19); the reference index (F33); snippets, and fuzzy matching and boosts in `@search` (F18) |
@@ -73,7 +73,7 @@ ZOE, the Zope Object Engine, is the project name: an anagram of ZEO, a first nam
 | --- | --- |
 | Rust crates | `zoe-core`, `zoe-server`, `zoe-client`, `zoe-py`, `zoe-catalog`, `zoe-vectors`, `zoe-mcp`, `zoe-bench`, `zoe-loupe`, `zoe-pickle`, `zoe-convert`, `zoe-wire` |
 | Python | distribution `zoedb`, extras `plone` and `uri`; import `zoe` and `zoe.plone`, with the modules of the [Python API](../reference/python-api.md) |
-| CLI | `zoe` with `serve`, `pack`, `backup`, `restore`, `verify`, `scrub`, `convert`, `fork`, `feed`, `rename-class`, `export`, `admin`, `mcp`, `migrate`, `catalog` (`rebuild-text`, `rebuild-vectors`), `replay`, `rekey` |
+| CLI | `zoe` with `serve`, `pack`, `backup`, `restore`, `verify`, `scrub`, `convert`, `fork`, `feed`, `rename-class`, `export`, `admin`, `mcp`, `migrate`, `new-identity`, `catalog` (`rebuild-text`, `rebuild-vectors`), `replay`, `rekey` |
 | `zope.conf` | `%import zoe`, then `<zoe>`, `<zoeclient>` or `<zoe-server>` |
 | URI scheme | `zoe://` |
 | environment | `ZOE_*`: a twin for each key of `<zoe>` and each option of the CLI |
@@ -81,7 +81,7 @@ ZOE, the Zope Object Engine, is the project name: an anagram of ZEO, a first nam
 | metrics | `zoe_*` |
 | container image | `ghcr.io/adeweb-be/zoe` |
 | Kubernetes label | `app.kubernetes.io/name: zoe` |
-| on-disk format | `ZOE format 6`; a new name needs a step of `zoe migrate` |
+| on-disk format | `ZOE format 7`; a new name needs a step of `zoe migrate` |
 | desktop app | Loupe, `dev.adeweb.zoe.loupe` |
 
 ## Context
@@ -224,13 +224,17 @@ Each table of a store is a *key space*, with its own keys and one kind of value.
 - **Texts.** `text_deltas` holds each change of an indexed text (F18, ADR 0060), and `text_txn` the changes of each transaction. `vectors` holds the embeddings (ADR 0071).
 - **Work after the commit** (F34, ADR 0064). `outbox` holds the messages, `outbox_consumers` the position of each consumer, and `derivations` the values computed from records.
 - **Pack** (ADR 0066). `pack_window` holds the retention window, `pack_marks` the marks, and `pack_kept` the marked revisions that a pack moved.
-- **The store itself.** `meta` holds the format name, the last tid and the next oid of the tables, the pack watermark, the object count (ADR 0033), the wrapped data key (ADR 0065) and the base of a fork (ADR 0063).
+- **The store itself.** `meta` holds the format name, the last tid and the next oid of the tables, the pack watermark, the object count (ADR 0033), the wrapped data key (ADR 0065), the base of a fork (ADR 0063), the identity of the store and the rows of a pair of servers (ADR 0075).
 
 **Why this layout.** The versions of one object are neighbours, in tid order. So `loadBefore` is one scan back from a tid, `loadSerial` is one lookup, and MVCC and `history()` need no structure of their own.
 
 **The log.** The directory `wal/` holds the commits that the tables do not hold yet (see "The write-ahead log").
 
-**The format name.** A change of these tables or of their bytes takes a new format name. An open takes `ZOE format 6` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 5, 4 or 3. ADR 0067 and ADR 0071 declare the formats 5 and 6, and the module docs of `crates/zoe-core/src/format/` give the bytes.
+**The format name.** A change of these tables or of their bytes takes a new format name. An open takes `ZOE format 7` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 6, 5, 4 or 3. ADR 0067, ADR 0071 and ADR 0075 declare the formats 5, 6 and 7, and the module docs of `crates/zoe-core/src/format/` give the bytes.
+
+**The identity** (ADR 0075). Each store has an identity, 16 random bytes, and its blob directory holds the same one. The creation of a store makes it, and so does `zoe migrate` for a store of an older format. A fork, a restore, a conversion and the revert of a pack make a new one, because the store no longer has the history of the other. A copy of the files keeps it: [`zoe new-identity`](../reference/cli.md#zoe-new-identity) gives the copy its own.
+
+**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. No server uses them yet.
 
 ### KV namespaces (F31, ADR 0043)
 
@@ -404,6 +408,7 @@ The blob store is the directory `blobs/`, or that of `blob-dir`, in ZODB's `Bush
 
 - **The order.** The finish syncs an intent file that names the tid and the oids, moves each file into its place, then writes the blob records with the records. So a crash never leaves a blob record without its file.
 - **After a crash**, a writer open removes the files that an intent file names and that have no blob record, in the store or in an open retention window. It keeps the files of the clients of a shared blob directory.
+- **The right directory.** The file `.identity` of the directory holds the identity of the store, as 32 hexadecimal digits. A writer open refuses a directory with another identity, with `ForeignBlobDir`, and changes nothing in it. A directory without the file, such as the one of an older format, gets it after the other checks of the open (ADR 0023).
 - **Errors.** A file that cannot go into its place fails only its own commit. A failed sync halts the store.
 - **Reads** through the core check the size and the BLAKE3 hash, and a mismatch is `CorruptBlob` (N13). In the process, `loadBlob` gives a path, and ZODB reads that file with no check.
 

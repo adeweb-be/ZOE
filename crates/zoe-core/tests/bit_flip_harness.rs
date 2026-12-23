@@ -143,7 +143,7 @@ use zoe_core::testing::format::{
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    Codec, Compression, Migrated, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store,
+    Codec, Compression, Identity, Migrated, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store,
     SystemClock, Tid, ZoeError,
 };
 
@@ -514,11 +514,12 @@ fn open_sealed(vfs: MemVfs, without_key: bool) -> zoe_core::Result<Store> {
 
 /// Commit 100 restore transactions on 40 oids in `vfs`: records in several
 /// revisions, compressed records, deletions and blobs. The tables are large
-/// enough to have branch pages. The tids and the
-/// data depend on nothing else, so the database file is the same at each
-/// run.
+/// enough to have branch pages. The identity, the tids and the data depend
+/// on nothing else, so the database file is the same at each run.
 fn build(vfs: &MemVfs) -> Model {
-    build_with(open_vfs(vfs.clone()).unwrap(), true)
+    let identity = Identity::from_bytes([7; 16]);
+    let store = testing::with_identity(identity, || open_vfs(vfs.clone()));
+    build_with(store.unwrap(), true)
 }
 
 /// Commit the transactions of `build` in `store`, with blobs when `blobs`

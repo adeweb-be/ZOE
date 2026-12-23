@@ -34,7 +34,9 @@
 //! reads its fork rows, and checks each frame against the branch id of
 //! `fork_branch`. The row `encryption` (ADR 0065) holds the data key of an
 //! encrypted store: `initialise` writes it with the row `format`, and each
-//! open reads it before any frame (`crypt::frames`).
+//! open reads it before any frame (`crypt::frames`). `ZOE format 7` declares
+//! the row `identity`, which `initialise` writes too, and the rows of a pair
+//! of servers (`format::pair`, ADR 0075).
 //!
 //! `read` holds the `Backend` trait of the backend, `write` its write
 //! transaction, `kv` the tables of the KV namespaces, `text` the tables
@@ -58,6 +60,7 @@ use crate::clock::Clock;
 use crate::crypt::{self, Given, WrappingKey};
 use crate::error::{Result, ZoeError};
 use crate::fork::ForkInfo;
+use crate::format::pair::{self, Identity, PairRows};
 use crate::format::seal::{ENCRYPTION, ROW_LEN};
 use crate::format::{self, Compression, Frames, KeySpace};
 use crate::types::{Oid, Tid};
@@ -88,6 +91,10 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const KV_EPHEMERAL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv_ephemeral");
 const KV_DURABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv_durable");
 const KV_EXPIRY: TableDefinition<&[u8], ()> = TableDefinition::new("kv_expiry");
+
+/// The names of the older formats whose log is the log of this format. The
+/// move of such a store folds nothing (`RedbBackend::migrate_unfolded`).
+pub(crate) const UNFOLDED: [&[u8]; 2] = [format::FORMAT_6_NAME, format::FORMAT_5_NAME];
 
 const META_FORMAT: &str = "format";
 const META_LAST_TID: &str = "last_tid";
@@ -272,6 +279,23 @@ fn decode_object_count(value: Option<&[u8]>) -> Result<u64> {
         .ok_or_else(|| ZoeError::Format("the object count is missing or is not 8 bytes".to_owned()))
 }
 
+/// Write a new identity into `meta`, for a store that has none. An identity
+/// that decodes stays, so the file `.identity` of the blob directory stays
+/// right. Return the change of the bytes of the rows.
+fn put_missing_identity(meta: &mut redb::Table<'_, &'static str, &'static [u8]>) -> Result<i64> {
+    let held = meta.get(pair::IDENTITY).map_err(backend)?;
+    if held.is_some_and(|value| pair::decode_identity(value.value()).is_some()) {
+        return Ok(0);
+    }
+    let identity = Identity::random()?;
+    let value = &identity.as_bytes()[..];
+    let old = meta
+        .insert(pair::IDENTITY, value)
+        .map_err(backend)?
+        .map(|old| old.value().len());
+    Ok(rows::put(pair::IDENTITY.len(), value.len(), old))
+}
+
 /// Why an open opens a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
@@ -337,8 +361,8 @@ pub(crate) struct RedbBackend {
 }
 
 impl RedbBackend {
-    /// Write the tables and the `meta` rows of an empty store, with the row
-    /// `encryption` `encryption` of an encrypted store.
+    /// Write the tables and the `meta` rows of an empty store, with a new
+    /// identity and the row `encryption` `encryption` of an encrypted store.
     pub(crate) fn initialise(db: &Database, encryption: Option<&[u8; ROW_LEN]>) -> Result<()> {
         let txn = db.begin_write().map_err(backend)?;
         {
@@ -357,6 +381,7 @@ impl RedbBackend {
                 .map_err(backend)?;
             meta.insert(META_OBJECT_COUNT, &format::encode_u64(0)[..])
                 .map_err(backend)?;
+            put_missing_identity(&mut meta)?;
             if let Some(row) = encryption {
                 meta.insert(ENCRYPTION, &row[..]).map_err(backend)?;
             }
@@ -368,7 +393,8 @@ impl RedbBackend {
     /// section 1): the rows of `initialise` with the last tid `last_tid`,
     /// the next oid `next_oid` and the object count `object_count` of the
     /// base at the fork tid, then the fork rows `rows` and the row
-    /// `encryption` of an encrypted overlay, in one write transaction.
+    /// `encryption` of an encrypted overlay, in one write transaction. The
+    /// overlay has its own identity.
     pub(crate) fn initialise_fork(
         db: &Database,
         last_tid: Tid,
@@ -394,6 +420,7 @@ impl RedbBackend {
                 .map_err(backend)?;
             meta.insert(META_OBJECT_COUNT, &format::encode_u64(object_count)[..])
                 .map_err(backend)?;
+            put_missing_identity(&mut meta)?;
             for (key, value) in rows.encode()? {
                 meta.insert(key, &value[..]).map_err(backend)?;
             }
@@ -475,16 +502,16 @@ impl RedbBackend {
         Ok(name.map(|v| v.value().to_vec()).unwrap_or_default())
     }
 
-    /// Move the store of format 5 in `db` to this format, for `zoe migrate`
-    /// (ADR 0071, section "What format 6 declares"): check that the store
-    /// holds no table `vectors`, then write the row `format`, in one write
-    /// with a sync. The log of format 5 is the log of this format, so the
-    /// call folds nothing. It reads no frame and needs no key, so an
-    /// encrypted store moves too. A store of another format fails with
-    /// `Format`. A store that holds the table `vectors` fails with `Format`
-    /// that names the vectors: format 5 does not declare it. Neither gets a
+    /// Move the store of format 6 or of format 5 in `db` to this format, for
+    /// `zoe migrate` (ADR 0075, section "What format 7 declares"): write the
+    /// row `identity` and the row `format`, in one write with a sync. The
+    /// log of these formats is the log of this format, so the call folds
+    /// nothing. It reads no frame and needs no key, so an encrypted store
+    /// moves too. A store of another format fails with `Format`. A store of
+    /// format 5 that holds the table `vectors` fails with `Format` that
+    /// names the vectors: format 5 does not declare it. Neither gets a
     /// write.
-    pub(crate) fn migrate_format_5(db: &Database) -> Result<()> {
+    pub(crate) fn migrate_unfolded(db: &Database) -> Result<()> {
         use redb::TableHandle;
 
         let txn = db.begin_write().map_err(backend)?;
@@ -496,12 +523,12 @@ impl RedbBackend {
             let mut meta = txn.open_table(META).map_err(backend)?;
             let name = meta.get(META_FORMAT).map_err(backend)?;
             let name = name.map(|v| v.value().to_vec()).unwrap_or_default();
-            if name != format::FORMAT_5_NAME {
+            if !UNFOLDED.contains(&&name[..]) {
                 return Err(ZoeError::Format(
                     String::from_utf8_lossy(&name).into_owned(),
                 ));
             }
-            if vectors {
+            if vectors && name == format::FORMAT_5_NAME {
                 return Err(ZoeError::Format(format!(
                     "the store of {} holds the table `{}`, and that format does not declare \
                      the vectors",
@@ -509,6 +536,7 @@ impl RedbBackend {
                     format::vectors::VECTORS
                 )));
             }
+            put_missing_identity(&mut meta)?;
             meta.insert(META_FORMAT, format::FORMAT_NAME)
                 .map_err(backend)?;
         }
@@ -546,10 +574,11 @@ impl RedbBackend {
 
     /// Open the store in `db` and check its format.
     ///
-    /// The open reads the row `format` first. A store of `FORMAT_5_NAME`,
-    /// `FORMAT_4_NAME` or `FORMAT_3_NAME` fails with `Format`, and the
-    /// message names `zoe migrate`. With `migrating`, a store of format 4
-    /// or 3 opens. Any other format name fails the open with `Format`. Then
+    /// The open reads the row `format` first. A store of `FORMAT_6_NAME`,
+    /// `FORMAT_5_NAME`, `FORMAT_4_NAME` or `FORMAT_3_NAME` fails with
+    /// `Format`, and the message names `zoe migrate`. With `migrating`, a
+    /// store of format 4 or 3 opens. Any other format name fails the open
+    /// with `Format`. Then
     /// the open refuses a store that holds a declaration whose mechanism
     /// this build does not have (`declared`), with `Format` that names the
     /// mechanism, before it reads any other row. Every open refuses an
@@ -570,7 +599,9 @@ impl RedbBackend {
     /// a second time. The row counts only when its frame passes the
     /// checksum under its key. So a damaged key cannot raise the last tid.
     ///
-    /// A store must have `object_count`.
+    /// A store must have `object_count` and `identity`. A row of
+    /// `format::pair` that does not decode fails the open with `Format`,
+    /// and the message names the row.
     ///
     /// The open reads the fork rows of an overlay (`ForkInfo::read`). A
     /// fork row that is missing or does not decode fails the open with
@@ -589,10 +620,10 @@ impl RedbBackend {
                 Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec()))
             };
             let format_name = read(META_FORMAT)?.unwrap_or_default();
-            // The step from format 5 opens no store: `Store::migrate_in`
-            // writes the name alone.
+            // The step from format 6 or 5 opens no store
+            // (`migrate_unfolded`).
             let folded = [format::FORMAT_4_NAME, format::FORMAT_3_NAME].contains(&&format_name[..]);
-            let older = folded || format_name == format::FORMAT_5_NAME;
+            let older = folded || UNFOLDED.contains(&&format_name[..]);
             if older && !(migrating && folded) {
                 return Err(ZoeError::Format(format!(
                     "{}: run `zoe migrate STORE` to move the store to {}",
@@ -607,6 +638,9 @@ impl RedbBackend {
             }
             declared::refuse_held(&txn)?;
             declared::refuse_sealed_vectors(&txn)?;
+            if !older {
+                PairRows::read(read)?;
+            }
             let fork = ForkInfo::read(read)?;
             let branch = fork
                 .as_ref()

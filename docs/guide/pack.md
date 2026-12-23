@@ -155,6 +155,8 @@ The revert gives back the records, the transactions, the text deltas, the kept r
 
 A revert that stops, such as at a crash, leaves the store in a state that no other process opens: the message names `zoe pack --revert`. Run it again to finish the revert.
 
+The revert gives the store a new identity, in the store and in its blob directory: its history is no longer the one that a copy of the files has.
+
 `zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so.
 
 A chain of dumps that started after the pack does not hold the rows that a revert gives back, so a restore of it gives a store without them. After the revert, the next `zoe backup` into its directory fails: write a new full dump into a new directory (see [A revert and the chain of dumps](backup-restore.md#a-revert-and-the-chain-of-dumps)). A chain that started before the pack holds the rows, and goes on.
