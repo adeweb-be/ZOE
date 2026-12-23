@@ -209,7 +209,7 @@ The native client takes the arguments of `ZEO.ClientStorage` with the meaning th
 
 | Argument | Default | Value |
 | --- | --- | --- |
-| `addr` | necessary | A `(host, port)` tuple, the path of a unix domain socket as a str, a port of `127.0.0.1` as an `int`, or a list of tuples and paths. An empty host is `127.0.0.1`. The client connects to all of them at once, keeps the first server that registers, and closes the other connections. |
+| `addr` | necessary | A `(host, port)` tuple, the path of a unix domain socket as a str, a port of `127.0.0.1` as an `int`, or a list of tuples and paths. An empty host is `127.0.0.1`. The client connects to all of them at once, keeps the first server that registers, and closes the other connections. While one address does not answer, it tries the addresses that refused it again. |
 | `read_only_fallback` | `False` | With `True`, the client takes a writable server before a read-only one. It takes a read-only server only when every other address ended, so an address that never answers delays the open by 5 seconds, or until the end of `wait_timeout` when it comes first. On a read-only server, it tries a writable one every `disconnect_poll` seconds, and moves to the first one that registers. |
 | `wait` | `True` | With `True`, the open waits for a server and for the verification of the cache file. With `False`, it returns at once, and the client connects in the background. |
 | `wait_timeout` | `None`: 30 | The longest wait for a server, in seconds, at the open and before a call. |
