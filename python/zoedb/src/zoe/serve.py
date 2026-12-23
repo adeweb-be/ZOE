@@ -67,6 +67,7 @@ KEYS = (
     "mcp-principal-history",
     "mcp-answers-memory",
     "replication-listen",
+    "read-listen",
     "peer",
     "peer-tls-ca",
     "replication-timeout",
