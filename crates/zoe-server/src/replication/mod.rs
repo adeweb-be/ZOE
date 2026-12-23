@@ -4,12 +4,14 @@
 //! `leader` serves the port. `message` holds the messages of the stream.
 //! `reader` reads a stream, and `backup` writes it into a dump, for
 //! `zoe backup --server`. `terms` decides what a store does to follow a
-//! leader.
+//! leader, and `start` what a server does with its stores when it starts.
 
 mod backup;
 mod leader;
 mod message;
 mod reader;
+#[cfg_attr(not(test), expect(dead_code))]
+mod start;
 #[cfg_attr(not(test), expect(dead_code))]
 mod terms;
 

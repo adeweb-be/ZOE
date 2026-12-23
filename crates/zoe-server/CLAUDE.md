@@ -17,7 +17,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -179,6 +179,8 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The leader keeps only weak references to the stores, and upgrades one for one step. Else a stream keeps a store open at a stop.
 - A change of a message is a change of the wire: `VERSION` of `message.rs`, and a reader also reads the version before it. An unknown key of `hello` or `welcome` is not an error.
 - `zoe backup --server` ends the connection before it writes the dump, so a pack waits for the stream only.
+- The reader decides about its own store (`terms::next_step`), from both lists of terms. It never trusts the answer of the leader alone: only the reader knows its row `solo` and the end of its tables.
+- A change of `start::start` keeps this: of two servers that ask each other, at most one leads.
 
 ### TLS and the read-only clients
 
