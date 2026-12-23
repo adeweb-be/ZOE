@@ -21,8 +21,12 @@
 //! is open, the file of the store grows with each commit. `WRITE_WAIT`
 //! bounds a reader that stops there.
 //!
-//! **The reader** sends only `confirm` after its `hello`. The leader reads
-//! it and does not use it. Any other bytes end the connection.
+//! **The reader** sends only `confirm` after its `hello`. Any other bytes
+//! end the connection. A reader that says `standby` is the standby of a
+//! server with a peer: its confirmations go to `leading`, and it gets each
+//! commit after its sync. Each other reader, such as a backup, gets a commit
+//! only after the standby confirmed it: a failover can lose the others. The
+//! leader does not use the confirmations of these readers.
 //!
 //! The task holds no store while it waits. The code reaches its tasks, its
 //! threads and the time only through `Runtime`, and takes a stream of
@@ -32,16 +36,17 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::sync::{Notify, watch};
 use zoe_core::{
-    BlobReader, BlobRecord, FORMAT_NAME, Item, Oid, Rows, Store, Stream, Streamed, Tid, ZoeError,
-    fill,
+    BlobReader, BlobRecord, FORMAT_NAME, Item, Oid, Rows, RowsOf, Store, Stream, Streamed, Tid,
+    ZoeError, fill,
 };
 
+use super::leading::{Confirmations, Standby, What};
 use super::message::{
     self, Follows, FromLeader, FromReader, Hello, MAX_READER_FRAME, Refusal, VERSION, Welcome,
 };
@@ -88,22 +93,26 @@ struct Served {
     packs: Places,
     /// The places of the streams.
     streams: Places,
+    /// The confirmations of the standby, when the server has a peer.
+    confirmations: Option<Arc<Confirmations>>,
 }
 
 impl Leader {
     /// Return the replication port of `storages`.
     pub(crate) fn new(storages: &[Arc<NamedStorage>]) -> Self {
-        let served = storages.iter().map(|storage| storage.replicated());
-        let storages: Vec<_> = served
-            .map(|(name, store, metrics, published, packs)| Served {
+        let served = storages.iter().map(|storage| {
+            let (name, store, metrics, published, packs) = storage.replicated();
+            Served {
                 name,
                 store,
                 metrics,
                 published,
                 packs,
                 streams: Places::new(STREAMS as usize),
-            })
-            .collect();
+                confirmations: storage.confirmations().cloned(),
+            }
+        });
+        let storages: Vec<_> = served.collect();
         Self {
             pool: Pool::new(
                 NonZeroUsize::new(Self::threads(storages.len())).unwrap_or(NonZeroUsize::MIN),
@@ -154,6 +163,9 @@ impl End {
 
 /// The wait for the end of the messages of the reader.
 type Incoming = Pin<Box<dyn Future<Output = End> + Send>>;
+
+/// The standby at the other side of a connection, from its `welcome` on.
+type Seat = Arc<OnceLock<Standby>>;
 
 /// Serve the reader `peer` on `stream` until the connection ends, or until
 /// `stopping` tells that the server stops. `tls` tells if the bytes go
@@ -215,9 +227,11 @@ pub(crate) async fn serve<S>(
         },
     };
     let now = runtime.now();
+    let standby = Seat::default();
     let mut connection = Connection {
         writer,
-        incoming: Box::pin(incoming(reader)),
+        incoming: Box::pin(incoming(reader, Arc::clone(&standby))),
+        standby,
         runtime,
         stopping,
         number: 0,
@@ -236,6 +250,7 @@ pub(crate) async fn serve<S>(
         connection,
         served,
         pool: &leader.pool,
+        live: false,
     };
     let last = hello.last;
     let end = match link.welcome(hello, tls, &peer).await {
@@ -251,6 +266,9 @@ pub(crate) async fn serve<S>(
         Ok(None) => return,
         Err(end) => end,
     };
+    if let Some(standby) = link.connection.standby.get() {
+        standby.leave();
+    }
     let from = last.repr();
     match end {
         End::Bad | End::Slow | End::Packed => tracing::warn!(
@@ -297,12 +315,19 @@ fn refused(hello: &Hello) -> Option<Refusal> {
 }
 
 /// Read the messages of the reader until its side ends, or until it sends
-/// something else than `confirm`.
-async fn incoming<R: AsyncRead + Unpin>(mut reader: R) -> End {
+/// something else than `confirm`. The confirmations of `standby` count.
+async fn incoming<R: AsyncRead + Unpin>(mut reader: R, standby: Seat) -> End {
     loop {
         match frame::read(&mut reader, MAX_READER_FRAME).await {
             Ok(Some(payload)) => match FromReader::decode(&payload) {
-                Ok(FromReader::Confirm(_)) => {}
+                Ok(FromReader::Confirm(number)) => {
+                    if standby
+                        .get()
+                        .is_some_and(|standby| !standby.confirm(number))
+                    {
+                        return End::Bad;
+                    }
+                }
                 Ok(FromReader::Hello(_)) | Err(_) => return End::Bad,
             },
             Err(error) if error.kind() == io::ErrorKind::InvalidData => return End::Bad,
@@ -332,6 +357,7 @@ impl Drop for Open {
 struct Connection<S> {
     writer: WriteHalf<S>,
     incoming: Incoming,
+    standby: Seat,
     runtime: Arc<dyn Runtime>,
     stopping: Stopping,
     /// The number of the last message.
@@ -346,9 +372,33 @@ struct Connection<S> {
 impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
     /// Write `message`, then a `beat` when one is due.
     async fn send(&mut self, message: FromLeader) -> Result<(), End> {
-        self.write(message).await?;
-        if self.runtime.now().saturating_sub(self.beaten) >= BEAT {
-            self.beat().await?;
+        self.send_all(std::iter::once(message), None).await
+    }
+
+    /// Write `messages`, whose last one ends `what`, and each `beat` that is
+    /// due.
+    async fn send_all(
+        &mut self,
+        messages: impl Iterator<Item = FromLeader> + Send,
+        mut what: Option<What>,
+    ) -> Result<(), End> {
+        let mut messages = messages.peekable();
+        while let Some(message) = messages.next() {
+            let ends = if messages.peek().is_none() {
+                what.take()
+            } else {
+                None
+            };
+            if let Some(standby) = self.standby.get() {
+                standby.writes(self.number + 1, ends);
+            }
+            self.write(message).await?;
+            if let Some(standby) = self.standby.get() {
+                standby.wrote(self.number);
+            }
+            if self.runtime.now().saturating_sub(self.beaten) >= BEAT {
+                self.beat().await?;
+            }
         }
         Ok(())
     }
@@ -356,10 +406,13 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
     async fn beat(&mut self) -> Result<(), End> {
         self.beaten = self.runtime.now();
         let published = self.published.as_ref().map(|last| *last.borrow());
-        match published {
-            Some(last) => self.write(FromLeader::Beat(last)).await,
-            None => Ok(()),
+        let Some(last) = published else {
+            return Ok(());
+        };
+        if let Some(standby) = self.standby.get() {
+            standby.writes(self.number + 1, None);
         }
+        self.write(FromLeader::Beat(last)).await
     }
 
     /// Write the frame of `message`. The end of the reader, the stop and a
@@ -444,7 +497,9 @@ impl From<ZoeError> for Failure {
 type Started = (Welcome, Option<Stream>);
 
 /// Check `hello` against `store`, and open the stream of its reader.
-/// `woken` gets a permit after each write of the store.
+/// `woken` gets a permit after each write of the store. The transactions
+/// that a standby holds count as confirmed from here: it got a commit that
+/// waits only after a whole state.
 fn start(
     store: &Weak<Store>,
     hello: &Hello,
@@ -454,6 +509,11 @@ fn start(
     let store = store.upgrade().ok_or(Failure::Closed)?;
     let identity = store.identity();
     let encrypted = store.is_encrypted();
+    let ours = hello.identity.is_none_or(|theirs| theirs == identity);
+    let goes_on = ours && hello.last != Tid::ZERO && store.stream_goes_on(hello.last)?;
+    if hello.standby && goes_on {
+        store.confirm(hello.last);
+    }
     let mut welcome = Welcome {
         version: VERSION,
         identity: Some(identity),
@@ -470,7 +530,7 @@ fn start(
             "tls",
             "the store is encrypted: its stream needs TLS on the replication port",
         ))
-    } else if hello.identity.is_some_and(|theirs| theirs != identity) {
+    } else if !ours {
         Some(Refusal::new(
             "identity",
             "the store of the reader is another store",
@@ -483,12 +543,15 @@ fn start(
         return Ok((welcome, None));
     }
     let mut from = Tid::ZERO;
-    if hello.last != Tid::ZERO && store.stream_goes_on(hello.last)? {
+    if goes_on {
         welcome.follows = Follows::Follow;
         from = hello.last;
     }
     let woken = Arc::clone(woken);
-    let stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
+    let mut stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
+    if !hello.standby {
+        stream.confirmed_only();
+    }
     Ok((welcome, Some(stream)))
 }
 
@@ -529,6 +592,8 @@ struct Link<'a, S> {
     connection: Connection<S>,
     served: &'a Served,
     pool: &'a Pool,
+    /// The next part comes after the end of a state.
+    live: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
@@ -568,10 +633,15 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
         let share = self.connection.wait(self.served.packs.share()).await?;
         let woken = Arc::new(Notify::new());
         let wake = Arc::clone(&woken);
+        let standby = hello.standby;
         let (welcome, stream) = self
             .read(move |store| start(store, &hello, tls, &wake))
             .await?;
         if let Some(stream) = stream {
+            if standby && let Some(confirmations) = &self.served.confirmations {
+                let seat = &self.connection.standby;
+                seat.get_or_init(|| confirmations.join(stream.position()));
+            }
             self.connection.send(FromLeader::Welcome(welcome)).await?;
             return Ok(Some((stream, woken, share)));
         }
@@ -604,11 +674,23 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
         if share.is_none() && !stream.is_live() {
             *share = Some(self.connection.wait(self.served.packs.share()).await?);
         }
+        let was_live = stream.is_live();
         let (stream, parts) = self.read(move |store| step(store, stream)).await?;
         let parts = parts.ok_or(End::Packed)?;
-        let waits = parts.is_empty() && stream.is_live();
+        // A live stream with no part can go back to the tables. Then the
+        // next step gives a part. Otherwise nothing waits, or the stream
+        // waits for a confirmation.
+        let goes_back = was_live && !stream.is_live();
+        let waits = parts.is_empty() && !goes_back;
+        self.live = was_live;
         for part in parts {
             self.part(part).await?;
+        }
+        if let Some(standby) = self.connection.standby.get() {
+            standby.gave(stream.position());
+            if self.live && !stream.is_live() {
+                standby.went_back();
+            }
         }
         // The blobs of the step are sent too, so a pack can run.
         if stream.is_live() {
@@ -635,14 +717,20 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                         self.blob(*oid, tid, *blob).await?;
                     }
                 }
-                for message in message::transaction(commit) {
-                    self.connection.send(message).await?;
-                }
+                // The state holds a part of the writes of a transaction that
+                // is not live, so its end confirms the transaction.
+                let what = self.live.then_some(What::Commit(tid));
+                let messages = message::transaction(commit);
+                self.connection.send_all(messages, what).await?;
             }
             Streamed::Rows(rows) => self.rows(rows).await?,
             Streamed::Sequence { name, end } => {
-                let message = FromLeader::Sequence { name, end };
-                self.connection.send(message).await?;
+                let what = What::Sequence {
+                    name: name.clone(),
+                    end,
+                };
+                let message = std::iter::once(FromLeader::Sequence { name, end });
+                self.connection.send_all(message, Some(what)).await?;
             }
             Streamed::Packed { tid, garbage } => {
                 let message = FromLeader::Packed { tid, garbage };
@@ -664,10 +752,11 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                 self.blob(*oid, *tid, *blob).await?;
             }
         }
-        for message in message::rows(rows) {
-            self.connection.send(message).await?;
-        }
-        Ok(())
+        let ends = rows.of == RowsOf::Watermark && !rows.items.is_empty();
+        let what = ends.then_some(What::State(rows.tid));
+        self.live |= ends;
+        let messages = message::rows(rows);
+        self.connection.send_all(messages, what).await
     }
 
     /// Send the blob of `oid` at `tid` in parts. No thread waits for the

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use zoe_core::{Store, Tid};
 
 use super::catalog::Catalog;
@@ -24,6 +24,7 @@ use super::status::{self, Stats};
 use crate::conflicts::ConflictLog;
 use crate::defaults;
 use crate::replication;
+use crate::runtime::Runtime;
 
 /// The bounds of the queues of a storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,9 @@ pub(crate) struct NamedStorage {
     /// The embedding provider of the store, when its keys give one (ADR
     /// 0072).
     pub(super) embedder: Option<Arc<zoe_vectors::Embedder>>,
+    /// The confirmations of the standby, when the server leads a pair (ADR
+    /// 0075).
+    confirmations: Option<Arc<replication::Confirmations>>,
     /// True when the store is on a `MemVfs` of the simulator, so it has no
     /// directory to measure.
     #[cfg(feature = "sim")]
@@ -161,6 +165,7 @@ impl NamedStorage {
             packs: Places::shared(replication::STREAMS),
             writes: Places::new(1),
             embedder: None,
+            confirmations: None,
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -209,6 +214,28 @@ impl NamedStorage {
     pub(crate) fn embedder(mut self, embedder: Option<Arc<zoe_vectors::Embedder>>) -> Self {
         self.embedder = embedder;
         self
+    }
+
+    /// Publish each commit only after a standby confirmed it. The store must
+    /// be open with `Options::await_standby`. The code of the confirmations
+    /// runs on `runtime`, and `changed` gets a permit when the standby is in
+    /// sync.
+    pub(crate) fn leads(mut self, runtime: Arc<dyn Runtime>, changed: Arc<Notify>) -> Self {
+        self.confirmations = Some(Arc::new(replication::Confirmations::new(
+            &self.name,
+            &self.store,
+            Arc::clone(&self.invalidations),
+            Arc::clone(&self.metrics),
+            runtime,
+            changed,
+        )));
+        self
+    }
+
+    /// Return the confirmations of the standby, when the server leads a
+    /// pair.
+    pub(crate) fn confirmations(&self) -> Option<&Arc<replication::Confirmations>> {
+        self.confirmations.as_ref()
     }
 
     /// Mark that the server closes a connection that stays silent, or the

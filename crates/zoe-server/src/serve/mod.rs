@@ -30,6 +30,12 @@
 //! when the client closes, or when the client has every byte that the
 //! server sent. Then the stores close.
 //!
+//! With [`ServeOptions::peer`], the server is one of a pair (ADR 0075). A
+//! leader publishes each commit after its standby confirmed it. Its ZEO port
+//! and its MCP listener accept clients, and `/readyz` gives 200, once the
+//! standby is in sync or the server acknowledges alone. A stop keeps the
+//! connection of the standby until the clients have their replies.
+//!
 //! With [`ServeOptions::mcp_listen`], the server also serves the read-only
 //! ops tools of `zoe mcp` and the content tools over MCP with streamable
 //! HTTP, on the stores that it holds open. With
@@ -55,7 +61,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use zoe_core::{Options, Store, ZoeError};
 
 use crate::admin::{self, Health, StoreHealth};
@@ -63,14 +69,15 @@ use crate::conflicts::ConflictLog;
 use crate::feed::Feeds;
 use crate::protocol::scrub::Scrubber;
 use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
-use crate::replication::Leader;
+use crate::replication::{Leader, Leading};
+use crate::runtime::Tokio;
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
 use listener::{Listener, SocketFile, Tasks, accept, bind_tcp};
 pub(crate) use mask::block_stop_signals;
 pub use options::{
-    Address, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE, DEFAULT_SHUTDOWN_TIMEOUT, ServeOptions,
-    StorageOptions,
+    Address, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE, DEFAULT_REPLICATION_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT, ServeOptions, StorageOptions,
 };
 /// The principal of the sessions of the MCP listener.
 pub use zoe_mcp::Principal;
@@ -192,10 +199,16 @@ pub struct Server {
     mcp_server: Option<Arc<zoe_mcp::Http>>,
     /// The sender of the stop to the accept loop and to each connection.
     stop_signal: watch::Sender<bool>,
+    /// The sender of the stop to the replication port of a leader and to its
+    /// connections: they stop after the clients. `None` without a pair.
+    pair_signal: Option<watch::Sender<bool>>,
     /// The thread of the scrub, when the server has a scrub interval.
     scrubber: Option<Scrubber>,
     /// The accept loop and the connections that run.
     tasks: Arc<Tasks>,
+    /// The connections of the replication port of a leader. Without a pair,
+    /// they count in `tasks`.
+    pair_tasks: Arc<Tasks>,
     shutdown_timeout: Duration,
     /// SIGTERM and SIGINT, when the start handled them.
     signals: Option<Signals>,
@@ -392,6 +405,7 @@ impl Server {
         // own lock manager, and each storage its own invalidations.
         let mut storages = Vec::with_capacity(options.storages.len());
         let mut stores = Vec::with_capacity(options.storages.len());
+        let in_sync = Arc::new(Notify::new());
         // A store that does not open stops the catalog mirrors of the
         // stores that opened before it, so no build keeps their stores.
         let opened = (|| -> Result<(), Error> {
@@ -437,7 +451,12 @@ impl Server {
                     name: storage.name.clone(),
                     no_stale_locks: store.lock_table_is_empty(),
                 });
-                let named = NamedStorage::new(&storage.name, &storage.path, store, options.queues);
+                let leads = options.peer.is_some() && store.standby().is_none();
+                let mut named =
+                    NamedStorage::new(&storage.name, &storage.path, store, options.queues);
+                if leads {
+                    named = named.leads(Arc::new(Tokio), Arc::clone(&in_sync));
+                }
                 let mut catalog = options.catalog_config();
                 catalog.vectors = Some(zoe_vectors::index::HolderConfig {
                     external,
@@ -485,6 +504,25 @@ impl Server {
                  check that the peer does not lead too"
             );
         }
+        let leading = Leading::new(
+            &storages,
+            options.replication_timeout,
+            Arc::new(Tokio),
+            in_sync,
+        );
+        // The connections of the standby stop after the clients.
+        let (pair_signal, pair_stopping) = match &leading {
+            Some(leading) => {
+                let (signal, stopping) = Stopping::new();
+                runtime.spawn(Arc::clone(leading).drive(stopping.clone()));
+                (Some(signal), stopping)
+            }
+            None => (None, stopping.clone()),
+        };
+        let gate = Gate {
+            opened: leading.as_ref().map(|leading| leading.opened()),
+            stopping: stopping.clone(),
+        };
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
         health.measured(exported.clone());
         let (mcp, mcp_server) = match mcp_listener {
@@ -495,12 +533,12 @@ impl Server {
                     options.mcp_principal.clone(),
                     options.mcp_answers_memory,
                 ));
-                runtime.spawn(mcp::serve(
+                runtime.spawn(gate.clone().run(mcp::serve(
                     listener,
                     Arc::clone(&http),
                     tls.clone(),
                     stopping.clone(),
-                ));
+                )));
                 (Some(addr), Some(http))
             }
             None => (None, None),
@@ -511,12 +549,12 @@ impl Server {
             pool: pool.clone(),
             timeout: options.shutdown_timeout,
         });
-        health.feeds(Feeds::new(
+        let feeds = Feeds::new(
             exported,
             pool.clone(),
             stopping.clone(),
             options.feed_connections,
-        ));
+        );
         let leader = Arc::new(Leader::new(&storages));
         let storages = Storages::new(storages, options.queues.client).with_pool(pool);
         let storages = Arc::new(storages);
@@ -543,7 +581,7 @@ impl Server {
         // The accept loop counts as a task from now on, so a stop waits for
         // it.
         let accepting = tasks.start();
-        let accept = accept(
+        let accept = gate.clone().run(accept(
             listener,
             Arc::clone(&storages),
             options.max_frame_size.get(),
@@ -551,14 +589,19 @@ impl Server {
             stopping.clone(),
             Arc::clone(&tasks),
             tls.clone(),
-        );
+        ));
         runtime.spawn(async move {
             accept.await;
             drop(accepting);
         });
+        let pair_tasks = match &leading {
+            Some(_) => Arc::new(Tasks::default()),
+            None => Arc::clone(&tasks),
+        };
         let replication = replication_listener.map(|(listener, addr)| {
-            let accepting = tasks.start();
-            let accept = replication::accept(listener, leader, tls, stopping, Arc::clone(&tasks));
+            let accepting = pair_tasks.start();
+            let tasks = Arc::clone(&pair_tasks);
+            let accept = replication::accept(listener, leader, tls, pair_stopping, tasks);
             runtime.spawn(async move {
                 accept.await;
                 drop(accepting);
@@ -566,7 +609,15 @@ impl Server {
             addr
         });
         // Each open loaded the last tid of its store.
-        health.opened(stores);
+        let ready = move || {
+            health.feeds(feeds);
+            health.opened(stores);
+        };
+        if leading.is_some() {
+            runtime.spawn(gate.run(async move { ready() }));
+        } else {
+            ready();
+        }
         Ok(Self {
             runtime: Some(runtime),
             storages: Some(storages),
@@ -577,8 +628,10 @@ impl Server {
             replication,
             mcp_server,
             stop_signal,
+            pair_signal,
             scrubber,
             tasks,
+            pair_tasks,
             shutdown_timeout: options.shutdown_timeout,
             signals,
             #[cfg(test)]
@@ -687,6 +740,13 @@ impl Server {
         if self.tasks.wait(forced) > 0 {
             tracing::warn!("the shutdown timeout ends: closing the connections that remain");
         }
+        // The clients have the replies of their commits, so the connection
+        // of the standby can end.
+        if let Some(signal) = &self.pair_signal {
+            signal.send_replace(true);
+            let rest = (start + forced).saturating_duration_since(Instant::now());
+            self.pair_tasks.wait(rest);
+        }
         // The stop of the runtime drops the tasks that remain, so their
         // connections close and their sessions end after the current call.
         // It waits for the sessions until the deadline, and not longer.
@@ -741,6 +801,31 @@ impl Server {
     }
 }
 
+/// The gate of the ports of a server for its clients. It opens when the
+/// standby of a leader is in sync, or the leader acknowledges alone. A
+/// server without a peer has it open.
+#[derive(Clone)]
+struct Gate {
+    opened: Option<watch::Receiver<bool>>,
+    stopping: Stopping,
+}
+
+impl Gate {
+    /// Run `work` once the gate is open. A stop before that drops it.
+    async fn run(mut self, work: impl Future<Output = ()> + Send) {
+        if let Some(mut opened) = self.opened {
+            tokio::select! {
+                biased;
+                () = self.stopping.wait() => return,
+                opened = opened.wait_for(|opened| *opened) => if opened.is_err() {
+                    return;
+                },
+            }
+        }
+        work.await;
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown();
@@ -776,6 +861,9 @@ fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
     let mut places = options.storages.len() * NamedStorage::PLACES;
     if options.replication_listen.is_some() {
         places += Leader::threads(options.storages.len());
+    }
+    if options.peer.is_some() {
+        places += Leading::THREADS;
     }
     let threads = protocol::server_threads(options.pool_threads(), places);
     tokio::runtime::Builder::new_multi_thread()

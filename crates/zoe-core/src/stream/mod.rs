@@ -489,10 +489,14 @@ impl Store {
     }
 
     /// Return the next parts of `stream`, about `most` bytes of them, and
-    /// at least one whole transaction when there is one. An empty list tells
-    /// that nothing waits, or that the stream waits for the confirmation of
-    /// a transaction that its reader holds: `wake` tells when to call again. `None` tells that a pack removed transactions after the
-    /// position, so the reader needs a new copy.
+    /// at least one whole transaction when there is one.
+    ///
+    /// An empty list tells that nothing waits, or that the stream waits for
+    /// the confirmation of a transaction that its reader holds: `wake` tells
+    /// when to call again. A live stream that goes back to the tables can
+    /// give an empty list too, and it is no longer live: call again at once.
+    /// `None` tells that a pack removed transactions after the position, so
+    /// the reader needs a new copy.
     ///
     /// The call reads the tables and can wait for the fold. No commit waits
     /// for it.

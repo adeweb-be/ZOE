@@ -60,6 +60,13 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
+//! - `zoe_replication_role{role}`: 1 for the role of the server in its
+//!   pair, `leader` or `solo`, a leader that acknowledges alone, and 0 for
+//!   the other one (ADR 0075). A server without a peer gives no sample.
+//! - `zoe_replication_in_sync`: 1 while the standby holds each commit that
+//!   the leader published and the store has no row `solo`.
+//! - `zoe_replication_confirm_seconds`: the time from the write of a commit
+//!   to the standby to its confirmation.
 //! - `zoe_maintenance`: 1 while the storage drains or is drained, 0 while
 //!   it serves (F27).
 //! - `zoe_long_locks_total`, `zoe_slow_transactions_total`: the locks held
@@ -281,6 +288,14 @@ pub(crate) struct Metrics {
     pub(crate) feed_messages: AtomicU64,
     /// The open streams of the replication port of the storage.
     pub(crate) replication_streams: AtomicU64,
+    /// The place of the server in its pair: 0 without a peer, 1 for a
+    /// leader, 2 for a leader that acknowledges alone.
+    replication_role: AtomicU64,
+    /// 1 while the standby is in sync.
+    replication_in_sync: AtomicU64,
+    /// The time from the write of a commit to the standby to its
+    /// confirmation.
+    pub(crate) replication_confirm: Histogram,
     /// The locks held longer than `lock-warn`.
     pub(crate) long_locks: AtomicU64,
     /// The transactions open longer than `transaction-warn`.
@@ -572,6 +587,9 @@ impl Default for Metrics {
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
             replication_streams: AtomicU64::new(0),
+            replication_role: AtomicU64::new(0),
+            replication_in_sync: AtomicU64::new(0),
+            replication_confirm: Histogram::new(SECONDS),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
             scrub_frames: AtomicU64::new(0),
@@ -589,6 +607,17 @@ impl Default for Metrics {
             vector_qdrant: AtomicBool::new(false),
             vector_failures: Default::default(),
         }
+    }
+}
+
+impl Metrics {
+    /// Set the place of a leader in its pair: `solo` when it acknowledges
+    /// alone, and `in_sync` when its standby is in sync.
+    pub(crate) fn leads(&self, solo: bool, in_sync: bool) {
+        let role = if solo { 2 } else { 1 };
+        self.replication_role.store(role, Ordering::Relaxed);
+        self.replication_in_sync
+            .store(u64::from(in_sync), Ordering::Relaxed);
     }
 }
 
@@ -695,6 +724,31 @@ fn head(out: &mut String, name: &str, kind: &str, help: &str) {
 /// Return the value of `counter`.
 fn get(counter: &AtomicU64) -> u64 {
     counter.load(Ordering::Relaxed)
+}
+
+/// Write the metrics of the pair of the server (ADR 0075). A server without
+/// a peer gives no sample.
+fn replication(out: &mut String, storages: &[(&Exported, String)]) {
+    let pairs: Vec<_> = (storages.iter())
+        .map(|(storage, labels)| (&storage.metrics, labels))
+        .filter(|(metrics, _)| get(&metrics.replication_role) != 0)
+        .collect();
+    let name = "zoe_replication_role";
+    let help = "1 for the role of the server in its pair: leader, or solo for a leader that acknowledges alone.";
+    head(out, name, "gauge", help);
+    for (metrics, labels) in &pairs {
+        for (number, role) in [(1, "leader"), (2, "solo")] {
+            let set = u64::from(get(&metrics.replication_role) == number);
+            let _ = writeln!(out, "{name}{{{labels},role=\"{role}\"}} {set}");
+        }
+    }
+    let name = "zoe_replication_in_sync";
+    let help = "1 while the standby holds each commit that the leader published, 0 while it does not or the leader acknowledges alone.";
+    head(out, name, "gauge", help);
+    for (metrics, labels) in &pairs {
+        let set = get(&metrics.replication_in_sync);
+        let _ = writeln!(out, "{name}{{{labels}}} {set}");
+    }
 }
 
 /// Write the metrics of the embedding providers of `storages` (ADR 0072,
@@ -922,6 +976,12 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The time of each lock_intent call to take its locks, a wait past the lock timeout included, in seconds.",
         &|m| &m.intent_lock_wait,
     );
+    histogram(
+        &mut out,
+        "zoe_replication_confirm_seconds",
+        "The time from the write of a commit to the standby to its confirmation, in seconds.",
+        &|m| &m.replication_confirm,
+    );
     let name = "zoe_conflicts_resolved_total";
     head(
         &mut out,
@@ -1094,6 +1154,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The number of open streams of the storage on the replication port: a standby or a backup.",
         &|s| get(&s.metrics.replication_streams),
     );
+    replication(&mut out, &storages);
     scalar(
         &mut out,
         "zoe_maintenance",

@@ -42,6 +42,13 @@
 //! once, and each store has one hub. A commit that bypasses the hub never
 //! publishes its tid, and each later commit waits for it forever.
 //!
+//! **A leader with a standby** (ADR 0075, section 3) publishes a commit only
+//! after the standby confirmed it. The hub then has a limit (`hold`): a
+//! commit after the limit waits, and the commits after it wait for it. No
+//! thread waits. `allow` raises the limit and publishes what waited. A
+//! commit that waits holds the send queues of its client, so its connection
+//! stays open until the publication. Each other server has no limit.
+//!
 //! `send_to_all` puts a frame that is not a commit, the `info` after a
 //! pack, in the queue of every connection, under the same mutex. So it
 //! takes its place among the frames of the commits. It is one message.
@@ -137,8 +144,10 @@ pub(crate) struct Invalidations {
 struct State {
     /// The tid of the last published commit.
     published: Tid,
-    /// The commits that wait for the commit before them, by the tid of
-    /// that commit.
+    /// The last tid that the hub can publish. `Tid::MAX` without a standby.
+    limit: Tid,
+    /// The commits that wait for the commit before them or for the limit,
+    /// by the tid of the commit before them.
     waiting: HashMap<Tid, Commit>,
     /// The send queues of each connection that registered.
     clients: BTreeMap<ClientId, Sending>,
@@ -153,6 +162,7 @@ impl Invalidations {
         Self {
             state: Mutex::new(State {
                 published: last,
+                limit: Tid::MAX,
                 waiting: HashMap::new(),
                 clients: BTreeMap::new(),
                 next: 0,
@@ -271,22 +281,55 @@ impl Invalidations {
     }
 
     /// Publish `commit` after the commit before it, and then each commit
-    /// that waits for it.
+    /// that waits for it. A commit after the limit waits for `allow`.
     pub(crate) fn publish(&self, commit: Commit) {
+        self.advance(|state| {
+            debug_assert!(commit.previous >= state.published, "a commit came twice");
+            state.waiting.insert(commit.previous, commit);
+        });
+    }
+
+    /// Publish no commit after `limit` from now on. A lower limit than the
+    /// last published tid counts as that tid. Return the limit.
+    pub(crate) fn hold(&self, limit: Tid) -> Tid {
+        let mut state = self.lock();
+        state.limit = limit.max(state.published);
+        state.limit
+    }
+
+    /// Raise the limit to `limit`, and publish the commits that waited for
+    /// it. A lower limit than before changes nothing.
+    pub(crate) fn allow(&self, limit: Tid) {
+        self.advance(|state| state.limit = state.limit.max(limit));
+    }
+
+    /// Publish each commit up to `last`, the last tid of the store, before
+    /// the first client registers: the commits that the open of the store
+    /// found after its last published tid. They have no client, and no
+    /// commit waits.
+    pub(crate) fn start_at(&self, last: Tid) {
+        self.advance(|state| {
+            debug_assert!(state.waiting.is_empty() && state.clients.is_empty());
+            state.published = state.published.max(last);
+        });
+    }
+
+    /// Change the state with `change`, then publish each commit that can go
+    /// out.
+    fn advance(&self, change: impl FnOnce(&mut State)) {
         let mut tids = Vec::new();
         let (follower, overflows, published) = {
             let mut state = self.lock();
             // Under the mutex: a follower that comes later reads the last
             // published tid after this publication.
             let follower = self.follower.get();
-            debug_assert!(commit.previous >= state.published, "a commit came twice");
-            state.waiting.insert(commit.previous, commit);
+            let before = state.published;
+            change(&mut state);
+            if follower.is_some() && state.published > before {
+                tids.push(state.published);
+            }
             let mut overflows = 0;
-            loop {
-                let published = state.published;
-                let Some(commit) = state.waiting.remove(&published) else {
-                    break;
-                };
+            while let Some(commit) = state.next_commit() {
                 overflows += state.deliver(commit);
                 if follower.is_some() {
                     tids.push(state.published);
@@ -342,6 +385,16 @@ fn log_overflows(overflows: usize) {
 }
 
 impl State {
+    /// Take the commit after the last published one, when it is here and at
+    /// or before the limit.
+    fn next_commit(&mut self) -> Option<Commit> {
+        let next = self.waiting.get(&self.published)?;
+        if next.tid > self.limit {
+            return None;
+        }
+        self.waiting.remove(&self.published)
+    }
+
     /// Put the frames of `commit` in the send queues, and mark the commit
     /// published. Return the number of connections that a full hub queue
     /// closed.
