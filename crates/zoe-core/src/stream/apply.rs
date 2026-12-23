@@ -155,7 +155,7 @@ impl Apply {
 
 impl Streamed {
     /// Return about how many bytes the part holds.
-    fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         let items = match self {
             Self::Commit(commit) => &commit.items,
             Self::Rows(rows) => &rows.items,
@@ -195,29 +195,46 @@ fn broken(rule: &'static str) -> ZoeError {
 }
 
 impl Store {
-    /// Start the apply of a stream of the leader that has `identity`,
-    /// `terms` and the pack watermark `watermark`, and write what changed
-    /// of the first two into the store.
+    /// Check that the store can follow the leader that has `identity` and
+    /// `terms`, now or after `Store::renew_standby`.
     ///
-    /// A store without a transaction becomes a standby whose copy is not
-    /// complete. The records that it gets are those that the last pack of
-    /// the leader kept, so it takes `watermark` in the same write. Another
-    /// store must be a standby (`Options::open_standby`), with the same
-    /// identity. Its terms must start the terms of the leader: a server
-    /// follows no leader of a lower term. Else the call fails with
-    /// `Protocol` and writes nothing.
-    pub fn follow(&self, identity: Identity, terms: &[Term], watermark: Tid) -> Result<Apply> {
+    /// The terms of the store must start the terms of the leader: a server
+    /// follows no leader of a lower term. A store that holds transactions
+    /// must be a standby with the identity of the leader. Else the call
+    /// fails with `Protocol`. A fork fails with `Unsupported`.
+    pub fn may_follow(&self, identity: Identity, terms: &[Term]) -> Result<()> {
         if self.fork_info().is_some() {
             return Err(ZoeError::Unsupported("a fork follows no leader"));
         }
         if !terms.starts_with(&self.terms()) {
             return Err(broken("the leader does not hold each term of the standby"));
         }
+        if self.last_transaction() == Tid::ZERO {
+            return Ok(());
+        }
+        if self.standby().is_none() {
+            return Err(broken("a store that is no standby holds transactions"));
+        }
+        if self.identity() != identity {
+            return Err(broken("the store of the leader is another store"));
+        }
+        Ok(())
+    }
+
+    /// Start the apply of a stream of the leader that has `identity`,
+    /// `terms` and the pack watermark `watermark`, and write what changed
+    /// of the first two into the store.
+    ///
+    /// A store without a transaction becomes a standby whose copy is not
+    /// complete. The records that it gets are those that the last pack of
+    /// the leader kept, so it takes `watermark` in the same write. A store
+    /// that `may_follow` refuses fails and stays as it is.
+    pub fn follow(&self, identity: Identity, terms: &[Term], watermark: Tid) -> Result<Apply> {
+        self.may_follow(identity, terms)?;
         let empty = self.last_transaction() == Tid::ZERO;
         let state = match self.standby() {
-            _ if empty => Standby::Copying,
-            Some(state) => state,
-            None => return Err(broken("a store that is no standby holds transactions")),
+            Some(state) if !empty => state,
+            _ => Standby::Copying,
         };
         self.start_standby(state, identity, terms, empty.then_some(watermark))?;
         Ok(Apply {

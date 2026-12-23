@@ -62,6 +62,8 @@ pub struct Server {
     pub mcp: Option<SocketAddr>,
     /// The address of the replication port, when the server has one.
     pub replication: Option<SocketAddr>,
+    /// True when the server is a standby. It has no ZEO port.
+    pub standby: bool,
 }
 
 impl Server {
@@ -100,6 +102,7 @@ impl Server {
             admin: None,
             mcp: None,
             replication: None,
+            standby: false,
         };
         server.spawn();
         server
@@ -149,6 +152,7 @@ impl Server {
         self.admin = None;
         self.mcp = None;
         self.replication = None;
+        self.standby = false;
         loop {
             let mut line = String::new();
             let read = stdout.read_line(&mut line).unwrap();
@@ -168,6 +172,9 @@ impl Server {
                 self.replication = Some(addr.parse().unwrap());
             } else if let Some(addr) = line.strip_prefix("listening ") {
                 self.addr = addr.parse().unwrap();
+                break;
+            } else if line.starts_with("standby ") {
+                self.standby = true;
                 break;
             }
         }

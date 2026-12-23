@@ -488,7 +488,10 @@ fn start(
         from = hello.last;
     }
     let woken = Arc::clone(woken);
-    let stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
+    let mut stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
+    if hello.standby {
+        stream.announce();
+    }
     Ok((welcome, Some(stream)))
 }
 

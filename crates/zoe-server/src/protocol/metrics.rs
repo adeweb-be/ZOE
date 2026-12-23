@@ -113,7 +113,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use zoe_core::{Store, Tid};
@@ -123,6 +123,7 @@ use zoe_vectors::index::Observation;
 use super::invalidation::Invalidations;
 use super::session::maintenance::Maintenance;
 use super::status::Stats;
+use crate::replication::Lag;
 
 /// The content type of the Prometheus text format.
 pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -281,6 +282,8 @@ pub(crate) struct Metrics {
     pub(crate) feed_messages: AtomicU64,
     /// The open streams of the replication port of the storage.
     pub(crate) replication_streams: AtomicU64,
+    /// What a standby knows of its leader. Empty for another storage.
+    pub(crate) standby: OnceLock<Lag>,
     /// The locks held longer than `lock-warn`.
     pub(crate) long_locks: AtomicU64,
     /// The transactions open longer than `transaction-warn`.
@@ -572,6 +575,7 @@ impl Default for Metrics {
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
             replication_streams: AtomicU64::new(0),
+            standby: OnceLock::new(),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
             scrub_frames: AtomicU64::new(0),

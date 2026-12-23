@@ -9,16 +9,15 @@
 //!
 //! `zoe_convert::StreamBackup` checks the chain and writes the dump.
 
-use std::net::ToSocketAddrs;
 use std::path::Path;
 
-use zoe_client::{Endpoint, Tls, TlsOptions};
+use zoe_client::{Endpoint, TlsOptions};
 use zoe_convert::{Backup, Source, StreamBackup};
-use zoe_core::FORMAT_NAME;
 use zoe_core::crypt::WrappingKey;
+use zoe_core::{FORMAT_NAME, Streamed};
 
 use super::message::{Follows, Hello, VERSION};
-use super::reader::{Part, Reader};
+use super::reader::{Part, Reader, endpoints};
 
 /// The server that a backup reads.
 #[derive(Clone, Debug)]
@@ -41,7 +40,7 @@ pub(crate) fn backup(
     key: Option<WrappingKey>,
 ) -> Result<Backup, String> {
     let failed = |error: String| format!("{}: {error}", settings.address);
-    let endpoint = endpoint(settings).map_err(failed)?;
+    let endpoints = endpoints(&settings.address, settings.tls.as_ref()).map_err(failed)?;
     let mut backup = StreamBackup::open(to, key).map_err(|error| error.to_string())?;
     // The files of the backup are the only other work of this thread, so
     // they can block it.
@@ -49,36 +48,16 @@ pub(crate) fn backup(
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the runtime: {error}"))?;
-    match runtime.block_on(read(&endpoint, settings, &mut backup))? {
+    match runtime.block_on(read(&endpoints, settings, &mut backup))? {
         Some(nothing_new) => Ok(nothing_new),
         None => backup.finish().map_err(|error| error.to_string()),
     }
 }
 
-/// Return where to connect. The host resolves to its first address.
-fn endpoint(settings: &Settings) -> Result<Endpoint, String> {
-    let addr = settings
-        .address
-        .to_socket_addrs()
-        .map_err(|error| format!("the address does not resolve: {error}"))?
-        .next()
-        .ok_or("the address does not resolve")?;
-    let endpoint = Endpoint::new(addr);
-    let Some(tls) = &settings.tls else {
-        return Ok(endpoint);
-    };
-    let host = settings.address.rsplit_once(':');
-    let host = host.map_or(settings.address.as_str(), |(host, _)| host);
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    endpoint
-        .tls(Tls::load(tls)?, host)
-        .map_err(|error| error.to_string())
-}
-
 /// Read the stream of the server into `backup`, up to the end of the state.
 /// Return the report when the store has nothing new.
 async fn read(
-    endpoint: &Endpoint,
+    endpoints: &[Endpoint],
     settings: &Settings,
     backup: &mut StreamBackup,
 ) -> Result<Option<Backup>, String> {
@@ -94,7 +73,7 @@ async fn read(
         last: backup.after(),
         standby: false,
     };
-    let (mut reader, welcome) = Reader::open(endpoint, hello).await.map_err(failed)?;
+    let (mut reader, welcome) = Reader::open(endpoints, hello).await.map_err(failed)?;
     let source = Source {
         last: welcome.last,
         watermark: welcome.watermark,
@@ -112,15 +91,17 @@ async fn read(
                 offset,
                 bytes,
             } => backup.blob(oid, tid, offset, &bytes).map_err(refused)?,
-            Part::Commit(commit) => backup.transaction(&commit).map_err(refused)?,
-            Part::Sequence { name, end } => backup.sequence(name, end),
-            Part::Rows(rows) => {
+            Part::Streamed(Streamed::Commit(commit)) => {
+                backup.transaction(&commit).map_err(refused)?;
+            }
+            Part::Streamed(Streamed::Sequence { name, end }) => backup.sequence(name, end),
+            Part::Streamed(Streamed::Rows(rows)) => {
                 if backup.rows(&rows).map_err(refused)? {
                     return Ok(None);
                 }
             }
             // The leader runs no pack before the end of the state.
-            Part::Packed => {}
+            Part::Streamed(Streamed::Packed { .. }) | Part::Beat(_) => {}
         }
     }
 }

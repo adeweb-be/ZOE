@@ -6,6 +6,9 @@
 //! - `GET /readyz` gives 200 when every store loaded its last tid and its
 //!   lock table held no entry at the open, and the server does not stop.
 //!   Otherwise it gives 503.
+//! - On a standby (ADR 0075), both say `standby` for each storage. `/healthz`
+//!   gives 200, and `/readyz` gives 503, so nothing sends a client there.
+//!   The feed and the calls give 503 with the code `standby`.
 //! - `GET /metrics` gives the metrics of each storage in the Prometheus
 //!   text format once every store is open, and 503 before.
 //! - `GET /feed?storage=NAME&from=TID` streams the transactions of a
@@ -53,7 +56,7 @@
 //! the probes. A call holds its place until its reply.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value as Json, json};
@@ -67,6 +70,7 @@ use crate::feed::{self, Feeds};
 use crate::protocol::maintenance::{Drain, Phase, Report, Unsettled};
 use crate::protocol::metrics::{self, Exported};
 use crate::protocol::{self, Pool};
+use crate::replication;
 use crate::runtime::{Runtime, Tokio};
 use crate::serve::failures::AcceptFailures;
 
@@ -97,7 +101,9 @@ pub(crate) struct Health {
     stores: OnceLock<Vec<StoreHealth>>,
     /// The metrics of each storage, in the order of the configuration. It
     /// is empty until every store is open.
-    metrics: OnceLock<Vec<Exported>>,
+    metrics: RwLock<Vec<Exported>>,
+    /// Set on a standby, before `stores`.
+    standby: OnceLock<()>,
     /// The stop signal of the server. `true` from the stop on.
     stopping: watch::Receiver<bool>,
     /// The feeds of the storages. It is empty until every store is open.
@@ -135,7 +141,8 @@ impl Health {
     pub(crate) fn new(stopping: watch::Receiver<bool>) -> Arc<Self> {
         Arc::new(Self {
             stores: OnceLock::new(),
-            metrics: OnceLock::new(),
+            metrics: RwLock::default(),
+            standby: OnceLock::new(),
             stopping,
             feeds: OnceLock::new(),
             calls: OnceLock::new(),
@@ -179,26 +186,52 @@ impl Health {
 
     /// Record the metrics of each storage, once every store is open.
     pub(crate) fn measured(&self, storages: Vec<Exported>) {
-        let _ = self.metrics.set(storages);
+        *self.metrics.write().unwrap_or_else(PoisonError::into_inner) = storages;
+    }
+
+    /// Record the metrics of a storage whose store opened again, in the
+    /// place of those that it had.
+    pub(crate) fn measured_again(&self, storage: Exported) {
+        let mut storages = self.metrics.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(old) = storages.iter_mut().find(|old| old.name == storage.name) {
+            *old = storage;
+        }
+    }
+
+    /// Record that the server is a standby. Call it before `opened`.
+    pub(crate) fn follows(&self) {
+        let _ = self.standby.set(());
+    }
+
+    fn is_standby(&self) -> bool {
+        self.standby.get().is_some()
     }
 
     /// The reply to `/metrics`.
     fn metrics(&self) -> Reply {
-        match self.metrics.get() {
-            Some(storages) => Reply {
-                content_type: metrics::CONTENT_TYPE,
-                ..Reply::text(
-                    Status::Ok,
-                    metrics::render(storages) + &protocol::catalog::render(storages),
-                )
-            },
-            None => Reply::text(Status::Unavailable, "starting\n".to_owned()),
+        // The copy holds no store, and the reads of the stores hold no lock.
+        let storages = self.metrics.read().unwrap_or_else(PoisonError::into_inner);
+        let storages = storages.clone();
+        if storages.is_empty() {
+            return Reply::text(Status::Unavailable, "starting\n".to_owned());
+        }
+        let body = [
+            metrics::render(&storages),
+            protocol::catalog::render(&storages),
+            replication::render(&storages),
+        ];
+        Reply {
+            content_type: metrics::CONTENT_TYPE,
+            ..Reply::text(Status::Ok, body.concat())
         }
     }
 
     /// The reply to `/healthz`.
     fn live(&self) -> Reply {
         match self.stores.get() {
+            Some(stores) if self.is_standby() => {
+                Reply::text(Status::Ok, lines(stores, |_| "standby"))
+            }
             Some(stores) => Reply::text(Status::Ok, lines(stores, |_| "open")),
             None => Reply::text(Status::Unavailable, "starting\n".to_owned()),
         }
@@ -211,6 +244,9 @@ impl Health {
         };
         if *self.stopping.borrow() {
             return Reply::text(Status::Unavailable, "stopping\n".to_owned());
+        }
+        if self.is_standby() {
+            return Reply::text(Status::Unavailable, lines(stores, |_| "standby"));
         }
         // Read each phase once, so the body and the status agree.
         let states: Vec<&'static str> = stores
@@ -1229,6 +1265,14 @@ where
         match scan(&head, from) {
             Scan::End(end) => match route(health, &head[..end], head.len() > end) {
                 Answer::Reply(reply) => break reply,
+                Answer::Feed(_) | Answer::Call(_) if health.is_standby() => {
+                    break feed::refusal(
+                        Status::Unavailable,
+                        "standby",
+                        "the server is a standby: ask its leader",
+                        Json::Null,
+                    );
+                }
                 Answer::Feed(query) => return Some(Ask::Feed(query)),
                 Answer::Call(call) => return Some(Ask::Call(call)),
             },
