@@ -51,6 +51,8 @@ When the host of the server loses its power, a stock ZEO client waits about 15 m
 - While the leader acknowledges alone, a loss of its host loses the commits that the standby does not hold (see [A commit waits for the standby](server.md#a-commit-waits-for-the-standby)).
 - `zoe admin promote --leader-is-stopped` believes the person. When the other server still runs and nobody reaches it, both servers take commits. At the first contact, one of them stops, and its later commits do not come over.
 - When the connection breaks in the middle of a switchover, both servers can be standbys. Run `zoe admin promote` again on one of them.
+- A crash or a loss of the leader during a pack can cost a new copy: the old leader removed more than the new one, and copies the whole store when it comes back.
+- A switchover fails while a pack runs on one of the two servers, and a standby packs again after each start. Run `zoe admin promote` again after the pack.
 - A store whose copy, catch-up or return stopped in its middle cannot lead before it followed its leader to the end.
 - A standby that starts without its leader serves no reads before the leader is back or somebody promotes it. It cannot know what the leader published last.
 - When the leader dies right after a commit, the stock client can know a commit that the standby did not show yet. It then does not read from the standby before the promotion, and the native client tries it again.

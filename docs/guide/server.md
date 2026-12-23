@@ -278,7 +278,7 @@ A larger `--replication-timeout` holds the site longer when the standby stops. A
 ### A standby
 
 - **The ports.** The standby opens its admin port and its replication port. With `--read-listen`, it also serves [clients that only read](#reads-from-both-servers). It holds the addresses of its ZEO port and of its MCP listener, and refuses each connection there. `/healthz` gives 200, and `/readyz` gives 503, both with the line `1: standby`. Use `/healthz` for a liveness probe. The feed and the admin calls give 503 with the code `standby`, except `zoe admin promote`.
-- **A pack** of the leader runs on the standby after it, with the option `--pack-gc` of the leader. Give both servers the same options. A server that was away during a pack asks its own `--pack-gc`.
+- **A pack** of the leader runs on the standby after it, with the option `--pack-gc` of the leader. Give both servers the same options. A standby that starts runs the last pack of its leader again, with its own `--pack-gc`.
 - **A standby that was away** follows from its last transaction. When a pack of the leader removed what it misses, it drops its store and copies the store of the leader again. The log says so at WARN. The copy needs the time and the network of the whole store.
 - **Its work.** The standby keeps its own catalog mirrors, text indexes and vector indexes, so it needs the memory of the leader. It removes the expired keys and the read messages itself, so its clock must be right. It embeds nothing: the vectors come from the leader. With Qdrant, give each server its own `--qdrant-prefix`, or both write the same collections.
 - **Encryption.** Each store has its own key, and an encrypted leader needs TLS on the port. When only the standby is encrypted, it holds no vectors.
@@ -330,12 +330,14 @@ It prints the new term and the last transaction of each storage before it, and e
 
 **The leader runs.** The command loses nothing. The leader takes no new transaction, and lets the voted ones end, for its `--shutdown-timeout` at most. It waits until the standby holds its last commit, closes its clients, and becomes the standby. The clients connect to the new leader within a few seconds. An open transaction that did not vote fails, and its request runs again.
 
+A pack that did not end refuses the command, on the leader (`leader_stays`) and on the standby (`not_packed`). The leader then goes on. Run the command again after the pack.
+
 **To upgrade both servers:**
 
 1. Look for `zoe_replication_in_sync` 1 on the leader.
 2. Upgrade and restart the standby. When this takes longer than `--replication-timeout`, the leader goes on alone meanwhile. Upgrade the standby first: a build follows a leader of the version before it.
 3. Wait for `zoe_replication_in_sync` 1 on the leader again.
-4. Run `zoe admin promote` against the standby.
+4. Run `zoe admin promote` against the standby. The standby packs again after its start when its leader packed before. While that pack runs, the command fails with `not_packed`: run it again later.
 5. Upgrade and restart the old leader, which is the standby now. Wait for `zoe_replication_in_sync` 1 on the new leader.
 
 **The leader is gone.** The command fails, and its message gives the time of the last contact and the last transaction of each storage. The other server can still run and acknowledge commits alone, when only the network between the two hosts is broken. So first look at that server:
@@ -347,7 +349,7 @@ It prints the new term and the last transaction of each storage before it, and e
    zoe admin promote --admin 127.0.0.1:8101 --leader-is-stopped
    ```
 
-The server serves the clients at once. It acknowledges alone until a standby is in sync, so bring the second server back soon. The new leader holds each commit that a client saw, unless the old one acknowledged alone before it stopped: its log then has the line `the server acknowledges the commits alone`.
+The server serves the clients at once. It acknowledges alone until a standby is in sync, so bring the second server back soon. The new leader holds each commit that a client saw, unless the old one acknowledged alone before it stopped: its log then has the line `the server acknowledges the commits alone`. The promotion does not wait for a pack.
 
 Never say `--leader-is-stopped` of a server that runs. The two servers would then both take commits, and one of them loses its own at the end.
 
@@ -359,7 +361,9 @@ Start the old server with the same options. It asks its peer, sees that it was r
 - **It holds commits that no standby confirmed.** No client got a reply for them. The server removes them and follows, or copies the whole store when it cannot remove them alone. The log says so at WARN.
 - **It acknowledged alone before it stopped.** Clients saw commits that the new leader does not have. The server changes nothing and serves no client. `/healthz` has the line `1: stopped: ` and the reason, and the log has it too. The process keeps running, so that a service manager does not start it again and again.
 
-For the last case, choose which commits to keep:
+A crash of the leader during a pack can cost a new copy too. The old server then removed more than the new leader, so it copies the whole store when it comes back.
+
+For the last case of the list, choose which commits to keep:
 
 - **Those of the new leader**: stop the old server, move its directories away, and start it with empty ones. It copies the stores. Keep the old directories: `zoe convert`, `zoe export` and Loupe read what is only there.
 - **Those of the old server**: stop the new leader first. Then promote the old one with `--leader-is-stopped`, and start the other one with empty directories. The commits since the failover are then only in the directories that you moved away.
@@ -375,7 +379,8 @@ The command exits with 1, and its message has a code and the reason:
 | `leader_answers` | The other server runs. When it leads, run the command without `--leader-is-stopped`. When it changes its role now, run the same command again. When its store does not open, stop that server, then add `--leader-is-stopped`. |
 | `not_in_sync` | The leader runs, and this server does not hold all its commits. Wait for `zoe_replication_in_sync` 1 on the leader. |
 | `not_whole` | A copy or a catch-up stopped in its middle. Only the leader can end it: start the leader. Without the leader, [restore](backup-restore.md) the last backup. |
-| `leader_stays` | The leader could not give the lead away, and goes on. The message gives the reason, such as a storage in maintenance mode or a transaction that did not end. Run the command again. |
+| `leader_stays` | The leader could not give the lead away, and goes on. The message gives the reason, such as a storage in maintenance mode, a transaction that did not end or a pack that runs. Run the command again. When a pack stopped before its end, [pack](pack.md) the storage again first. |
+| `not_packed` | This server did not end the pack of its leader. Run the command again after it: `zoe_replication_packed_tid` then gives the tid of the message, or a later one. When the pack of the leader stopped before its end, or its host was lost during it, [pack](pack.md) the storage again first. |
 | `behind` | Both servers are standbys, and the other one holds more. Promote the other one. |
 | `identity` | The peer holds another store. Look at `--peer` and at the directories. |
 | `busy`, `stopping` | A server changes its role or stops. Run the command again. |

@@ -348,7 +348,8 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 | `leads` | the server leads already |
 | `not_whole` | the copy or the catch-up of a store did not end |
 | `not_in_sync` | the leader answers, and a storage does not follow it: the message says why |
-| `leader_stays` | the leader keeps the lead: a storage of it is in maintenance mode, it acknowledges alone, or its transactions did not end in its `--shutdown-timeout` |
+| `leader_stays` | the leader keeps the lead: a storage of it is in maintenance mode, it acknowledges alone, its transactions did not end in its `--shutdown-timeout`, or a pack of it runs or stopped before its end |
+| `not_packed` | the leader answers, and a storage of the server did not end the last pack of its leader, or the leader itself did not end it. The message gives the tid of the pack. A call with `leader-is-stopped` never gets this code |
 | `leader_answers` | the call says `leader-is-stopped`, and the leader answers; or the peer changes its role now |
 | `no_answer` | the leader does not answer. The message gives the time of the last contact and the last tid of each storage. With `leader-is-stopped=yes`, the server leads |
 | `behind` | the peer answers and does not lead, and its store ends later or has a higher term: promote the peer |
