@@ -100,6 +100,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - In a run of a pair (`sim/pair/`), only the threads of the store run while a thread waits for the fold, and no other thread of the process while one syncs (`Turns::OneWriter`). A new wait of the core without a deadline, under a mutex, needs a place in `executor::one_writer`.
 - The driver of a pair reads the store of a process only when `Executor::is_free` says so, and keeps no strong reference: the standby closes its store only as the sole holder.
 - The servers of a pair run `replication::Role`. `sim/pair/node.rs` is its `Host`, and does the steps of `serve/pair.rs` and `serve/clients.rs`. When one of these changes, change the other.
+- At the end of a round, a run of a pair looks at what each store lacks (`oracle::lacks`) before any pack makes the two stores equal. Such a pack hides which store packed more, so a new pack of `Driver::settle` comes after the look too.
 - A new event of a pair is a `Step` of `sim/pair/plan.rs`, and a new rule a check of `sim/pair/oracle.rs`. A rule on the leaders is in `opens` of `sim/pair/mod.rs`, which runs when a server opens its ZEO port.
 - The person of a pair says that a leader is stopped only when it is down. A wrong word can give two leaders in one term, so no seed has one.
 - `Pair::elected` runs the pair with an election. `sim/pair/lease.rs` is its API server and its `LeaseStore`. No person helps in such a run: a server that stops with a word fails it. No seed takes the disk of a leader that ran alone.

@@ -17,6 +17,13 @@
 //! within `SETTLE` fails the run. Then the run compares both stores, row by
 //! row.
 //!
+//! **The packs.** A pack removes rows without a transaction, so two stores
+//! with the same last tid can lack different objects. Two clients unlink
+//! objects and link them again (`client::Linker`). Once both stores hold the
+//! same transactions, the run checks that each one holds every object that its
+//! root reaches. This check comes before the pack that repairs what a pack
+//! that stopped left: that pack hides which store packed more.
+//!
 //! At each stop, and at the end of each round, the run reads what the disk
 //! of a server holds (`oracle::Snapshot`). At its end, it checks each of
 //! these against the commits that the clients saw.
@@ -66,11 +73,11 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Identity, Oid, Standby, Store, Tid};
+use zoe_core::{Identity, Oid, Standby, Store, Tid, ZoeError};
 
 use super::Faults;
 use super::choices::{self, Choice};
-use super::common::{ADDR, OIDS};
+use super::common::ADDR;
 use super::disk::{Caches, START, SimVfs, StillClock};
 use super::executor::{Executor, Picked, Turns};
 use super::net;
@@ -79,7 +86,7 @@ use super::server::Closing;
 use super::world::{Owner, Resume, Shared, State, Task, Timer, Wait, Why};
 use crate::protocol::{Storages, metrics::Exported};
 use crate::replication::{Port, Promotions, Shown};
-use client::{Actor, Consumer, MOST_TRIES, OWN, Writer};
+use client::{Actor, Again, Consumer, HOLDER, Linker, MOST_TRIES, OWN, Writer};
 use lease::Cluster;
 pub(crate) use lease::Mail;
 use node::Server;
@@ -338,8 +345,20 @@ pub(crate) struct World {
     persons: usize,
     /// The clients that pack.
     packers: BTreeSet<usize>,
+    /// The calls of a pack that wait for their reply, and those that ended,
+    /// with an error too.
+    packs: usize,
+    packed: usize,
     /// The last pack of the leader stopped before its end.
     cut_pack: bool,
+    /// The objects that a client unlinked and can link again by an undo.
+    unlinked: BTreeSet<u64>,
+    /// Those of them that the pack of a leader removed before a fault of the
+    /// plan.
+    gone: BTreeSet<u64>,
+    /// A client took a link back that came too late for a pack, or that can
+    /// have. One store can have the object, and the other one not.
+    late: bool,
     /// How often each kind of event came.
     events: BTreeMap<String, usize>,
 }
@@ -470,9 +489,13 @@ impl World {
     }
 
     /// Note that a client saw at `now` that the server and the term of `by`
-    /// acknowledged the commit `label` with `tid`.
-    fn acknowledge(&mut self, label: &str, tid: u64, by: Leads, now: Duration) {
-        self.seen.acknowledge(label, tid, by);
+    /// acknowledged a commit with `tid`. The history of the run has the commit
+    /// when it has a `label`.
+    fn acknowledge(&mut self, label: Option<&str>, tid: u64, by: Leads, now: Duration) {
+        match label {
+            Some(label) => self.seen.acknowledge(label, tid, by),
+            None => self.seen.saw(tid, by),
+        }
         let (node, term) = by;
         let server = &mut self.nodes[node];
         let lead = server
@@ -716,6 +739,25 @@ enum What {
         length: Duration,
         stands: bool,
     },
+    /// Give the command of a person to the server `node`, or to both servers.
+    Promote {
+        node: Option<usize>,
+        commands: usize,
+    },
+}
+
+/// Let a person promote the server `node`, or without it both servers,
+/// `commands` times at this moment.
+fn promote(state: &mut State, node: Option<usize>, commands: usize) {
+    let now = state.now;
+    for node in (0..NODES).filter(|&of| node.is_none_or(|node| node == of)) {
+        for _ in 0..commands {
+            state.at(now, Timer::Promote { node });
+        }
+    }
+    if node.is_none() || commands > 1 {
+        state.pair.count("two commands at once");
+    }
 }
 
 /// Hold the server `node` back for `length`. Its monotonic clock can stand
@@ -825,7 +867,7 @@ impl Driver {
         let mut rng = Rng::new(seed);
         // The network, the schedule and the plan have numbers of their own.
         let network = rng.next_u64();
-        let settings = Arc::new(Settings::new(seed, &mut rng));
+        let settings = Arc::new(Settings::new(seed, elects, &mut rng));
         let (sender, yields) = mpsc::channel();
         let faults = Faults {
             loss: 0.0,
@@ -926,11 +968,17 @@ impl Driver {
             zoe_core::testing::with_identity(identity, || Store::open_full(disk, clock, options));
         let store = store.expect("a new store opens");
         let old = OLD_OID..OLD_OID + OLD;
-        let named = (1..=OIDS + 4)
+        let pairs = client::pairs();
+        let named = (1..HOLDER)
+            .chain(pairs.iter().map(|(holder, _)| *holder))
             .chain(old.clone())
             .chain(OWN..OWN + MOST_TRIES);
-        let mut writes = vec![(0, client::root(named))];
+        let mut writes = vec![(0, client::names(named))];
         writes.extend(old.map(|oid| (oid, client::mapping(&[oid as u8; OLD_SIZE]))));
+        for (holder, object) in pairs {
+            writes.push((holder, client::names([object].into_iter())));
+            writes.push((object, client::mapping(&object.to_be_bytes())));
+        }
         for part in writes.chunks(2) {
             let mut txn = store
                 .tpc_begin(b"", b"", b"")
@@ -1053,6 +1101,10 @@ impl Driver {
             at: None,
         };
         self.spawn(consumer.actor.id, Box::pin(consumer.run()));
+        for again in [Again::Undo, Again::Link] {
+            let linker = Linker::new(self.actor(), again);
+            self.spawn(linker.actor.id, Box::pin(linker.run()));
+        }
         self.executor.adopt();
     }
 
@@ -1256,8 +1308,18 @@ impl Driver {
                 continue;
             }
             let stage = self.stage(node);
+            let mut stages = self.armed.iter().map(|armed| armed.at.stage);
+            let looks = stages.any(|at| at == Some(Stage::Removed));
+            let removed = match stage {
+                Some(Stage::Packs) if looks => self.removed(node),
+                _ => BTreeSet::new(),
+            };
             let due = self.armed.iter_mut().position(|armed| {
-                let counts = armed.at.stage.is_none_or(|at| Some(at) == stage);
+                let counts = match armed.at.stage {
+                    None => true,
+                    Some(Stage::Removed) => !removed.is_empty(),
+                    at => at == stage,
+                };
                 if armed.node != node || !counts {
                     return false;
                 }
@@ -1270,6 +1332,11 @@ impl Driver {
             if armed.at.stage == Some(Stage::Takes) {
                 let pair = &mut self.shared.lock().pair;
                 pair.count("a fault just after the Lease names a new leader");
+            }
+            if armed.at.stage == Some(Stage::Removed) {
+                let pair = &mut self.shared.lock().pair;
+                pair.count("a fault after a pack removed an unlinked object");
+                pair.gone.extend(removed);
             }
             match armed.what {
                 What::Stop {
@@ -1293,8 +1360,34 @@ impl Driver {
                     length,
                     stands,
                 } => pause(&mut self.shared.lock(), node, length, stands),
+                What::Promote { node, commands } => {
+                    promote(&mut self.shared.lock(), node, commands);
+                }
             }
         }
+    }
+
+    /// Return the objects that a client can link again by an undo and that the
+    /// store of the server `node` lacks: a pack of it removed them. While a
+    /// thread can hold a mutex of the store, it is none.
+    fn removed(&self, node: usize) -> BTreeSet<u64> {
+        let (generation, store, mut unlinked) = {
+            let pair = &self.shared.lock().pair;
+            let server = &pair.nodes[node];
+            (
+                server.generation,
+                server.store.clone(),
+                pair.unlinked.clone(),
+            )
+        };
+        if !generation.is_some_and(|generation| self.executor.is_free(generation)) {
+            return BTreeSet::new();
+        }
+        let Some(store) = store.upgrade() else {
+            return BTreeSet::new();
+        };
+        unlinked.retain(|&oid| matches!(store.load(Oid(oid)), Err(ZoeError::NotFound { .. })));
+        unlinked
     }
 
     /// Let `people` act on the stop of the server `node`, which starts again
@@ -1378,16 +1471,15 @@ impl Driver {
                 drop(state);
                 self.pack(back);
             }
-            Step::Promote { who, commands } => {
-                let one = who.map(|who| state.pair.who(who));
-                let now = state.now;
-                for node in (0..NODES).filter(|&node| one.is_none_or(|one| one == node)) {
-                    for _ in 0..commands {
-                        state.at(now, Timer::Promote { node });
-                    }
-                }
-                if one.is_none() || commands > 1 {
-                    state.pair.count("two commands at once");
+            Step::Promote { who, commands, at } => {
+                let node = who.map(|who| state.pair.who(who));
+                match at {
+                    None => promote(&mut state, node, commands),
+                    Some((of, at)) => self.armed.push(Armed {
+                        node: state.pair.who(of),
+                        at,
+                        what: What::Promote { node, commands },
+                    }),
                 }
             }
             Step::Pause {
@@ -1452,23 +1544,29 @@ impl Driver {
         }
     }
 
-    /// Run until the pair is even. A pack that stopped before its end runs
-    /// again, and a server that stopped with a word starts again with an
-    /// empty directory.
+    /// Run until the pair is even. A server that stopped with a word starts
+    /// again with an empty directory. Once both stores hold the same
+    /// transactions, look at what they lack. Only then, a pack that stopped
+    /// before its end runs again.
     fn settle(&mut self) {
         let start = self.shared.now();
         let quiet = start + self.rng.between(Duration::ZERO, QUIET);
         let mut since = None;
+        let mut looked = false;
         loop {
             self.drive();
+            if !looked && self.level().is_ok() {
+                self.look();
+                looked = true;
+            }
             let (now, packs) = {
                 let state = self.shared.lock();
-                (
-                    state.now,
-                    state.pair.cut_pack && state.pair.packers.is_empty(),
-                )
+                let pair = &state.pair;
+                let differs = pair.cut_pack || pair.late;
+                (state.now, looked && differs && pair.packers.is_empty())
             };
             if packs {
+                self.shared.lock().pair.late = false;
                 self.pack(None);
             }
             self.moves_away();
@@ -1543,6 +1641,18 @@ impl Driver {
 
     /// Tell if the pair is even, or why it is not.
     fn even(&mut self) -> Result<(), String> {
+        let packed = self.level()?;
+        if packed[FIRST] == packed[SECOND] {
+            Ok(())
+        } else {
+            Err(format!("the pack watermarks are {packed:x?}"))
+        }
+    }
+
+    /// Return the pack watermark of each store when one server leads, the
+    /// other one follows it, and both stores hold the same transactions. Else
+    /// tell why not.
+    fn level(&mut self) -> Result<[Tid; NODES], String> {
         let leader = {
             let state = self.shared.lock();
             if state.pair.running > 0 {
@@ -1560,7 +1670,8 @@ impl Driver {
             }
             leader
         };
-        let mut last = Vec::new();
+        let mut last = [Tid::ZERO; NODES];
+        let mut packed = [Tid::ZERO; NODES];
         for node in 0..NODES {
             let stage = self.stage(node);
             let state = self.shared.lock();
@@ -1589,13 +1700,34 @@ impl Driver {
             if store.solo().is_some() {
                 return Err(format!("{} has the row solo", name(node)));
             }
-            let watermark = store.pack_watermark().map_err(|error| error.to_string())?;
-            last.push((store.last_transaction(), watermark));
+            packed[node] = store.pack_watermark().map_err(|error| error.to_string())?;
+            last[node] = store.last_transaction();
         }
         if last[FIRST] == last[SECOND] {
-            Ok(())
+            Ok(packed)
         } else {
-            Err(format!("the last tids and the watermarks are {last:x?}"))
+            Err(format!("the last tids are {last:x?}"))
+        }
+    }
+
+    /// Check that the store of each server holds every object that its root
+    /// reaches.
+    fn look(&mut self) {
+        let at = self.shared.now().as_millis();
+        for node in 0..NODES {
+            let image = self.disks[node].image(false, &mut self.rng);
+            let (store, _) = self.open(node, &image);
+            let name = name(node);
+            match oracle::lacks(&store) {
+                Ok(found) => {
+                    let found = found.into_iter();
+                    let found = found.map(|text| format!("at {at} ms, {name} lacks {text}"));
+                    self.faults.extend(found);
+                }
+                Err(error) => self
+                    .faults
+                    .push(format!("at {at} ms, {name} does not read: {error}")),
+            }
         }
     }
 

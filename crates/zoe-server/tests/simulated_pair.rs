@@ -11,6 +11,12 @@
 //! makes a disk slow, moves the clocks, and packs the leader with or without
 //! garbage collection.
 //!
+//! Two more clients unlink objects and link them again later: one by an undo
+//! of its transaction, also on the next leader, and one by a new revision
+//! while a pack runs. Some seeds pack beside a change of the leader. The
+//! leader is lost once its pack removed an unlinked object, or a person
+//! promotes the standby while the leader or the standby packs.
+//!
 //! A person of the seed also promotes a server, with and without the word
 //! that the leader is stopped, and at the wrong moment: while the other
 //! server starts, stops or takes the lead too. A server stops or the link
@@ -32,7 +38,8 @@
 //!   term;
 //! - no client reads an older state than one that a client saw, also across
 //!   a change of the leader;
-//! - both stores are equal once the faults end.
+//! - both stores are equal once the faults end. Before the last pack makes
+//!   them equal, each one holds every object that its root reaches.
 //!
 //! A pair that does not get live again fails the run, with the state of both
 //! servers.
@@ -76,7 +83,7 @@ const MOST: usize = 12;
 const TWICE: u64 = 4;
 
 /// What happens at least once in `SEEDS` seeds.
-const EVENTS: [&str; 27] = [
+const EVENTS: [&str; 32] = [
     "n1 stops in Copies",
     "n1 stops in CatchesUp",
     "n1 stops in Live",
@@ -104,10 +111,15 @@ const EVENTS: [&str; 27] = [
     "a lead by a hello of the peer",
     "a server stops with a word",
     "a directory that a person moved away",
+    "a promotion refused in a pack of the leader",
+    "a promotion refused in a pack of the standby",
+    "an undo on a new leader",
+    "an undo of what the old leader removed",
+    "a link during a pack",
 ];
 
 /// What happens at least once in `SEEDS` seeds with an election.
-const ELECTION_EVENTS: [&str; 23] = [
+const ELECTION_EVENTS: [&str; 24] = [
     "n0 stops in Leads",
     "n1 stops in Leads",
     "n1 stops in Live",
@@ -131,6 +143,7 @@ const ELECTION_EVENTS: [&str; 23] = [
     "a leader closes its clients",
     "a leader takes clients again",
     "a fault just after the Lease names a new leader",
+    "an undo on a new leader",
 ];
 
 /// Run the pair of `seed` that `pair` gives, and name the seed first, so that
