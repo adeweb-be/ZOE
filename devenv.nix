@@ -210,6 +210,17 @@ in
     processes.qdrant.exec = "just qdrant";
   };
 
+  # The tools of `just deploy kind`, which runs a pair of servers on a
+  # Kubernetes cluster in Docker. Enter the profile with
+  # `devenv --profile kind shell`. The default shell and CI do not fetch
+  # them. Docker comes from the host.
+  profiles.kind.module = {
+    packages = [
+      pkgs.kind
+      pkgs.kubectl
+    ];
+  };
+
   # Loupe, the Tauri app, and its end-to-end tests. Enter the profile with
   # `devenv --profile loupe shell`. The default shell and CI do not build
   # it.
