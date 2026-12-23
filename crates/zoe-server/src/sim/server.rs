@@ -10,16 +10,18 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use super::net::{self, LinkStream, SimStream};
-use super::world::{self, Owner, Shared, Task};
+use super::world::{self, Owner, Shared, Task, killed};
 use crate::admin::{self, Health};
 use crate::protocol::newcomer::Newcomer;
 use crate::protocol::{self, Connection, Stopping, Storages};
-use crate::replication::{self, Leader, Security};
-use crate::runtime::{BoxFuture, Runtime};
+use crate::replication::{self, Port, Security};
+use crate::runtime::{BoxFuture, Runtime, block_on};
 use crate::serve::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE};
 
 /// The runtime of one actor of the simulation.
@@ -134,9 +136,84 @@ impl zoe_client::Runtime for SimRuntime {
     }
 }
 
+/// The time between two looks at the connections of a ZEO port that closes.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// The close of a ZEO port, as each connection of the port sees it.
+#[derive(Clone)]
+pub(crate) struct Closing {
+    pub(crate) stopping: Stopping,
+    /// True once each connection must drop.
+    dropped: watch::Receiver<bool>,
+    /// The share of a connection that runs. `Closer::close` waits for the
+    /// drop of each one.
+    _open: Arc<()>,
+}
+
+/// The one that closes a ZEO port.
+pub(crate) struct Closer {
+    stop: watch::Sender<bool>,
+    drop: watch::Sender<bool>,
+    /// The connections that run.
+    open: Weak<()>,
+}
+
+impl Closing {
+    pub(crate) fn new() -> (Closer, Self) {
+        let (stop, stopping) = Stopping::new();
+        let (drop, dropped) = watch::channel(false);
+        let open = Arc::new(());
+        let closer = Closer {
+            stop,
+            drop,
+            open: Arc::downgrade(&open),
+        };
+        let closing = Self {
+            stopping,
+            dropped,
+            _open: open,
+        };
+        (closer, closing)
+    }
+
+    /// Return the close of a port that no stop closes.
+    pub(crate) fn never() -> Self {
+        Self::new().1
+    }
+
+    /// Run `serve`, which serves a connection of the port, until it ends or
+    /// must drop. The future holds its share of the port until then.
+    async fn runs(mut self, serve: impl Future<Output = ()>) {
+        tokio::select! {
+            biased;
+            Ok(_) = self.dropped.wait_for(|dropped| *dropped) => {}
+            () = serve => {}
+        }
+    }
+}
+
+impl Closer {
+    /// Close each connection of the port of `storages` as the stop of `zoe
+    /// serve` does: the calls that the server received end first. After
+    /// `time`, drop the connections that are left. The call blocks. The
+    /// caller first removes the port, which has a `Closing` too.
+    pub(crate) fn close(self, storages: &Storages, runtime: &dyn Runtime, time: Duration) {
+        self.stop.send_replace(true);
+        storages.wake_packs();
+        let until = runtime.now() + time;
+        while self.open.strong_count() > 0 && !killed() {
+            if runtime.now() >= until {
+                self.drop.send_replace(true);
+            }
+            block_on(runtime.sleep(LOOK));
+        }
+    }
+}
+
 /// Return the task that serves the connection `conn` of `client` to the
 /// server of `generation` on `stream`, as the accept loop of `zoe serve`
-/// starts it, with the default bounds of `zoe serve`.
+/// starts it, with the default bounds of `zoe serve`. `closing` is the
+/// close of its port.
 pub(crate) fn accept(
     shared: &Arc<Shared>,
     client: usize,
@@ -144,6 +221,7 @@ pub(crate) fn accept(
     generation: u32,
     stream: SimStream,
     storages: Arc<Storages>,
+    closing: Closing,
 ) -> Task {
     let runtime = SimRuntime::server(shared, generation, Some(client), Some(conn));
     let connection = Connection {
@@ -155,11 +233,9 @@ pub(crate) fn accept(
         // The stream of the simulator has no socket.
         socket: None,
     };
-    // No stop of the server comes: the simulator stops a server by a
-    // crash or at the end of a run. A drain closes the connection through
-    // its own signal, and can drop its task, as `zoe serve` does.
-    let (_, never) = Stopping::new();
-    let stopping = never.connection();
+    // A drain closes the connection through its own signal, and can drop its
+    // task, as `zoe serve` does.
+    let stopping = closing.stopping.connection();
     let serve = protocol::serve_stream(
         stream.clone(),
         stream,
@@ -167,13 +243,13 @@ pub(crate) fn accept(
         storages,
         stopping.clone(),
     );
-    Box::pin(async move {
+    Box::pin(closing.runs(async move {
         tokio::select! {
             biased;
             () = stopping.dropped() => {}
             () = serve => {}
         }
-    })
+    }))
 }
 
 /// Return the task that serves the connection `conn` of `client` to the
@@ -201,14 +277,14 @@ pub(crate) fn accept_admin(
 /// Return the task that serves the connection `conn` to the replication
 /// port of the server of `generation`, as the replication port of `zoe
 /// serve` starts it at the time `now`. The reader has a name and the end
-/// `stream` of the connection.
+/// `stream` of the connection. `port` gives the answer in each role.
 pub(crate) fn accept_link(
     shared: &Arc<Shared>,
     conn: u64,
     generation: u32,
     now: Duration,
     (peer, stream): (String, LinkStream),
-    leader: Arc<Leader>,
+    port: Arc<Port>,
 ) -> Task {
     let runtime = SimRuntime::server(shared, generation, None, Some(conn));
     let (_, never) = Stopping::new();
@@ -216,9 +292,24 @@ pub(crate) fn accept_link(
         stream,
         peer,
         Security::Plain,
-        leader,
+        port,
         Newcomer::uncounted(now),
         never,
         Arc::new(runtime),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_holds_its_port_until_its_end() {
+        let (closer, closing) = Closing::new();
+        let connection = closing.clone().runs(std::future::pending());
+        drop(closing);
+        assert_eq!(closer.open.strong_count(), 1);
+        drop(connection);
+        assert_eq!(closer.open.strong_count(), 0);
+    }
 }

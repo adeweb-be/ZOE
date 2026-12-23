@@ -192,11 +192,11 @@ pub(super) struct ServeArgs {
     /// name, and the server resolves the name at each try. Both servers of
     /// a pair have this option. Without it, the server has no peer.
     ///
-    /// A server whose stores are empty copies the stores of its peer and
-    /// follows it: it is the standby, and keeps its ZEO port closed. A
-    /// server whose stores hold transactions leads, unless they are the
-    /// stores of a standby. Needs --replication-listen. A server with a
-    /// peer refuses --shared-blob-dir, --read-only and a fork.
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty copies the stores of its peer. `zoe
+    /// admin promote` makes the server lead. Needs --replication-listen. A
+    /// server with a peer refuses --shared-blob-dir, --read-only and a fork.
     #[arg(
         long,
         env = "ZOE_PEER",
@@ -1744,13 +1744,16 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(admin) = server.admin_addr() {
         writeln!(out, "admin {admin}")?;
     }
-    if let Some(mcp) = server.mcp_addr() {
-        writeln!(out, "mcp {mcp}")?;
-    }
-    if let Some(replication) = server.replication_addr() {
-        writeln!(out, "replication {replication}")?;
-    }
     let peer = server.follows().map(str::to_owned);
+    // The log of a standby gives its other ports.
+    if peer.is_none() {
+        if let Some(mcp) = server.mcp_addr() {
+            writeln!(out, "mcp {mcp}")?;
+        }
+        if let Some(replication) = server.replication_addr() {
+            writeln!(out, "replication {replication}")?;
+        }
+    }
     server.serve_until_signal(|addr| {
         match peer {
             // A standby does not listen for clients.

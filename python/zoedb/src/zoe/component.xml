@@ -1128,11 +1128,11 @@
     </key>
     <key name="peer" datatype="string">
       <description>
-        The replication port of the other server of a pair, as HOST:PORT. A
-        server whose stores are empty copies the stores of its peer and
-        follows it as a standby, with its ZEO port closed. Another server
-        leads. It needs replication-listen. A server with a peer refuses
-        shared-blob-dir, read-only and a fork.
+        The replication port of the other server of a pair, as HOST:PORT.
+        The server asks its peer at its start, then leads, waits, or
+        follows as a standby, with its ZEO port closed. A server whose
+        stores are empty follows. It needs replication-listen. A server
+        with a peer refuses shared-blob-dir, read-only and a fork.
       </description>
     </key>
     <key name="peer-tls-ca" datatype="string">

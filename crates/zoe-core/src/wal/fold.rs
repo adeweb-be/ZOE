@@ -23,14 +23,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::backend::{Framed, WriteTxn};
+use crate::backend::{Backend, Framed, WriteTxn};
 use crate::clock::Waiter;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
+use crate::redb::RedbBackend;
+use crate::types::Tid;
 
-use super::table::{LogEntry, Picked};
+use super::table::{Counters, LogEntry, Picked, Table};
 use super::{Core, Ended};
 
 /// The wait of the fold when the backlog holds only commits that the
@@ -279,6 +281,29 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
         bytes,
         duration,
     }))
+}
+
+/// Fold the commits of `table` up to `tid` into `redb`, the tables of a
+/// store that no thread writes, slice by slice, each with a sync. The
+/// counters of `table` are `counters`.
+pub(super) fn all(
+    table: &mut Table,
+    counters: &Counters,
+    redb: &RedbBackend,
+    tid: Tid,
+    slice_bytes: u64,
+) -> Result<()> {
+    loop {
+        let picked = table.pick(tid, slice_bytes);
+        if picked.is_empty() {
+            return Ok(());
+        }
+        check(&picked, redb.frames())?;
+        let mut write = redb.begin_write()?;
+        write_commits(&mut *write, &picked)?;
+        write.commit()?;
+        table.remove_front(picked.len(), counters);
+    }
 }
 
 /// Return the bytes of the rows that the log of the store whose frames are

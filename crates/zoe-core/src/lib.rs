@@ -11,6 +11,7 @@ mod blob;
 mod clock;
 mod commit;
 pub mod crypt;
+mod cut;
 mod derivation;
 mod error;
 mod fork;
@@ -47,6 +48,7 @@ pub use clock::{
     timestamp,
 };
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
+pub use cut::Standing;
 pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LIST_LIMIT};
 pub use error::{Result, ZoeError};
 pub use fork::ForkInfo;

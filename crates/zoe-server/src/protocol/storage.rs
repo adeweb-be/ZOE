@@ -6,7 +6,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{Notify, watch};
@@ -123,7 +123,7 @@ pub(crate) struct NamedStorage {
     pub(super) embedder: Option<Arc<zoe_vectors::Embedder>>,
     /// The confirmations of the standby, when the server leads a pair (ADR
     /// 0075).
-    confirmations: Option<Arc<replication::Confirmations>>,
+    confirmations: OnceLock<Arc<replication::Confirmations>>,
     /// True when the store is on a `MemVfs` of the simulator, so it has no
     /// directory to measure.
     #[cfg(feature = "sim")]
@@ -167,7 +167,7 @@ impl NamedStorage {
             packs: Places::shared(replication::STREAMS),
             writes: Places::new(1),
             embedder: None,
-            confirmations: None,
+            confirmations: OnceLock::new(),
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -218,26 +218,32 @@ impl NamedStorage {
         self
     }
 
-    /// Publish each commit only after a standby confirmed it. The store must
-    /// be open with `Options::await_standby`. The code of the confirmations
-    /// runs on `runtime`, and `changed` gets a permit when the standby is in
-    /// sync.
-    pub(crate) fn leads(mut self, runtime: Arc<dyn Runtime>, changed: Arc<Notify>) -> Self {
-        self.confirmations = Some(Arc::new(replication::Confirmations::new(
-            &self.name,
-            &self.store,
-            Arc::clone(&self.invalidations),
-            Arc::clone(&self.metrics),
-            runtime,
-            changed,
-        )));
-        self
+    /// Publish each commit only after a standby confirmed it, from now on. A
+    /// store waits for its standby after an open with
+    /// `Options::await_standby`, and a store that a person promoted does not
+    /// wait yet. The code of the confirmations runs on `runtime`, and
+    /// `changed` gets a permit when the standby is in sync. A storage that
+    /// followed a leader stops to be a standby in the metrics.
+    pub(crate) fn leads(&self, runtime: Arc<dyn Runtime>, changed: Arc<Notify>) {
+        self.confirmations.get_or_init(|| {
+            Arc::new(replication::Confirmations::new(
+                &self.name,
+                &self.store,
+                Arc::clone(&self.invalidations),
+                Arc::clone(&self.metrics),
+                runtime,
+                changed,
+            ))
+        });
+        if let Some(lag) = self.metrics.standby.get() {
+            lag.leads();
+        }
     }
 
     /// Return the confirmations of the standby, when the server leads a
     /// pair.
     pub(crate) fn confirmations(&self) -> Option<&Arc<replication::Confirmations>> {
-        self.confirmations.as_ref()
+        self.confirmations.get()
     }
 
     /// Mark that the server closes a connection that stays silent, or the
@@ -290,6 +296,12 @@ impl NamedStorage {
         self.catalog.start_if_registered(&self.invalidations);
     }
 
+    /// Embed the texts of the store from now on: a server with a peer calls
+    /// it when it leads, before its first client.
+    pub(crate) fn start_follower(&self) {
+        self.catalog.start_follower(&self.invalidations);
+    }
+
     /// Write the lines of the resolution log to `log`.
     pub(crate) fn resolution_log(mut self, log: Option<Arc<ResolutionLog>>) -> Self {
         self.resolution_log = log;
@@ -327,6 +339,11 @@ impl NamedStorage {
             self.invalidations.watch(),
             self.packs.clone(),
         )
+    }
+
+    /// The maintenance mode of the storage.
+    pub(crate) fn maintenance(&self) -> &Maintenance {
+        &self.maintenance
     }
 
     /// The name of the storage.

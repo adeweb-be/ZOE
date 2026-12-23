@@ -649,6 +649,10 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {
         self.change += text::remove(&self.txn, key)?;
+        self.remove_vectors(key)
+    }
+
+    fn remove_vectors(&mut self, key: &[u8]) -> Result<()> {
         let (_, _, change) = vectors::remove_of_delta(&self.txn, key)?;
         self.change += change;
         Ok(())

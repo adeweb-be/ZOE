@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use super::choices::Choice;
 use super::world::{
     self, Baton, IdSet, Owner, Resume, Shared, Task, TaskWaker, ThreadState, Wait, Why,
 };
@@ -180,11 +181,20 @@ impl Executor {
         if count == 0 {
             return None;
         }
-        let pick = self.shared.lock().rng.below(count as u64) as usize;
-        Some(match tasks.get(pick) {
+        let mut state = self.shared.lock();
+        let pick = state.rng.below(count as u64) as usize;
+        let picked = match tasks.get(pick) {
             Some(&task) => Picked::Task(task),
             None => Picked::Thread(threads[pick - tasks.len()]),
-        })
+        };
+        if let Some(choices) = state.rng.choices() {
+            choices.note(Choice::Runs {
+                now: state.now,
+                picked,
+                among: count,
+            });
+        }
+        Some(picked)
     }
 
     pub(super) fn poll(&mut self, id: u64) {

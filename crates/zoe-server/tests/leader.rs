@@ -7,7 +7,8 @@
 //! - A standby that stops: the commits wait for the timeout, then the
 //!   server writes the row `solo` and goes on alone, with each of its
 //!   storages. When the standby is back, each commit waits for it again,
-//!   and the row goes.
+//!   and the row goes. A restart of a server that went on alone takes
+//!   clients only after the word of a person.
 //! - A stop and a drain wait for the last confirmation inside their
 //!   timeout. A commit that nobody confirmed gets no reply.
 //! - A client certificate that is read-only is enough for a backup, and not
@@ -550,7 +551,7 @@ fn a_leader_goes_alone_when_its_standby_stops_and_waits_again_when_it_is_back() 
 }
 
 #[test]
-fn a_server_with_the_row_solo_starts_alone_and_waits_when_its_standby_is_back() {
+fn a_server_with_the_row_solo_leads_when_a_person_says_so_and_waits_when_its_standby_is_back() {
     let dir = fresh_dir("start");
     let path = dir.join("store");
     let first = fill(&path);
@@ -560,9 +561,20 @@ fn a_server_with_the_row_solo_starts_alone_and_waits_when_its_standby_is_back() 
     server.kill();
     assert_eq!(solo(&path), Some(first));
 
-    // The next start does not wait for the timeout. The reply to a call of
-    // a client comes within `TIMEOUT`.
+    // Another server can lead by the next start, and the peer does not
+    // answer. So the server takes no client until a person says that the
+    // peer is stopped.
     let mut server = lead_store(&path, "10m");
+    let admin = server.admin.unwrap();
+    assert_eq!(get_status(admin, "/readyz").0, 503);
+    assert!(TcpStream::connect(server.addr).is_err());
+    let promote = "/admin/promote?leader-is-stopped=yes";
+    let (status, _, body) = request(admin, "POST", promote);
+    assert_eq!(status, 200, "{body}");
+    wait_until("the server ready", || get_status(admin, "/readyz").0 == 200);
+
+    // It does not wait for the timeout then. The reply to a call of a client
+    // comes within `TIMEOUT`.
     let mut client = server.client("1");
     let two = commit(&mut client, 1, &[(OBJECT, one, record(b"2"))]).unwrap();
     assert!(!in_sync(&server, "1"));

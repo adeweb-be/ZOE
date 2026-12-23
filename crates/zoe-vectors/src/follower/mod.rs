@@ -22,6 +22,8 @@
 //! While a pass writes vectors, a mark names each provider whose vectors the
 //! store can hold (`marks`). A lane that finds a mark runs a pass. The pass
 //! embeds every text again when a consumer or a mark names another provider.
+//! `look_again` writes the marks of the same providers, so a pass embeds what
+//! is missing.
 //!
 //! An encrypted store, a read-only open and a store with no provider
 //! start no thread. `Follower::counts` then says why.
@@ -39,7 +41,7 @@ use zoe_core::{ConsumerState, Tid, tid_seconds};
 
 pub use engine::Engine;
 pub(crate) use engine::{CATALOGS, scan};
-pub use marks::{MARKS, mark, provider};
+pub use marks::{MARKS, look_again, mark, provider};
 
 use crate::provider::Provider;
 use crate::settings::{Embedder, ReadIdentity};

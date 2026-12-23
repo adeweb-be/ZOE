@@ -103,6 +103,8 @@
 //! **The file.** A writer writes the file of an index after each build of
 //! a graph and at a clean close, never at each step. A read-only open
 //! reads a file that serves and loads in memory otherwise, with no write.
+//! A file with a tid that is not in the past of the store
+//! (`Store::has_passed`) does not serve.
 //! A fork with no file of its own reads the file of its nearest base whose
 //! tid is at or before the fork tid, and writes only its own folder. A
 //! fork with no row of the follower takes the provider from the rows of its
@@ -1836,6 +1838,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
                     head.tid
                 ));
             }
+            in_past(store, head.tid)?;
             let bytes = builtin::matrix::Matrix::bytes_of(head.rows, head.dim);
             if bytes > room {
                 return Err(format!(
@@ -1985,10 +1988,22 @@ fn open_external(
     Ok(())
 }
 
+/// Check that the commit `tid` is in the past of the store. An index can hold
+/// a commit that the store of an old leader lost (`Store::has_passed`).
+fn in_past(store: &Store, tid: u64) -> Result<(), String> {
+    match store.has_passed(Tid(tid)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "the store does not hold the commit of its tid {tid:#x}"
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Why the head of an index outside the process does not serve: another
-/// model, another fingerprint than `wanted`, a tid after the last tid of the
-/// store or at the pack watermark, vectors of another dimension than the
-/// store. `None` when it serves.
+/// model, another fingerprint than `wanted`, a tid or a target that is not
+/// in the past of the store, a tid at the pack watermark, vectors of another
+/// dimension than the store. `None` when it serves.
 fn refuse_head(
     store: &Store,
     id: &IndexId,
@@ -2012,6 +2027,9 @@ fn refuse_head(
             "its tid {:#x} is at or before the pack watermark",
             head.tid
         ));
+    }
+    if let Err(why) = in_past(store, head.tid).and_then(|()| in_past(store, head.target)) {
+        return Some(why);
     }
     let rid = index.rids().into_iter().next()?;
     let tid = index.tid_of(rid)?;

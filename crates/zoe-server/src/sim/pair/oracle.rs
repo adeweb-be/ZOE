@@ -8,12 +8,20 @@
 //! the transactions of the leader are the history, and each snapshot is
 //! checked against it:
 //!
-//! - its transactions are a prefix of the history;
-//! - a store that says that it is whole holds what the writes of that
-//!   prefix leave: the records, the blobs, the keys, the messages that no
-//!   consumer passed, and an end of the sequence after each value that a
+//! - its transactions are a prefix of the history. The store of a server
+//!   that led can hold more after that prefix: commits that no client saw,
+//!   or commits that a person gave up;
+//! - a store that says that it is whole holds what the writes of its own
+//!   transactions leave: the records, the blobs, the keys, the messages that
+//!   no consumer passed, and an end of the sequence after each value that a
 //!   transaction used;
-//! - a leader holds each commit that a client saw acknowledged before.
+//! - a leader holds each commit that it acknowledged in its lead.
+//!
+//! **A commit that a person gave up.** A leader that acknowledges alone has
+//! the row `solo`. When a person says that such a server is stopped, and
+//! promotes the other one, the commits of the first one can be missing from
+//! the history. They must be in the directory that the first server keeps
+//! when it stops with a word. No other acknowledged commit may be missing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +30,7 @@ use zoe_core::{Flavour, Oid, Standby, Store, Tid, ZoeError};
 
 use super::super::read_blob;
 use super::client::{BLOBS, CONSUMER, DURABLE, EPHEMERAL, LARGE, SEQUENCE, TOPIC};
+use super::name;
 use crate::sim::common::OIDS;
 
 /// What a try of a transaction writes.
@@ -42,16 +51,34 @@ pub(super) struct Writes {
 /// The transactions of a store with a label, in the order of their tids.
 pub(super) type History = Vec<(u64, String)>;
 
+/// A server and the term in which it leads.
+pub(super) type Leads = (usize, u64);
+
+/// A commit that a client saw acknowledged.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Acked {
+    tid: u64,
+    by: Leads,
+}
+
 /// What the clients of a run saw.
 #[derive(Debug, Default)]
 pub(super) struct Seen {
     /// What each try that came to its vote writes, by its label.
     pub(super) written: BTreeMap<String, Writes>,
-    /// The tid of each acknowledged commit, by its label.
-    pub(super) acked: BTreeMap<String, u64>,
+    /// Each acknowledged commit, by its label.
+    pub(super) acked: BTreeMap<String, Acked>,
+    /// The server that led in each term.
+    pub(super) terms: BTreeMap<u64, usize>,
+    /// The servers whose commits a person gave up, each with the first term
+    /// of the other server after them.
+    given_up: Vec<Leads>,
+    /// The labels in the directories that a person moved away.
+    kept: BTreeSet<String>,
     /// The tries whose finish got no reply.
     pub(super) unknown: BTreeSet<String>,
-    /// The newest tid that a client saw acknowledged.
+    /// The newest tid that a client saw acknowledged, since the last time
+    /// that a person gave up commits.
     pub(super) newest: u64,
     /// The values that the sequence gave.
     values: BTreeSet<u64>,
@@ -66,14 +93,67 @@ pub(super) struct Seen {
 }
 
 impl Seen {
-    pub(super) fn acknowledge(&mut self, label: &str, tid: u64) {
-        self.acked.insert(label.to_owned(), tid);
-        self.newest = self.newest.max(tid);
+    /// Note the commit `label`, which the server and the term of `by`
+    /// acknowledged with `tid`.
+    pub(super) fn acknowledge(&mut self, label: &str, tid: u64, by: Leads) {
+        self.leads(by);
+        self.acked.insert(label.to_owned(), Acked { tid, by });
+        if self.counts(by) {
+            self.newest = self.newest.max(tid);
+        }
     }
 
-    /// Note the value `value` that the sequence gave.
-    pub(super) fn value(&mut self, value: u64) {
-        if !self.values.insert(value) {
+    /// Note that the server of `by` leads in its term. A term has one
+    /// server.
+    pub(super) fn leads(&mut self, by: Leads) {
+        let (node, term) = by;
+        let first = *self.terms.entry(term).or_insert(node);
+        if first != node {
+            self.faults.push(format!(
+                "{} and {} both lead in the term {term}",
+                name(first),
+                name(node)
+            ));
+        }
+    }
+
+    /// Note that a person gave up the commits that the server `node`
+    /// acknowledged alone, before the other server led in `term`. What the
+    /// clients saw before counts no more.
+    pub(super) fn give_up(&mut self, node: usize, term: u64) {
+        self.given_up.push((node, term));
+        self.newest = 0;
+        self.values.clear();
+    }
+
+    /// Return the number of times that a person gave up commits.
+    pub(super) fn times(&self) -> usize {
+        self.given_up.len()
+    }
+
+    /// Tell if what the server of `by` gives in its term is not older than
+    /// the last commits that a person gave up.
+    pub(super) fn counts(&self, by: Leads) -> bool {
+        self.given_up.last().is_none_or(|(_, term)| by.1 >= *term)
+    }
+
+    /// Note the directory of a server that a person moved away. It holds
+    /// the transactions `rows`.
+    pub(super) fn keeps(&mut self, rows: &History) {
+        self.kept
+            .extend(rows.iter().map(|(_, label)| label.clone()));
+    }
+
+    /// Tell if a person gave up the commit `acked`.
+    fn is_given_up(&self, acked: &Acked) -> bool {
+        let (node, term) = acked.by;
+        let mut given_up = self.given_up.iter();
+        given_up.any(|(of, before)| *of == node && term < *before)
+    }
+
+    /// Note the value `value` that the sequence of the server of `by` gave.
+    pub(super) fn value(&mut self, value: u64, by: Leads) {
+        if self.counts(by) && !self.values.insert(value) {
             self.faults
                 .push(format!("the sequence gave the value {value} twice"));
         }
@@ -84,12 +164,19 @@ impl Seen {
     pub(super) fn check(&self, history: &History) -> Vec<String> {
         let mut faults = Vec::new();
         let tids: BTreeMap<&str, u64> = history.iter().map(|(tid, l)| (l.as_str(), *tid)).collect();
-        for (label, tid) in &self.acked {
-            match tids.get(label.as_str()) {
-                Some(held) if held == tid => {}
-                Some(held) => faults.push(format!("{label} has the tid {held:x}, not {tid:x}")),
-                None => faults.push(format!("the acknowledged commit {label} is lost")),
-            }
+        for (label, acked) in &self.acked {
+            let (node, term) = acked.by;
+            let lost = match tids.get(label.as_str()) {
+                Some(held) if *held == acked.tid => continue,
+                Some(held) => format!("has the tid {held:x}, not {:x}", acked.tid),
+                None if !self.is_given_up(acked) => "is lost".to_owned(),
+                None if self.kept.contains(label) => continue,
+                None => "is lost: a person gave it up, and no directory keeps it".to_owned(),
+            };
+            faults.push(format!(
+                "the commit {label}, which {} acknowledged in the term {term}, {lost}",
+                name(node)
+            ));
         }
         for (tid, label) in history {
             if !self.acked.contains_key(label) && !self.unknown.contains(label) {
@@ -112,19 +199,22 @@ impl Seen {
     pub(super) fn check_snapshot(&self, snapshot: &Snapshot, history: &History) -> Vec<String> {
         let name = &snapshot.name;
         let mut faults = Vec::new();
-        let end = history.partition_point(|(tid, _)| *tid <= snapshot.last);
-        let expected = &history[..end];
-        if snapshot.rows != expected {
-            let rows = snapshot.rows.iter().zip(expected);
-            let at = rows.take_while(|(a, b)| a == b).count();
+        let rows = snapshot.rows.iter().zip(history);
+        let at = rows.take_while(|(a, b)| a == b).count();
+        let (tail, next) = (&snapshot.rows[at..], history.get(at));
+        let breaks = if tail.is_empty() {
+            next.is_some_and(|(tid, _)| *tid <= snapshot.last)
+        } else {
+            snapshot.follows || tail.iter().any(|(_, label)| self.stays(label, history))
+        };
+        if breaks {
             faults.push(format!(
-                "{name}: the {} transactions are no prefix of the {} of the leader up to {:x}: \
-                 at {at}, {:x?} and not {:x?}",
+                "{name}: the {} transactions up to {:x} are no prefix of the {} of the leader: \
+                 at {at}, {:x?} and not {next:x?}",
                 snapshot.rows.len(),
-                expected.len(),
                 snapshot.last,
-                snapshot.rows.get(at),
-                expected.get(at)
+                history.len(),
+                tail.first()
             ));
             return faults;
         }
@@ -135,7 +225,7 @@ impl Seen {
             ));
         }
         if let Some(content) = &snapshot.content {
-            let differences = self.expected(expected).differences(content);
+            let differences = self.expected(&snapshot.rows).differences(content);
             faults.extend(
                 differences
                     .into_iter()
@@ -143,6 +233,15 @@ impl Seen {
             );
         }
         faults
+    }
+
+    /// Tell if no store may hold the commit `label` after its last common
+    /// commit with `history`: the history holds it, or a client saw it and
+    /// no person gave it up.
+    fn stays(&self, label: &str, history: &History) -> bool {
+        let acked = self.acked.get(label);
+        acked.is_some_and(|acked| !self.is_given_up(acked))
+            || history.iter().any(|(_, held)| held == label)
     }
 
     /// Return what the transactions of `history` leave in a store.
@@ -279,8 +378,12 @@ pub(super) struct Snapshot {
     pub(super) rows: History,
     /// What the store holds. A store that is not whole has none.
     content: Option<Content>,
-    /// The newest commit that a client saw acknowledged before, when the
-    /// store is the one of a leader.
+    /// The store is the one of a standby.
+    follows: bool,
+    /// The store has the row `solo`: it can hold commits that clients saw
+    /// and that no standby confirmed.
+    pub(super) alone: bool,
+    /// The newest commit that a client saw the leader acknowledge, or 0.
     acked: u64,
 }
 
@@ -297,12 +400,15 @@ impl Snapshot {
                 rows.push((transaction.tid.0, label));
             }
         }
-        let whole = store.standby() != Some(Standby::Copying);
+        let standby = store.standby();
+        let whole = standby != Some(Standby::Copying);
         Ok(Self {
             name,
             last: store.last_transaction().0,
             rows,
             content: whole.then(|| Content::read(store)).transpose()?,
+            follows: standby.is_some(),
+            alone: store.solo().is_some(),
             acked,
         })
     }
@@ -351,7 +457,7 @@ mod tests {
                 ..Writes::default()
             };
             seen.written.insert(label.to_owned(), writes);
-            seen.acknowledge(label, tid);
+            seen.acknowledge(label, tid, (0, 1));
         }
         (seen, vec![(10, "a".to_owned()), (20, "b".to_owned())])
     }
@@ -366,6 +472,8 @@ mod tests {
                 sequence,
                 ..Content::default()
             }),
+            follows: true,
+            alone: false,
             acked: 0,
         }
     }
@@ -413,8 +521,54 @@ mod tests {
         assert_eq!(seen.check(&history).len(), 1);
         seen.acked.remove("a");
         assert_eq!(seen.check(&history).len(), 2);
-        seen.value(7);
-        seen.value(7);
+        seen.value(7, (0, 1));
+        seen.value(7, (0, 1));
+        assert_eq!(seen.faults.len(), 1);
+    }
+
+    #[test]
+    fn a_leader_can_hold_a_tail_that_no_client_saw() {
+        let (mut seen, mut history) = seen();
+        history.pop();
+        let mut leader = snapshot(&[(10, "a"), (20, "b")], (20, "b"), 100);
+        leader.follows = false;
+        // A client saw the commit.
+        assert_eq!(seen.check_snapshot(&leader, &history).len(), 1);
+        seen.acked.remove("b");
+        assert_eq!(seen.check_snapshot(&leader, &history), Vec::<String>::new());
+        // A standby has no tail.
+        leader.follows = true;
+        assert_eq!(seen.check_snapshot(&leader, &history).len(), 1);
+    }
+
+    #[test]
+    fn a_commit_that_a_person_gave_up_is_in_a_directory() {
+        let (mut seen, mut history) = seen();
+        history.pop();
+        assert_eq!(seen.check(&history).len(), 1);
+        // The other server, or a term from the promotion on, excuses nothing.
+        seen.give_up(1, 2);
+        seen.give_up(0, 1);
+        assert_eq!(seen.check(&history).len(), 1);
+        seen.give_up(0, 2);
+        assert_eq!(seen.check(&history).len(), 1);
+        seen.keeps(&vec![(10, "a".to_owned()), (20, "b".to_owned())]);
+        assert_eq!(seen.check(&history), Vec::<String>::new());
+        assert_eq!(seen.newest, 0);
+        // A late reply of the old leader does not count.
+        seen.acknowledge("c", 30, (0, 1));
+        assert_eq!(seen.newest, 0);
+        seen.acknowledge("d", 15, (1, 2));
+        assert_eq!(seen.newest, 15);
+    }
+
+    #[test]
+    fn two_servers_in_one_term_are_a_fault() {
+        let (mut seen, _) = seen();
+        seen.leads((1, 2));
+        seen.leads((1, 2));
+        assert_eq!(seen.faults.len(), 0);
+        seen.acknowledge("c", 30, (0, 2));
         assert_eq!(seen.faults.len(), 1);
     }
 }

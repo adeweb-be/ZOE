@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use zoe_core::Store;
 
-use super::net::{Conn, LINK};
+use super::choices::{Choice, Choices};
+use super::net::{Conn, is_link};
 use super::pair;
 use super::pool::PoolLog;
 use super::rng::Rng;
@@ -112,6 +113,8 @@ pub(crate) enum Timer {
     Flush { generation: u32 },
     /// The server of this number of a pair starts again.
     Start { node: usize },
+    /// A person promotes the server of this number of a pair.
+    Promote { node: usize },
 }
 
 /// The driver side of a thread.
@@ -355,7 +358,7 @@ impl State {
     /// Return a one-way delay of the network for a frame of `client`. The
     /// link of a pair can have a delay of its own.
     pub(crate) fn latency_of(&mut self, client: usize) -> Duration {
-        match self.pair.link_delay.filter(|_| client == LINK) {
+        match self.pair.link_delay.filter(|_| is_link(client)) {
             Some(delay) => self.rng.between(delay / 2, delay),
             None => self.latency(),
         }
@@ -616,6 +619,8 @@ struct BatonContext {
     /// The connection of the server that the thread serves.
     conn: Option<u64>,
     shared: Weak<Shared>,
+    /// The choices of the run, when the run keeps them.
+    choices: Option<Arc<Choices>>,
     /// The driver told the thread that its process is dead.
     killed: Cell<bool>,
     yields: mpsc::Sender<(u64, Why)>,
@@ -667,6 +672,24 @@ pub(crate) fn handed_off(locks: usize) {
     if let Some((conn, shared)) = target {
         *shared.lock().handed.entry(conn).or_default() += locks;
     }
+}
+
+/// Note in the choices of the run that the thread that calls it syncs
+/// `file`. `written` gives the number of the writes of the sync, and their
+/// hash. A run that keeps no choices does not call it.
+pub(crate) fn note_sync(file: &str, written: impl FnOnce() -> (usize, u64)) {
+    BATON.with_borrow(|context| {
+        let Some(context) = context else { return };
+        if let Some(choices) = &context.choices {
+            let (writes, hash) = written();
+            choices.note(Choice::Syncs {
+                thread: context.id,
+                file: file.to_owned(),
+                writes,
+                hash,
+            });
+        }
+    });
 }
 
 /// Tell if the driver told the thread that calls it that its process is
@@ -721,6 +744,7 @@ fn start_thread(
     let waiter = super::disk::SimWaiter::new(&mut state, shared);
     let (resume_send, resume) = mpsc::channel();
     let yields = state.yields.clone();
+    let choices = state.rng.choices().cloned();
     let of_store = name.is_some();
     state.threads.insert(
         id,
@@ -740,6 +764,7 @@ fn start_thread(
                 generation,
                 conn,
                 shared: weak,
+                choices,
                 killed: Cell::new(false),
                 yields,
                 resume,

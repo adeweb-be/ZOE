@@ -53,7 +53,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -113,6 +115,9 @@ pub struct Config {
     /// The follower of the vectors of the store (ADR 0071, section 6): its
     /// providers. `None` starts no follower.
     pub follower: Option<zoe_vectors::follower::Config>,
+    /// The follower starts with `Mirrors::start_follower`, and not with the
+    /// mirrors. A server that is a standby embeds no text (ADR 0075).
+    pub follower_waits: bool,
 }
 
 impl Default for Config {
@@ -128,6 +133,7 @@ impl Default for Config {
             text: crate::text::TextConfig::default(),
             vectors: None,
             follower: None,
+            follower_waits: false,
         }
     }
 }
@@ -397,8 +403,8 @@ pub struct Mirrors {
     /// The vector indexes, when the config gives their settings.
     vectors: Option<Arc<zoe_vectors::index::Holder>>,
     /// The follower of the vectors, when `Config::follower` names a
-    /// provider.
-    follower: Option<zoe_vectors::follower::Follower>,
+    /// provider. Empty before its start.
+    follower: OnceLock<zoe_vectors::follower::Follower>,
 }
 
 impl Mirrors {
@@ -450,13 +456,26 @@ impl Mirrors {
                 .push("the thread of the catalog mirrors did not start".into());
         }
         let vectors = vectors::holder(&shared, published);
-        let follower = vectors::start(&shared, published, vectors.as_ref());
-        Mirrors {
+        let mirrors = Mirrors {
             shared,
             worker,
             texts,
             vectors,
-            follower,
+            follower: OnceLock::new(),
+        };
+        if !mirrors.shared.config.follower_waits {
+            mirrors.start_follower(published);
+        }
+        mirrors
+    }
+
+    /// Starts the follower of the vectors, when the config names a provider.
+    /// The store has published each commit up to `published`. The caller
+    /// calls it once, and gives each later commit to `committed`.
+    pub fn start_follower(&self, published: u64) {
+        if let Some(follower) = vectors::start(&self.shared, published, self.vectors.as_ref()) {
+            // The caller starts it once.
+            let _ = self.follower.set(follower);
         }
     }
 
@@ -466,9 +485,9 @@ impl Mirrors {
         self.vectors.as_deref()
     }
 
-    /// The follower of the vectors of the store, when a provider starts it.
+    /// The follower of the vectors of the store, once it started.
     pub fn follower(&self) -> Option<&zoe_vectors::follower::Follower> {
-        self.follower.as_ref()
+        self.follower.get()
     }
 
     /// The text indexes of the store, when it has a directory and is not
@@ -493,7 +512,7 @@ impl Mirrors {
         if let Some(vectors) = &self.vectors {
             vectors.committed(tid);
         }
-        if let Some(follower) = &self.follower {
+        if let Some(follower) = self.follower.get() {
             follower.committed(tid);
         }
     }
@@ -816,7 +835,7 @@ impl Mirrors {
         if let Some(texts) = &self.texts {
             texts.signal_stop();
         }
-        if let Some(follower) = &self.follower {
+        if let Some(follower) = self.follower.get() {
             follower.signal_stop();
         }
         if let Some(vectors) = &self.vectors {
@@ -830,13 +849,13 @@ impl Mirrors {
             worker.signal_stop();
         }
         // The call of a provider in flight ends at its next check.
-        if let Some(follower) = &self.follower {
+        if let Some(follower) = self.follower.get() {
             follower.signal_stop();
         }
         if let Some(texts) = &self.texts {
             texts.stop();
         }
-        if let Some(follower) = &self.follower {
+        if let Some(follower) = self.follower.get() {
             follower.stop();
         }
         if let Some(vectors) = &self.vectors {
