@@ -346,7 +346,10 @@ impl Port {
     fn hears(&self, n: usize, hello: &Hello, own: Option<&Standing>, now: Duration) {
         let ours = own.is_some_and(|own| hello.identity == Some(own.identity));
         let term = own.map_or(0, |own| last_term(&own.terms));
-        if ours && hello.term > term {
+        // A backup has no term of its own, and its certificate gives it no
+        // right to stop a leader (`refused` in `leader.rs`).
+        let peer = hello.standby || hello.asks;
+        if peer && ours && hello.term > term {
             let mut higher = lock(&self.higher);
             *higher = hello.term.max(*higher);
         } else if hello.standby
@@ -426,6 +429,28 @@ mod tests {
             panic!("the server gives no refusal");
         };
         refusal.code
+    }
+
+    #[test]
+    fn only_the_peer_tells_a_higher_term() {
+        let port = port();
+        let identity = Some(Identity::from_bytes([1; 16]));
+        let peer = |asks| Hello {
+            identity,
+            term: 9,
+            ..hello(asks)
+        };
+        let backup = Hello {
+            standby: false,
+            ..peer(false)
+        };
+        port.look(&backup, Duration::ZERO).unwrap();
+        assert_eq!(port.replaced(), None);
+        for asks in [false, true] {
+            port.look(&peer(asks), Duration::ZERO).unwrap();
+            assert_eq!(port.replaced(), Some(9));
+            port.does(Doing::Waits);
+        }
     }
 
     #[tokio::test]

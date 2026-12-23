@@ -24,6 +24,8 @@ pub use admin::{TableHook, table_hook};
 pub mod cli;
 pub mod conflicts;
 mod defaults;
+#[cfg(feature = "serve")]
+mod election;
 // The extension of a transaction. `zoe replay` reads the read set from it
 // in every build, so it compiles without the feature `serve` too.
 #[cfg_attr(not(feature = "serve"), allow(dead_code))]

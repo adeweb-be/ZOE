@@ -1,0 +1,167 @@
+# A pair of zoe serve: a leader, and a standby that confirms each commit
+# (ADR 0075). Each one has its own volume, with its own copy of the stores
+# and the blobs.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+spec:
+  # A leader has one standby, so never more than two. A third pod finds no
+  # configuration file and does not start.
+  replicas: 2
+  # The two pods start at the same time. With OrderedReady, zoe-1 waits
+  # until zoe-0 is ready. When zoe-1 led alone before both stopped, zoe-0 is
+  # ready only after zoe-1 runs, so neither would serve.
+  podManagementPolicy: Parallel
+  # An update replaces zoe-1, waits until it is ready, then replaces zoe-0.
+  # A ready pod leads, or can take the place of the leader, so zoe-0 stops
+  # only when zoe-1 can serve. A minReadySeconds adds nothing: the leader
+  # waits for the confirmations of its standby before it names it in the
+  # Lease, and the standby is ready only after that.
+  #
+  # Before it replaces zoe-1, Kubernetes 1.36 and older do not look if zoe-0
+  # is ready. Look yourself before each update.
+  updateStrategy:
+    type: RollingUpdate
+  serviceName: zoe
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zoe
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zoe
+        app.kubernetes.io/component: server
+    spec:
+      # The rights on the Lease. The pod gets the credentials of the service
+      # account as files.
+      serviceAccountName: zoe
+      # The two servers never run on one node, so the loss of a node leaves
+      # one of them. On a cluster with one node, the second pod waits.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: zoe
+                  app.kubernetes.io/component: server
+              topologyKey: kubernetes.io/hostname
+      # A stop on SIGTERM waits at most shutdown-timeout (30 seconds in the
+      # ConfigMap) for the calls and the connections. The stores close
+      # after it. The grace period must be above it. Else the kubelet sends
+      # SIGKILL before the stores close.
+      terminationGracePeriodSeconds: 45
+      # Without the links, the pod still gets the address of the API server.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The image user must write to the volume of the store.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: zoe
+          # Set the tag to a release version.
+          image: ghcr.io/adeweb-be/zoe:latest
+          imagePullPolicy: IfNotPresent
+          # Each connection takes a file descriptor. A pod has no field for
+          # the limit of open files: the container runtime of the node sets
+          # it. The server raises its soft limit to the hard limit at its
+          # start and logs `the limit of open files`. Give 65536 or more.
+          args: ["serve"]
+          env:
+            # The name of the server in the Lease. ZOE_CONFIG uses it, so it
+            # comes first.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ZOE_CONFIG
+              value: /etc/zoe/$(POD_NAME).toml
+          ports:
+            - name: zeo
+              containerPort: 8100
+              protocol: TCP
+            - name: admin
+              containerPort: 8101
+              protocol: TCP
+            - name: replication
+              containerPort: 8103
+              protocol: TCP
+          # /healthz gives 503 while the stores open. An open can take long,
+          # for example when it rebuilds the free-space map after a stop
+          # that was not clean. The startup probe waits up to one hour for
+          # the open. The liveness probe starts only after it. /healthz gives
+          # 200 on a standby too, also while it copies the stores of its
+          # leader, so both probes let it live.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 360
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # /readyz gives 200 on a server that takes clients. With
+          # `standby=ok`, it also gives 200 on a standby that the Lease names
+          # as in sync: this one can take the place of the leader now. No
+          # client waits for this probe, because the Service publishes both
+          # pods. The update and the PodDisruptionBudget count it.
+          readinessProbe:
+            httpGet:
+              path: /readyz?standby=ok
+              port: admin
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          # The standby keeps the catalog mirrors and the indexes too, so it
+          # needs the memory of the leader.
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/zoe
+            - name: config
+              mountPath: /etc/zoe
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: zoe
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: zoe
+          app.kubernetes.io/component: server
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # Use an SSD class. The fsync latency of the class sets the write
+        # throughput, so benchmark the class before you choose it. Set the
+        # name of a class of the cluster.
+        storageClassName: ssd
+        resources:
+          requests:
+            storage: 20Gi

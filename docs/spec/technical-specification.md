@@ -20,7 +20,7 @@ ZOE (Zope Object Engine) is a ZODB storage written in Rust that Plone can use un
 4. **ACID** (N1, N2): a commit is atomic, and durable when `tpc_finish` returns, except a deferred restore (see "Tids"). Each connection reads a snapshot. After a crash, the last durable commit is the state. With a standby in sync, both servers hold a commit with a sync before `tpc_finish` returns (ADR 0075).
 5. **Fewer `ConflictError`s**: a lock for each object, optional early locks, and merges in Rust. Python resolves only the rest, never in the server.
 6. **Two shapes of one store**: in the process of Zope, or behind a server. A restart changes the shape, not the files.
-7. **Kubernetes in three tiers**: one replica; a leader and a standby with a failover; stateless fronts over FoundationDB or TiKV. Only the first is built.
+7. **Kubernetes in three tiers**: one replica; a leader and a standby with a failover; stateless fronts over FoundationDB or TiKV. The first two are built.
 8. **Ready for free-threading** (N8): the threads of one Zope process commit in parallel.
 9. **Loupe**, a desktop app that inspects and edits a store without Python, and converters, so that ZOE replaces `Data.fs`. The converter from RelStorage is not built.
 10. **A faster catalog** behind the ZCatalog API: a mirror that answers in Rust, and a native text index. The projection, which ends the conflicts on buckets, is not built.
@@ -60,7 +60,7 @@ The column "Not built" names each part of the design that does not exist yet. Th
 | MCP | "MCP server, `zoe mcp`"; "The answer cache" | a role that writes; the gateway `@mcp` |
 | Loupe | on a store folder or a `zoe serve`, [the screens](../guide/loupe.md): objects, history, space, writes on GET, operations; the editor and the undo of one transaction, in expert mode; on a folder, inbound references; on a server, the live tail | lock waits, conflicts and sizes in the live tail; classes with no module in the integrity check; a point-in-time restore into a fork; a BTree insert that splits the root or an inner node, and a removal that empties the first bucket of an inner node; Plone-aware writes in a folder that keeps an order; the list of classes for a create; the create and copy of a blob; the undo of several transactions at once; the converter screen; on a server, inbound references, the dry run of a pack, the close of one client and the replication lag; a test on a real classic ZEO server |
 | Catalog and retrieval | the [catalog mirror](../guide/plone.md#the-catalog-backend) and `catalog_query`, in the process and through a server; the native [text index](../guide/plone.md#the-text-index); [vectors](../guide/plone.md#the-vectors-and-search) in `builtin` or `qdrant`, and hybrid search; the catalog repair | the projection (F19); the reference index (F33); snippets, and fuzzy matching and boosts in `@search` (F18) |
-| Deployment | the Tier 1 manifests, the host units, the Grafana dashboard; wheels, binary and image, [built from the source](../guide/install.md) | Tier 2, Tier 3 and the Helm chart; a backup job in the manifests; published releases; packages of Loupe and for macOS (N11) |
+| Deployment | the Tier 1 and Tier 2 manifests, the host units, the Grafana dashboard; wheels, binary and image, [built from the source](../guide/install.md) | Tier 3 and the Helm chart; reads from a standby; a backup job in the manifests; published releases; packages of Loupe and for macOS (N11) |
 | Harness | the [conformance suites, benchmarks, crash loop, simulation and fuzz targets](testing.md) | power loss on a device (C3); `criterion` microbenchmarks (B3); fsync classes (B4); `loom` tests; the `kind` cluster; a fuzz target for the pickle decoder; the regression gate |
 
 ## Naming
@@ -780,7 +780,7 @@ With `--peer`, a server whose stores are no standby leads a pair (ADR 0075, sect
 - **The one exception**: a vote can return the serial of a commit that waits, because the vote checks each commit of the store. The reply of that vote comes before the confirmation, and its own commit waits after the other one.
 - **A sequence** gives a value after the standby holds the end of its block.
 - **In sync** means that the standby confirmed a whole state and each commit that this server published. A standby that copies or catches up is not in sync.
-- **Solo.** After `--replication-timeout` without a confirmation or without a standby in sync, the leader writes the row `solo` with the last published tid, with a sync, into each store. Then it publishes the commits that wait, and waits for none. When the standby caught up, the leader waits for the confirmations again first, and removes the row once the standby holds each commit that a client saw. So at each point of a crash, the row is there when a client saw a commit that the standby lacks.
+- **Solo.** After `--replication-timeout` without a confirmation or without a standby in sync, the leader writes the row `solo` with the last published tid, with a sync, into each store. Then it publishes the commits that wait, and waits for none. When the standby caught up, the leader waits for the confirmations again first, and removes the row once the standby holds each commit that a client saw. So at each point of a crash, the row is there when a client saw a commit that the standby lacks. With an election, the Lease comes before the row, and names the standby again only after the row is gone (see "The roles of a pair").
 - **One state for the server.** A server leads all its storages or none, and one standby takes over all of them. So one storage without its standby puts each storage alone. The row stays a fact of each store.
 - **A full log.** The commits that wait stay in the write-ahead log. At the bound of the log, a commit waits for room without the sequencer, so the server can still write the row `solo`. The timeout then ends the wait of each commit.
 - **A pack** waits for the standby before it takes its place, because a standby that comes back needs a share of that place.
@@ -794,7 +794,7 @@ With `--peer`, a server whose stores are no standby leads a pair (ADR 0075, sect
 A server with `--peer` and empty stores, or stores of a standby, follows the replication port of its peer (ADR 0075). It keeps a second store: a copy, then each commit. The leader waits for its confirmations. "The roles of a pair" tells how a server becomes a standby or a leader.
 
 - **Whole or not.** The store records if it holds each write of each transaction up to its last tid. The first copy and a long catch-up go into the store in parts, and the store is not whole before their end. A shorter catch-up, of at most 64 MiB, waits in memory and goes in with one write. So a crash leaves a whole store or one that goes on, and never a store that serves.
-- **One sync for what waits.** The transactions that wait go into the store as one commit batch. Then the standby confirms the last message, unless the store is not whole.
+- **One sync for what waits.** The transactions that wait go into the store as one commit batch. Then the standby confirms the last message, unless the store is not whole. It confirms a `beat` too, once a second, so an idle leader knows that its standby follows.
 - **A lost connection** starts a new try after a pause, which grows from 1 to 2 seconds. So after a restart of either server, the standby is back before the default `--replication-timeout` of its leader ends. Each try resolves the name of the peer again and tries each address. The log gives a reason once, not at each try.
 - **What follows.** The catalog mirrors, the text indexes and the vector indexes follow the applied transactions, as they follow the commits of a leader.
 - **What does not run.** No embedding: the vectors come from the leader. The scrub runs, because it only reads.
@@ -829,7 +829,8 @@ A server with `--peer` is in one of four states: it asks its peer, waits, follow
 - **At most one leads.** Of two servers that ask each other, at most one leads by itself. A server says at its replication port that it takes the lead before its last question to its peer, at a start and at a promotion. So of two servers that do so at the same moment, at least one goes back. Each other way to two leaders needs a person who says that a server that runs is stopped, or two copies of one store that never met.
 - **A promotion** keeps the open stores of the standby, with their mirrors and their indexes. The term and the row `solo` go into each store in one write, and the ports open at once. The connections of the read port go on. The term is one above each term that the two servers know.
 - **A switchover** is a promotion with the consent of the leader. The standby asks for the lead on its stream. The leader ends the work of its clients, waits for the last confirmation, writes the row `standby` into each store with a sync, and only then gives the lead away with its last tid. The standby leads only when each of its stores ends at that tid. So at no time can both stores lead. A lost answer leaves two standbys, and the next promotion takes the later one.
-- **A leader that was replaced** learns it from its peer: while it has no standby, it asks its peer every 2 seconds. A higher term makes it close its clients, without a drain, and return.
+- **With an election** (`--election kubernetes`), the Lease gives the word of the person, and no person promotes a server (`replication/role/elected.rs`). `election/rules.rs` decides, as a state machine that does no I/O. The order is always the same: a server says that it takes the lead, asks its peer, writes the Lease, and only then opens its stores to lead. A server that does not get the Lease goes back within seconds. An empty server leads only when its peer says that it is empty too. A store has the row `solo` only while the Lease names no standby. To go alone, the leader writes the Lease without a standby, then the row, and then it publishes. On the way back, it waits for the confirmations, removes the row when the standby is in sync, and then names the standby. So an old leader has the row only when clients saw commits that its standby can lack. A leader with neither its standby nor the Lease publishes nothing, and closes its clients after `--replication-timeout`. It opens them again when one of the two is back. An idle leader closes them too: while it does not have the Lease, a standby that confirms no `beat` for that time counts as gone. The election reaches the Lease through one trait, so a test or the simulator gives its own.
+- **A leader that was replaced** learns it from its peer: while it has no standby, it asks its peer every 2 seconds. With an election, the Lease tells it, or the peer when the leader closed its clients: it then asks also when a connection of the standby is there. A higher term makes it close its clients, without a drain, and return.
 - **The return.** A store that led follows from its last tid, cuts the commits that nobody confirmed (`Store::cut`), or takes a new copy. When it acknowledged commits alone that the new leader lacks, the server changes nothing, serves nobody and says why on its admin port and in its log.
 - **What starts with the lead**: the sweep and the packs of a leader, the follower of the vectors, the feed and the MCP listener. A promotion makes the follower of the vectors look at each text again, and it embeds only the texts without a vector.
 
@@ -853,8 +854,8 @@ An S3 blob store (not built) uploads at `tpc_finish`.
 
 `--admin-listen` opens the admin port, a small HTTP/1.1 server for a supervisor, Prometheus, the change feed and the admin calls. It binds with the ZEO port, before the stores open, so the probes get an answer during a long open. It never speaks ZEO, and it answers until the end of a stop.
 
-- `GET /healthz` tells that every store is open.
-- `GET /readyz` tells that the server can take clients: every store is open and loaded its last tid, no store held a lock after its open, no storage drains or is drained (see "Modes"), and no stop signal came. A server with a peer is ready only while it leads.
+- `GET /healthz` tells that every store is open. A server with a peer that waits, follows, or leads with closed ports gives 200 too, with the reason: a restart would not help it.
+- `GET /readyz` tells that the server can take clients: every store is open and loaded its last tid, no store held a lock after its open, no storage drains or is drained (see "Modes"), and no stop signal came. A server with a peer is ready only while it leads, so a standby gives 503, also when it is in sync. `GET /readyz?standby=ok` also gives 200 on a standby that can take the place of its leader now: with `--election`, the Lease names it as in sync, else its stream is live. The probe of the Tier 2 manifests asks this.
 
 The port has no authentication and stays plain HTTP, and the feed gives the user and the description of each transaction. So it belongs on a private address, and it refuses the requests of a web page (ADR 0062, third amendment). The streams of the feed have places of their own (`--feed-connections`), so they never hold a probe. [Admin port](../reference/metrics.md#admin-port) gives the bounds, the statuses and the bodies.
 
@@ -1309,13 +1310,22 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 - `StatefulSet` with `replicas: 1`, `podManagementPolicy: OrderedReady`, a `volumeClaimTemplate` on an SSD storage class; `fsync` latency of the class decides write throughput, so benchmark the class before choosing it.
 - `readinessProbe` on `/readyz`, `livenessProbe` on `/healthz`, `terminationGracePeriodSeconds` above `shutdown-timeout`.
 - A `Service` on the ZEO port and a second on the admin port; a `ServiceMonitor` for Prometheus.
-- `PodDisruptionBudget` with `maxUnavailable: 0` so a node drain waits for a manual window until Tier 2 exists.
+- `PodDisruptionBudget` with `maxUnavailable: 0`, so a node drain waits for a manual window.
 - A `NetworkPolicy` that opens the ZEO port to every client, and the admin port only to Prometheus and to the pods with the label `zoe.dev/admin: "true"`.
 - Backups: a `CronJob` running `zoe backup --server` into a backup directory (incremental, by tid range) against the replication port of the running server. The manifests hold no such job yet. `zoe verify --backup` opens the store and takes its lock, so it cannot run on a store that a running instance or a server holds.
 
+### Tier 2 manifest essentials
+
+- `StatefulSet` with `replicas: 2`, `podManagementPolicy: Parallel`, a `volumeClaimTemplate` for each pod, and an anti-affinity that keeps the pods on two nodes. The `readinessProbe` asks `/readyz?standby=ok`, so a ready pod leads or can lead now. The update strategy is `RollingUpdate`: it stops the second server only when the first one is ready.
+- A configuration file for each pod in one `ConfigMap`. The files differ in `peer`.
+- A headless `Service` that publishes the pods that are not ready. The clients list the names of both pods.
+- A `ServiceAccount` and a `Role` with `get` and `update` on the one Lease, and `create` on Leases, which Kubernetes cannot limit to a name. The servers make the Lease: it lives as long as the volumes, not as long as the manifests.
+- `PodDisruptionBudget` with `minAvailable: 1`: a drain evicts the leader only while its standby is in sync, and never the only ready server.
+- A `NetworkPolicy` that opens the replication port to the two pods only.
+
 ### Tier 2 mechanics
 
-On a host, a pair of servers is built (see "The roles of a pair"). On Kubernetes, the Lease and the manifests are not built. [ADR 0075](../adr/0075-replication.md) gives the design.
+[ADR 0075](../adr/0075-replication.md) gives the design, and "The roles of a pair" the rules. On Kubernetes, a Lease is the referee of the pair. Reads from the standby are not built.
 
 A pair of servers, a leader and a standby, each with its own store. The leader streams every write to the standby. A commit is acknowledged, and visible to the clients, only when it is durable in both stores. So a failover loses no commit that a client saw.
 

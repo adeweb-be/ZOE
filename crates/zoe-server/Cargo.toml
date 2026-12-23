@@ -21,6 +21,9 @@ serve = [
     "dep:rustix",
     "dep:tokio-rustls",
     "dep:rustls",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
     "dep:toml",
     "dep:zoe-client",
     "dep:zoe-mcp",
@@ -41,7 +44,7 @@ onnx = ["zoe-vectors/onnx"]
 fuzz = ["serve"]
 # The deterministic simulator `zoe_server::sim`. Only the dev-dependency
 # below turns it on, so only test builds have it.
-sim = ["serve", "dep:redb"]
+sim = ["serve", "dep:redb", "zoe-core/testing"]
 
 [[bin]]
 name = "zoe"
@@ -89,6 +92,11 @@ zoe-pickle.workspace = true
 # The embedding provider of each store of `zoe serve` (ADR 0072). It has
 # no async runtime.
 zoe-vectors.workspace = true
+# The client of the API of Kubernetes, for the Lease of a pair of servers
+# (ADR 0075, section 6).
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client", "http1"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 libc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
@@ -117,6 +125,10 @@ zoe-mcp = { workspace = true, optional = true }
 zoe-wire = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The API server of Kubernetes that the tests of `election` play: its HTTP
+# side, and the key of its certificate.
+hyper = { workspace = true, features = ["server"] }
+ring.workspace = true
 # The reader of the files of `zoe export --parquet`.
 parquet.workspace = true
 # The prefilters of `tests/backends_agree.rs`.

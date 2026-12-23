@@ -324,11 +324,11 @@ fn refused(hello: &Hello, security: Security) -> Option<Refusal> {
                 hello.format
             ),
         ))
-    } else if hello.standby && security == (Security::Tls { read_only: true }) {
+    } else if (hello.standby || hello.asks) && security == (Security::Tls { read_only: true }) {
         Some(Refusal::new(
             "read_only",
             "the client certificate of the standby is read-only: the CA of --tls-client-ca must \
-             sign it, because a standby confirms the commits of its leader",
+             sign it, because a standby confirms the commits of its leader, and can replace it",
         ))
     } else {
         None
@@ -864,8 +864,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_certificate_that_can_write_makes_a_standby() {
-        let refusal = |standby, security| {
+    fn only_a_certificate_that_can_write_makes_a_peer() {
+        let refusal = |standby, asks, security| {
             let hello = Hello {
                 version: VERSION,
                 format: String::from_utf8_lossy(FORMAT_NAME).into_owned(),
@@ -874,16 +874,19 @@ mod tests {
                 term: 0,
                 last: Tid::ZERO,
                 standby,
-                asks: false,
+                asks,
             };
             refused(&hello, security).map(|refusal| refusal.code)
         };
         let writer = Security::Tls { read_only: false };
         let reader = Security::Tls { read_only: true };
         for security in [Security::Plain, writer] {
-            assert_eq!(refusal(true, security), None, "{security:?}");
+            assert_eq!(refusal(true, false, security), None, "{security:?}");
+            assert_eq!(refusal(false, true, security), None, "{security:?}");
         }
-        assert_eq!(refusal(true, reader).as_deref(), Some("read_only"));
-        assert_eq!(refusal(false, reader), None, "a backup");
+        let code = Some("read_only");
+        assert_eq!(refusal(true, false, reader).as_deref(), code);
+        assert_eq!(refusal(false, true, reader).as_deref(), code, "a question");
+        assert_eq!(refusal(false, false, reader), None, "a backup");
     }
 }

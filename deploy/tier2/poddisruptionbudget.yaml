@@ -1,0 +1,19 @@
+# A node drain leaves one ready server. A ready server leads, or can take the
+# place of the leader. So a drain evicts the leader only while its standby is
+# in sync, and evicts no second server before the first one is ready again.
+#
+# `maxUnavailable: 1` does the same for two servers. But it lets a drain
+# evict the only server while the StatefulSet has one replica.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zoe
+      app.kubernetes.io/component: server
