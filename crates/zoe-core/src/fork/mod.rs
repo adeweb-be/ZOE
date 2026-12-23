@@ -946,6 +946,26 @@ impl Backend for ForkBackend {
         self.overlay.fold(tid)
     }
 
+    fn confirmed(&self) -> Tid {
+        self.overlay.confirmed()
+    }
+
+    fn confirm(&self, tid: Tid) {
+        self.overlay.confirm(tid);
+    }
+
+    fn await_standby(&self, last: Tid) {
+        self.overlay.await_standby(last);
+    }
+
+    fn has_room(&self, bytes: u64) -> bool {
+        self.overlay.has_room(bytes)
+    }
+
+    fn wait_for_room(&self, bytes: u64) -> Result<()> {
+        self.overlay.wait_for_room(bytes)
+    }
+
     fn backlog_bytes(&self) -> u64 {
         self.overlay.backlog_bytes()
     }

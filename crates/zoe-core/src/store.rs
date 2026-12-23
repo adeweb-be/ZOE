@@ -379,6 +379,13 @@ pub struct Options {
     /// else. Every other writer open of a standby fails with `Standby`. A
     /// read-only open does not need it. False by default.
     pub open_standby: bool,
+    /// Hold each commit back until a standby confirms it (ADR 0075, section
+    /// 3): the fold and the readers take a commit only after
+    /// `Store::confirm`. Only a server that leads a pair sets it. The hold
+    /// starts with the open, so a commit that the open finds in the log
+    /// waits too. A store with the row `solo` or with the row `standby`, and
+    /// a read-only open, hold nothing back. False by default.
+    pub await_standby: bool,
     /// The age at which a sweep step drops a consumer of the outbox: a
     /// message after its position, or a commit for a consumer of the
     /// feed, whose tid is older than this (ADR 0064, section 4). The
@@ -474,6 +481,7 @@ impl Default for Options {
             without_key: false,
             damaged_headers: false,
             open_standby: false,
+            await_standby: false,
             outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
@@ -845,8 +853,13 @@ impl Store {
             .with_compression(options.compression)
             .with_file_len(file_len);
         // The refusal comes before the open creates anything for the log.
-        if !options.open_standby && backend.pair_rows()?.standby.is_some() {
+        let pair = backend.pair_rows()?;
+        if !options.open_standby && pair.standby.is_some() {
             return Err(ZoeError::Standby);
+        }
+        let awaits = options.await_standby && pair.standby.is_none() && pair.solo.is_none();
+        if awaits && backend.fork_rows().is_some() {
+            return Err(ZoeError::Unsupported("a fork has no standby"));
         }
         let link = match (backend.fork_rows().cloned(), given) {
             (None, None) => None,
@@ -883,6 +896,7 @@ impl Store {
             Arc::clone(&dir),
             Arc::clone(&clock),
             options.write_log.clone(),
+            awaits,
         )?;
         let next_oid = logged.next_oid();
         let backend: Box<dyn Backend> = match &link {
@@ -1320,7 +1334,7 @@ impl Store {
         let backend = RedbBackend::open_migrating(db)?;
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
-        let logged = Logged::open(backend, dir, clock, WriteLog::default())?;
+        let logged = Logged::open(backend, dir, clock, WriteLog::default(), false)?;
         logged.fold(logged.last_tid())?;
         logged.close(true);
         if logged.fold_failed() || logged.backlog_bytes() != 0 {
@@ -1883,7 +1897,8 @@ impl Store {
 
     /// Fold every commit that the log holds into the tables, and wait for
     /// the end of that fold (ADR 0056). The commits after the call can
-    /// stay in the log.
+    /// stay in the log, and so does each commit that waits for the
+    /// confirmation of a standby.
     ///
     /// A store with nothing to fold, a read-only store included, returns
     /// at once. A store that halted, or whose fold failed, fails with
@@ -1896,7 +1911,8 @@ impl Store {
             let sequencer = self.lock_sequencer();
             (*sequencer).ok_or(ZoeError::Halted)?
         };
-        self.backend.fold(last.max(self.last_transaction()))
+        let last = last.max(self.last_committed());
+        self.backend.fold(last.min(self.backend.confirmed()))
     }
 
     /// Return the bytes of the backlog: the commits that the log holds and
@@ -1918,7 +1934,8 @@ impl Store {
 
     /// Return the current pickle of `oid` and its serial.
     pub fn load(&self, oid: Oid) -> Result<(Vec<u8>, Tid)> {
-        match self.backend.load_before(oid, Tid::MAX)? {
+        let before = Tid(self.backend.confirmed().0.saturating_add(1));
+        match self.backend.load_before(oid, before)? {
             Some(record) if !record.data.is_empty() => Ok((record.data, record.tid)),
             _ => Err(ZoeError::NotFound { oid }),
         }
@@ -1939,8 +1956,17 @@ impl Store {
         self.compression
     }
 
-    /// Return the tid of the last committed transaction.
+    /// Return the tid of the last committed transaction. A transaction that
+    /// waits for the confirmation of a standby does not count (ADR 0075,
+    /// section 3).
     pub fn last_transaction(&self) -> Tid {
+        self.last_committed().min(self.backend.confirmed())
+    }
+
+    /// Return the tid of the last transaction that the store holds with a
+    /// sync, confirmed or not. The commit path, the stream of a standby and
+    /// the leader read it: no reader gets it.
+    pub fn last_committed(&self) -> Tid {
         self.backend.last_tid()
     }
 

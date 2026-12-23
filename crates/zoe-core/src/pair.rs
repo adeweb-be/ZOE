@@ -129,6 +129,62 @@ impl Store {
         })
     }
 
+    /// Tell if the store holds its commits back until a standby confirms
+    /// them.
+    pub fn awaits_standby(&self) -> bool {
+        self.backend.confirmed() != Tid::MAX
+    }
+
+    /// Take the confirmation of the standby: it holds each transaction up to
+    /// `tid`, with a sync. The fold and the readers of the store then take
+    /// them. The caller publishes them after this call. A tid after the last
+    /// tid counts as the last tid, and a lower tid than before changes
+    /// nothing.
+    ///
+    /// The call takes no lock of the commit path and waits for nothing.
+    pub fn confirm(&self, tid: Tid) {
+        if self.awaits_standby() {
+            self.backend.confirm(tid.min(self.last_committed()));
+            self.notes.confirmed();
+        }
+    }
+
+    /// Stop to wait for a standby: each commit that waits, and each later
+    /// one, counts as confirmed. The store must hold the row `solo`
+    /// (`set_solo`), else the call fails with `Protocol`: no client may see
+    /// a commit that the standby lacks before that row is durable.
+    pub fn go_alone(&self) -> Result<()> {
+        if self.solo().is_none() {
+            return Err(ZoeError::Protocol(
+                "a store acknowledges alone only with the row solo",
+            ));
+        }
+        self.backend.confirm(Tid::MAX);
+        self.notes.confirmed();
+        Ok(())
+    }
+
+    /// Wait for the confirmation of each later commit again, and return the
+    /// last tid of the store: the standby must hold it before the caller
+    /// removes the row `solo`. The commits up to that tid stay visible.
+    ///
+    /// A store that waits already stays as it is, and the call returns its
+    /// confirmed tid. A standby and a fork fail with `Protocol`, and a
+    /// read-only store with `ReadOnly`.
+    pub fn await_standby(&self) -> Result<Tid> {
+        self.writable()?;
+        if self.standby().is_some() || self.fork_info().is_some() {
+            return Err(ZoeError::Protocol("a standby and a fork have no standby"));
+        }
+        let sequencer = self.lock_sequencer();
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
+        if self.awaits_standby() {
+            return Ok(self.backend.confirmed());
+        }
+        self.backend.await_standby(last);
+        Ok(last)
+    }
+
     /// Change the rows with `change`, which gets the rows and the last tid,
     /// and write each row that it changed. An error of `change` writes
     /// nothing. Terms that do not rise fail with `Protocol`. A read-only
