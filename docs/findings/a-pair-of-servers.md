@@ -38,6 +38,16 @@ The same servers ran all the scenarios, one after the other, so the lead changed
 
 No acknowledged commit was missing. The second after a promotion is the pause of the clients between two tries, not the work of the new leader. A host that is gone answers nothing, so the promotion asks it for about three seconds before it goes on. The stock client keeps its dead connection until the operating system gives up ([the settings](../guide/clients.md#the-settings-for-the-stock-client)).
 
+## What 1,000 seeds of the simulator found
+
+Each pull request runs 50 seeds of the simulated pair, with a person who promotes and with an election. At the end of the phase, each of the two ran with 1,000 seeds. No acknowledged commit was missing in any of them. Three things showed that 50 seeds did not:
+
+- **Blob files of the old store stayed after a new copy** (18 seeds). A server that starts a new copy removes its old blob files. A loss of power in that removal left some of them, and nothing removed them later. The store was right, and only the disk space was lost. The next open now removes them.
+- **A consumer started again at a later message** (1 seed). It subscribed for the first time on a leader that the standby had just replaced, and the new leader did not know it. A first subscribe needs no confirmation, so this is a [known limit](../guide/known-issues.md).
+- **Both servers led in one term** (1 seed). The new leader was killed before the old one heard of its term, and a person then promoted the old one with `--leader-is-stopped`. ADR 0075 names this limit. The server that came back waited for a person, as it must, and kept its commits.
+
+The simulator now knows the two limits, each with its exact conditions, and all the seeds pass. The process kill loop of `just crash` passed too: 200 rounds against a real server, and 1,000 seeds for each of its three simulated parts.
+
 ## What a confirmed commit costs
 
 `just bench pair --rounds 8`. `single` is a server without a peer, `solo` a leader whose standby is away, `pair` a leader with its standby. Each number is the median of the rounds; the ratio is taken inside each round.
