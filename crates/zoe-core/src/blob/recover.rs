@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::Bound::{Excluded, Included};
+use std::sync::atomic::Ordering;
 
-use super::{BlobStore, is_owned_name, oid_levels};
+use super::{BlobStore, is_owned_name, oid_levels, temp_number};
 use crate::backend::Backend;
 use crate::error::{Result, ZoeError};
 use crate::format::blob::{
@@ -119,6 +120,10 @@ impl BlobStore {
     ///
     /// The call first checks the directory. A directory without a layout
     /// file is not the blob directory of these commits: `MissingBlobDir`.
+    ///
+    /// The store is not open, so `blobs/tmp/` can hold the leftovers of a
+    /// crash. They stay for the next writer open: before a fold, only that
+    /// open knows which blob files the log still names.
     pub(crate) fn intend_drop(
         &self,
         backend: &dyn Backend,
@@ -132,8 +137,24 @@ impl BlobStore {
                 path: self.dir.path(BLOB_DIR),
             });
         }
+        self.skip_temp_names()?;
         for (&tid, oids) in blobs {
             self.intend_removal(tid, oids)?;
+        }
+        Ok(())
+    }
+
+    /// Start the numbers of the new temporary files after each number that
+    /// a name in `blobs/tmp/` has.
+    fn skip_temp_names(&self) -> Result<()> {
+        if !self.dir.exists(TMP_DIR)? {
+            return Ok(());
+        }
+        let names = self.dir.list_entries(TMP_DIR)?;
+        let last = names.iter().filter_map(|name| temp_number(name)).max();
+        if let Some(last) = last {
+            let next = last.saturating_add(1);
+            self.waiting.next_temp.fetch_max(next, Ordering::Relaxed);
         }
         Ok(())
     }

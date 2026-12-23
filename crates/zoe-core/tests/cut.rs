@@ -40,7 +40,7 @@ use support::{CountingClock, MeteredVfs, wal};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::KeySpace;
 use zoe_core::testing::{self, commit, commit_txn, fresh_dir, new_oid, wait_until};
-use zoe_core::vfs::{CrashImage, MemVfs};
+use zoe_core::vfs::{CrashImage, MemVfs, Vfs};
 use zoe_core::{
     Flavour, Identity, Oid, Options, Passage, Standby, Standing, Store, SystemClock, Term, Tid,
     VectorEncoding, WriteLog, ZoeError,
@@ -365,6 +365,31 @@ fn a_crash_image_of_a_cut_is_the_old_leader_or_a_standby_without_the_cut_commits
         }
     });
     assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
+}
+
+#[test]
+fn a_cut_works_beside_the_temporary_files_of_a_crash_and_of_a_client() {
+    let old = old_leader(&held());
+    let vfs = old.vfs.durable_copy();
+    let client = "blobs/tmp/tmpk3x9q2b_";
+    for name in ["blobs/tmp/0.tmp", "blobs/tmp/2.tmp", client] {
+        let mut file = vfs.create_file(name).unwrap();
+        std::io::Write::write_all(&mut file, b"temporary").unwrap();
+        file.sync().unwrap();
+    }
+    let vfs = killed(&vfs);
+    old.cut(&vfs).unwrap();
+    // The images hold the opens of a store that is not whole too: such an
+    // open writes the intent files again.
+    let counts = each_image(&vfs, None, |image, _, files, _| {
+        let names = mem_files(files);
+        let mut left = names.keys().filter(|name| name.starts_with("blobs/tmp/"));
+        assert_eq!(left.next().map(String::as_str), Some(client), "{image:?}");
+        assert_eq!(left.next(), None, "{image:?}");
+    });
+    assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
+    let store = open_standby(&vfs).unwrap();
+    check_standby(&store, old.kept, &promoted(old.kept), "the cut");
 }
 
 #[test]

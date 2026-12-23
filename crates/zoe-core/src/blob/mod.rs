@@ -1230,6 +1230,14 @@ fn is_temp_name(file: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Return the number of `file`, a name in `blobs/tmp/`, when it has the
+/// form of a temporary file of the core. A number that the core never
+/// reaches gives `None`.
+fn temp_number(file: &str) -> Option<u64> {
+    let number = file.strip_suffix(".tmp").filter(|_| is_temp_name(file));
+    number?.parse().ok()
+}
+
 /// Tell if `file`, a name in `blobs/tmp/`, is a name that the store owns:
 /// a temporary file of the core, an intent file or the new layout file. A
 /// writer open removes only these files in `blobs/tmp/`.

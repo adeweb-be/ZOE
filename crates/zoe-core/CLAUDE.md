@@ -182,6 +182,7 @@ In `crates/zoe-core/src/`:
 - Sync the parent of a directory also when it exists: a killed process can stop between a mkdir and its sync.
 - The layout file is durable before any other file of the blob directory. The open recovers only a directory that has one. It takes the locks and checks the layout, the identity and the owner before it removes anything. It writes a missing `.identity` last: a directory that a check refuses gets no file.
 - In `blobs/tmp/`, remove only the names of `is_owned_name`. The ZEO clients of a shared blob directory keep uncommitted files there.
+- A call on a store that is not open, such as `Store::cut`, finds the leftovers of a crash in `blobs/tmp/`. It takes free names (`skip_temp_names`) and removes nothing there: the log can still name the blob files.
 - The hook `BeforeSync` takes `Waiting::state` inside a durable redb commit. Under that mutex, never take the commit sequencer and never open a backend write.
 - A staged blob stays when a store, a resolved conflict or a restore replaces the pickle of its oid. A deletion drops it.
 - Every operation on a blob file goes through `Vfs`, so the crash simulation sees it.
