@@ -186,6 +186,33 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_REPLICATION_LISTEN", value_name = "HOST:PORT")]
     replication_listen: Option<SocketAddr>,
 
+    /// The replication port of the other server of a pair, as HOST:PORT:
+    /// the address of its --replication-listen. HOST is an IP address or a
+    /// name, and the server resolves the name at each try. Both servers of
+    /// a pair have this option. Without it, the server has no peer.
+    ///
+    /// A server whose stores are empty copies the stores of its peer and
+    /// follows it: it is the standby, and keeps its ZEO port closed. A
+    /// server whose stores hold transactions leads, unless they are the
+    /// stores of a standby. Needs --replication-listen. A server with a
+    /// peer refuses --shared-blob-dir, --read-only and a fork.
+    #[arg(
+        long,
+        env = "ZOE_PEER",
+        value_name = "HOST:PORT",
+        value_parser = peer,
+        requires = "replication_listen"
+    )]
+    peer: Option<String>,
+
+    /// The CA certificates that the certificate of the peer must chain to,
+    /// as PEM: a file or a directory. With it or with --tls-cert, the
+    /// connection to the peer speaks TLS, checks the name of the peer and
+    /// sends the certificate of --tls-cert. With --tls-cert alone, it takes
+    /// the CA certificates of the system. Needs --peer.
+    #[arg(long, env = "ZOE_PEER_TLS_CA", value_name = "FILE", requires = "peer")]
+    peer_tls_ca: Option<PathBuf>,
+
     /// The principal of each session of the MCP listener: the tokens of
     /// allowedRolesAndUsers of one user of the sites, separated by commas,
     /// such as Anonymous or user:ID,Member,Authenticated. Each token is 1
@@ -835,6 +862,23 @@ impl ServeArgs {
             pack_pause: Some(self.pack_pause),
         }
     }
+
+    /// The TLS of the connection to the peer, or `None` for plain bytes.
+    #[cfg(feature = "serve")]
+    fn peer_tls(&self) -> Option<zoe_client::TlsOptions> {
+        use zoe_client::TlsOptions;
+
+        let tls = match (&self.tls_cert, &self.peer_tls_ca) {
+            (None, None) => return None,
+            (None, Some(ca)) => TlsOptions::without_certificate(Some(ca)),
+            (Some(cert), Some(ca)) => TlsOptions::new(cert, ca),
+            (Some(cert), None) => TlsOptions::system(cert),
+        };
+        Some(match &self.tls_key {
+            Some(key) => tls.key(key),
+            None => tls,
+        })
+    }
 }
 
 /// The keys of the embedding provider of the store of `--path` (ADR 0072,
@@ -1332,6 +1376,20 @@ pub(super) fn configure(
         if serve.shared_blob_dir {
             check_unshared(&serve.storages).map_err(usage_error)?;
         }
+        if serve.peer.is_some() && serve.shared_blob_dir {
+            return Err(usage_error(
+                "--peer refuses --shared-blob-dir: the clients would mount the blob directory of \
+                 one server"
+                    .to_owned(),
+            ));
+        }
+        if serve.peer.is_some()
+            && (serve.read_only || serve.storages.iter().any(|storage| storage.read_only))
+        {
+            return Err(usage_error(
+                "--peer refuses --read-only: a standby writes what its leader sends".to_owned(),
+            ));
+        }
         if serve.conflict_log.is_some() && names_a_key(&serve.storages) {
             return Err(usage_error(
                 "--conflict-log refuses an encrypted store: a record holds pickles in plain \
@@ -1407,6 +1465,18 @@ pub(super) fn configure(
     _args: Vec<std::ffi::OsString>,
 ) -> Result<super::Cli, clap::Error> {
     Ok(cli)
+}
+
+/// Parse the address of a peer: a host and a port.
+fn peer(value: &str) -> Result<String, String> {
+    let port = value
+        .rsplit_once(':')
+        .filter(|(host, _)| !host.is_empty())
+        .and_then(|(_, port)| port.parse::<u16>().ok());
+    match port {
+        Some(port) if port > 0 => Ok(value.to_owned()),
+        _ => Err("a peer is HOST:PORT, with a port from 1 to 65535".to_owned()),
+    }
 }
 
 /// Return the usage error of `zoe serve` with `message`.
@@ -1603,6 +1673,12 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.replication_listen {
         options = options.replication_listen(addr);
     }
+    if let Some(address) = &args.peer {
+        options = options.peer(address);
+        if let Some(tls) = args.peer_tls() {
+            options = options.peer_tls(tls);
+        }
+    }
     if let Some(tokens) = &args.mcp_principal {
         let principal = zoe_mcp::Principal::parse(
             tokens,
@@ -1743,6 +1819,53 @@ mod tests {
         #[cfg(feature = "serve")]
         for bad in ["", "a,,b"] {
             assert!(with(&["--mcp-principal", bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_peer_is_a_host_and_a_port_and_needs_a_replication_port() {
+        let listen = ["--replication-listen", "127.0.0.1:0"];
+        let with = |more: &[&str]| serve(&[&listen[..], more].concat());
+        assert_eq!(with(&[]).unwrap().peer, None);
+        for address in ["192.0.2.1:8200", "[::1]:8200", "other.example:8200"] {
+            let args = with(&["--peer", address]).unwrap();
+            assert_eq!(args.peer.as_deref(), Some(address));
+            assert!(args.peer_tls().is_none(), "plain bytes");
+        }
+        for bad in ["other.example", ":8200", "other.example:0", "other:port"] {
+            assert!(with(&["--peer", bad]).is_err(), "{bad:?}");
+        }
+        assert!(serve(&["--peer", "192.0.2.1:8200"]).is_err());
+        assert!(with(&["--peer-tls-ca", "ca.pem"]).is_err());
+        let args = with(&["--peer", "other:1", "--peer-tls-ca", "ca.pem"]).unwrap();
+        assert!(args.peer_tls().is_some());
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_peer_refuses_a_shared_blob_directory_and_a_read_only_store() {
+        let line = [
+            "zoe",
+            "serve",
+            "--path",
+            "store",
+            "--replication-listen",
+            "127.0.0.1:0",
+            "--peer",
+            "192.0.2.1:8200",
+        ];
+        let parse = |more: &[&str]| {
+            let args = line.iter().chain(more).map(std::ffi::OsString::from);
+            super::super::parse(args.collect::<Vec<_>>())
+        };
+        assert!(parse(&[]).is_ok());
+        for option in ["--shared-blob-dir", "--read-only"] {
+            let error = parse(&[option]).unwrap_err().to_string();
+            assert!(
+                error.contains("--peer") && error.contains(option),
+                "{error}"
+            );
         }
     }
 
