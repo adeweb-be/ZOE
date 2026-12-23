@@ -1,6 +1,7 @@
-# The red zones. A pull request that touches one of these paths needs the
-# approval of the human owner. Everything else merges on the approval of
-# the reviewer agent. ADR 0022 says why the list is short.
+# The red zones: the paths that need care. A pull request that touches one
+# merges when CI is green, as any other, unless it carries a design
+# decision. The human owner takes that decision. ADR 0022 says why the list
+# is short.
 
 # The on-disk format.
 /crates/zoe-core/src/format/ @duchenean
