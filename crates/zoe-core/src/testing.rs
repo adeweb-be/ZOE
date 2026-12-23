@@ -544,14 +544,16 @@ pub fn add_log_op(vfs: &MemVfs, op: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The declarations of `ZOE format 5` and `ZOE format 6` and the codec of
-/// the frames, for the tests of the format (ADR 0067, ADR 0071).
+/// The declarations of `ZOE format 5` and `ZOE format 6`, the rows of `ZOE
+/// format 7` and the codec of the frames, for the tests of the format
+/// (ADR 0067, ADR 0071, ADR 0075).
 pub mod format {
     pub use crate::format::declared::{self, Declared, Held, Mechanism};
     pub use crate::format::{
-        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_5_NAME, FORMAT_NAME, Frame, FrameError,
-        HEADER_LEN, KeySpace, MAIN_BRANCH, decode_frame, encode_frame, encode_kv_ephemeral, fork,
-        kv_key, outbox, record_key, seal, txn_key, vectors, window,
+        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_5_NAME, FORMAT_6_NAME, FORMAT_NAME,
+        Frame, FrameError, HEADER_LEN, KeySpace, MAIN_BRANCH, decode_frame, encode_frame,
+        encode_kv_ephemeral, fork, kv_key, outbox, pair, record_key, seal, txn_key, vectors,
+        window,
     };
 }
 

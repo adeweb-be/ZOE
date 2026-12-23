@@ -1,5 +1,6 @@
 //! Acceptance test of the migration tool (ADR 0060, section 2; ADR 0067,
-//! section 2; ADR 0071, section "What format 6 declares"; N19).
+//! section 2; ADR 0071, section "What format 6 declares"; ADR 0075,
+//! section "What format 7 declares"; N19).
 //!
 //! A store of `ZOE format 3` fails to open with `Format`, and the message
 //! names `zoe migrate`. `Store::migrate`, the work of `zoe migrate`, opens
@@ -13,33 +14,40 @@
 //!
 //! A store of `ZOE format 4` fails every kind of open with `Format`, and
 //! the message names `zoe migrate`. The tool folds its log with the rules
-//! of format 4, then writes the row `format` with `ZOE format 6` in one
+//! of format 4, then writes the row `format` with `ZOE format 7` in one
 //! backend write with a sync. The moved store reads each record,
 //! transaction row, blob record, sequence, namespace row and text delta as
 //! before. A second run writes nothing. A crash during the tool leaves a
-//! store of format 4 or of format 6. An entry of the log with an op of
+//! store of format 4 or of format 7. An entry of the log with an op of
 //! format 5 fails the tool with `Format`, and the store keeps format 4. So
-//! a store of format 4 and a store of format 3 reach format 6 in one run.
+//! a store of format 4 and a store of format 3 reach format 7 in one run.
 //!
-//! A store of `ZOE format 5` fails every kind of open with `Format`, and
-//! the message names `zoe migrate`. The log of format 6 is the log of
-//! format 5, so the tool folds nothing and changes no file of the log: it
-//! writes the row `format` with `ZOE format 6` in one backend write with a
-//! sync, and the next writer open replays the log. The moved store reads
-//! each record, transaction row, blob record, sequence, namespace row,
-//! text delta, message, consumer, part of a derivation, window, mark and
-//! kept revision as before. A second run writes nothing. A crash during the
-//! tool leaves a store of format 5 or of format 6. An encrypted store moves
-//! without its key. A store of format 5 that holds the table `vectors`
-//! fails the tool with `Format`, and the message names the vectors. A fork
-//! of format 5 moves after its base: the tool fails with `Fork` and names
-//! the base while the base has another format, and never writes the base.
+//! A store of `ZOE format 5` or of `ZOE format 6` fails every kind of
+//! open with `Format`, and the message names `zoe migrate`. The log of
+//! format 7 is the log of format 5 and of format 6, so the tool folds
+//! nothing and changes no file of the log: it writes the row `format`
+//! with `ZOE format 7` in one backend write with a sync, and the next
+//! writer open replays the log. The moved store reads each record,
+//! transaction row, blob record, sequence, namespace row, text delta,
+//! message, consumer, part of a derivation, window, mark and kept
+//! revision as before. A second run writes nothing. A crash during the
+//! tool leaves a store of the older format or of format 7. An encrypted
+//! store moves without its key. A store of format 5 that holds the table
+//! `vectors` fails the tool with `Format`, and the message names the
+//! vectors. A store of format 6 keeps its vectors. A fork of either
+//! format moves after its base: the tool fails with `Fork` and names the
+//! base while the base has another format, and never writes the base.
+//!
+//! The write of the format name also writes a new identity of the store,
+//! for each older format (ADR 0075). The next writer open writes it into
+//! the blob directory. A second run keeps it.
 //!
 //! The test makes a store of format 3 with the test hook
-//! `zoe_core::testing::write_previous_format`, which removes the tables of
-//! the deltas and writes the name of format 3, and a store of format 4 or
-//! of format 5 with `zoe_core::testing::write_meta`, which writes the name
-//! of its format.
+//! `zoe_core::testing::write_previous_format`, which removes the tables
+//! of the deltas and writes the name of format 3, and a store of format
+//! 4, 5 or 6 with `zoe_core::testing::write_meta`, which writes the name
+//! of its format. It removes the identity, which these formats do not
+//! have.
 
 mod common;
 
@@ -47,22 +55,47 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use common::files::{mem_files as files, tree};
+use common::files::{file_bytes, mem_files as files, tree};
 use common::pickles::PICKLE;
 use common::stores::{Open, held_options as held};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::{
-    FORMAT_4_NAME, FORMAT_5_NAME, KeySpace, MAIN_BRANCH, encode_frame, outbox, vectors,
+    FORMAT_4_NAME, FORMAT_5_NAME, FORMAT_6_NAME, KeySpace, MAIN_BRANCH, encode_frame, outbox, pair,
+    vectors,
 };
 use zoe_core::testing::{self, commit, new_oid};
-use zoe_core::vfs::MemVfs;
+use zoe_core::vfs::{MemVfs, Vfs};
 use zoe_core::{
-    Consumer, Declared, Flavour, KeptRevision, Mark, Message, Migrated, Oid, Options, PackWindow,
-    Store, StoredFormat, SystemClock, TextChange, Tid, TxnInfo, ZoeError,
+    Consumer, Declared, Flavour, Identity, KeptRevision, Mark, Message, Migrated, Oid, Options,
+    PackWindow, Passage, Store, StoredFormat, SystemClock, TextChange, Tid, TxnInfo,
+    VectorEncoding, ZoeError,
 };
 
 const OTHER: &[u8] =
     b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x05\x00\x00\x00otherg\x01s.";
+
+/// The file of the blob directory that holds the identity of the store.
+const IDENTITY_FILE: &str = "blobs/.identity";
+
+/// Remove the identity of the blob directory in `vfs`: an older format has
+/// none.
+fn remove_identity_file(vfs: &MemVfs) {
+    Vfs::remove(vfs, IDENTITY_FILE).unwrap();
+    vfs.sync_dir_at("blobs").unwrap();
+}
+
+/// Check that the blob directory in `vfs` holds the identity of `store`.
+/// Return that identity.
+fn check_identity(store: &Store, vfs: &MemVfs) -> Identity {
+    let identity = store.identity();
+    assert_eq!(
+        file_bytes(vfs, IDENTITY_FILE),
+        identity.to_string().as_bytes()
+    );
+    assert!(store.terms().is_empty());
+    assert_eq!((store.standby(), store.solo()), (None, None));
+    identity
+}
 
 /// What a store of format 3 holds before the move.
 struct Original {
@@ -92,12 +125,14 @@ fn format_3(vfs: &MemVfs) -> Original {
     txn.vote().unwrap();
     let t4 = txn.finish().unwrap();
     let sequence = store.sequence("intids").next().unwrap();
+    testing::remove_meta(&store, pair::IDENTITY).unwrap();
     testing::write_previous_format(&store).unwrap();
     // A commit after the change of the name goes through the log. The
     // close folds it.
     let t5 = commit(&store, a, t1, OTHER);
     assert!(store.backlog_bytes() > 0);
     drop(store);
+    remove_identity_file(vfs);
     Original {
         records: vec![
             (a, t1, PICKLE.to_vec()),
@@ -169,6 +204,7 @@ fn a_store_of_format_3_is_refused_and_moves_with_the_tool() {
     );
     let store = Store::open_vfs(vfs.clone()).unwrap();
     check(&store, &original);
+    check_identity(&store, &vfs);
     // The moved store takes deltas.
     let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
     txn.text_set(
@@ -255,10 +291,12 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_3_or_of_format_4() {
     let images = vfs.crash_images();
     let (mut old, mut new) = (0, 0);
     for image in images.iter().filter(|image| image.is_after("migrating")) {
-        match Store::open_vfs(image.vfs()) {
+        let image_vfs = image.vfs();
+        match Store::open_vfs(image_vfs.clone()) {
             Ok(store) => {
                 new += 1;
                 check(&store, &original);
+                check_identity(&store, &image_vfs);
             }
             Err(error) => {
                 assert!(refused_format_3(&error), "{image:?}: {error}");
@@ -271,7 +309,9 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_3_or_of_format_4() {
                     Migrated::Moved,
                     "{image:?}"
                 );
-                check(&Store::open_vfs(moved).unwrap(), &original);
+                let store = Store::open_vfs(moved.clone()).unwrap();
+                check(&store, &original);
+                check_identity(&store, &moved);
             }
         }
     }
@@ -361,6 +401,7 @@ fn format_4(vfs: &MemVfs, close: bool) -> (Original4, MemVfs) {
     txn.finish().unwrap();
     let sequence = store.sequence("intids").next().unwrap();
     testing::write_meta(&store, "format", FORMAT_4_NAME).unwrap();
+    testing::remove_meta(&store, pair::IDENTITY).unwrap();
     // A commit after the change of the name goes through the log.
     let t6 = commit(&store, a, t1, OTHER);
     assert!(store.backlog_bytes() > 0);
@@ -379,6 +420,7 @@ fn format_4(vfs: &MemVfs, close: bool) -> (Original4, MemVfs) {
         drop(store);
         image
     };
+    remove_identity_file(&image);
     let original = Original4 {
         records: vec![
             (a, t1, PICKLE.to_vec()),
@@ -450,7 +492,7 @@ fn check_4(store: &Store, original: &Original4) {
     assert_eq!(
         store.stored_format().unwrap(),
         Some(StoredFormat {
-            name: "ZOE format 6".to_owned(),
+            name: "ZOE format 7".to_owned(),
             held: Vec::new(),
         })
     );
@@ -476,6 +518,7 @@ fn a_store_of_format_4_is_refused_and_moves_with_the_tool() {
     );
     let store = Store::open_vfs(vfs.clone()).unwrap();
     check_4(&store, &original);
+    let identity = check_identity(&store, &vfs);
     drop(store);
 
     // A second run writes nothing.
@@ -485,8 +528,9 @@ fn a_store_of_format_4_is_refused_and_moves_with_the_tool() {
         Migrated::Current
     );
     assert!(files(&vfs) == before, "the second run wrote");
-    let store = Store::open_vfs(vfs).unwrap();
+    let store = Store::open_vfs(vfs.clone()).unwrap();
     check_4(&store, &original);
+    assert_eq!(check_identity(&store, &vfs), identity);
 }
 
 #[test]
@@ -527,12 +571,12 @@ fn every_open_of_a_store_of_format_4_is_refused_and_names_the_tool() {
     assert_eq!(store.load(oid).unwrap().0, PICKLE);
     assert_eq!(
         store.stored_format().unwrap().map(|format| format.name),
-        Some("ZOE format 6".to_owned())
+        Some("ZOE format 7".to_owned())
     );
 }
 
 #[test]
-fn a_crash_during_the_tool_leaves_a_store_of_format_4_or_of_format_6() {
+fn a_crash_during_the_tool_leaves_a_store_of_format_4_or_of_format_7() {
     let vfs = MemVfs::new();
     let (original, _) = format_4(&vfs, true);
     vfs.mark("migrating");
@@ -544,10 +588,12 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_4_or_of_format_6() {
     let images = vfs.crash_images();
     let (mut old, mut new) = (0, 0);
     for image in images.iter().filter(|image| image.is_after("migrating")) {
-        match Store::open_vfs(image.vfs()) {
+        let image_vfs = image.vfs();
+        match Store::open_vfs(image_vfs.clone()) {
             Ok(store) => {
                 new += 1;
                 check_4(&store, &original);
+                check_identity(&store, &image_vfs);
             }
             Err(error) => {
                 assert!(refused_format_4(&error), "{image:?}: {error}");
@@ -560,7 +606,9 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_4_or_of_format_6() {
                     Migrated::Moved,
                     "{image:?}"
                 );
-                check_4(&Store::open_vfs(moved).unwrap(), &original);
+                let store = Store::open_vfs(moved.clone()).unwrap();
+                check_4(&store, &original);
+                check_identity(&store, &moved);
             }
         }
     }
@@ -626,7 +674,7 @@ const CONSUMER: &str = "indexer";
 /// The owner of the mark.
 const OWNER: &str = "versions";
 
-/// What a store of format 5 holds before the move.
+/// What a store of format 5 or of format 6 holds before the move.
 struct Original5 {
     /// Each record, with its pickle: a kept revision too.
     records: Vec<(Oid, Tid, Vec<u8>)>,
@@ -654,9 +702,11 @@ struct Original5 {
     kept: Vec<KeptRevision>,
     /// The declarations that the store holds.
     held: Vec<Declared>,
+    /// The key and the frame of the vector of a store of format 6.
+    vector: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// The options of a store of format 5 before the move: a log that keeps
+/// The options of a store of format 5 or 6 before the move: a log that keeps
 /// its commits until the close, a pack without garbage collection that
 /// opens a retention window, and the key `key`.
 fn options_5(key: Option<&WrappingKey>) -> Options {
@@ -671,12 +721,18 @@ fn options_5(key: Option<&WrappingKey>) -> Options {
 /// Write each kind of row of format 5 into a new store in `vfs`, with the
 /// key `key`: records, a blob, a sequence, durable and ephemeral namespace
 /// rows, a text delta, a message and a consumer of the outbox, a part of a
-/// derivation, a retention window, a mark and a kept revision. Then make it
-/// a store of format 5. A commit after the change of the name, with a
-/// message, goes through the log. With `close`, the close folds the log,
+/// derivation, a retention window, a mark and a kept revision. A store of
+/// format 6 without a key gets a vector too. Then make it a store of the
+/// format `name`, without an identity. A commit after the change of the
+/// name, with a message, goes through the log. With `close`, the close folds the log,
 /// and the call gives `vfs` back. Else it gives the image of a crash, whose
 /// log holds that commit.
-fn format_5(vfs: &MemVfs, close: bool, key: Option<&WrappingKey>) -> (Original5, MemVfs) {
+fn format_5_or_6(
+    vfs: &MemVfs,
+    name: &[u8],
+    close: bool,
+    key: Option<&WrappingKey>,
+) -> (Original5, MemVfs) {
     let store = Store::open_full(vfs.clone(), SystemClock, options_5(key)).unwrap();
     store.outbox_subscribe(TOPIC, CONSUMER).unwrap();
     let a = new_oid(&store);
@@ -707,7 +763,7 @@ fn format_5(vfs: &MemVfs, close: bool, key: Option<&WrappingKey>) -> (Original5,
         .unwrap();
     txn.keep(a, Some(t1), OWNER).unwrap();
     txn.vote().unwrap();
-    txn.finish().unwrap();
+    let t4 = txn.finish().unwrap();
     let t5 = commit(&store, a, t1, OTHER);
     let t6 = commit(&store, c, t2, OTHER);
     store
@@ -719,7 +775,9 @@ fn format_5(vfs: &MemVfs, close: bool, key: Option<&WrappingKey>) -> (Original5,
     assert_eq!(store.kept_revisions(None, 10).unwrap().len(), 1);
     assert_eq!(store.pack_windows().unwrap().len(), 1);
     let sequence = store.sequence("intids").next().unwrap();
-    testing::write_meta(&store, "format", FORMAT_5_NAME).unwrap();
+    let vector = (name == FORMAT_6_NAME && key.is_none()).then(|| put_vector(&store, t4));
+    testing::write_meta(&store, "format", name).unwrap();
+    testing::remove_meta(&store, pair::IDENTITY).unwrap();
     // A commit after the change of the name goes through the log.
     let mut txn = store.tpc_begin(b"", b"logged", b"").unwrap();
     txn.store(a, t5, PICKLE).unwrap();
@@ -755,6 +813,7 @@ fn format_5(vfs: &MemVfs, close: bool, key: Option<&WrappingKey>) -> (Original5,
         marks: store.marks(None, 100).unwrap(),
         kept: store.kept_revisions(None, 100).unwrap(),
         held: store.stored_format().unwrap().unwrap().held,
+        vector,
     };
     assert_eq!(original.deltas.len(), 1);
     assert_eq!(original.messages.len(), 2);
@@ -767,7 +826,29 @@ fn format_5(vfs: &MemVfs, close: bool, key: Option<&WrappingKey>) -> (Original5,
         drop(store);
         image
     };
+    remove_identity_file(&image);
     (original, image)
+}
+
+/// Put a vector for the delta of the text `Title` that `tid` wrote. Return
+/// its key and its frame.
+fn put_vector(store: &Store, tid: Tid) -> (Vec<u8>, Vec<u8>) {
+    let passage = Passage {
+        start: 0,
+        end: 7,
+        vector: &[0.25, -0.5, 1.0],
+    };
+    let encoding = VectorEncoding::Float16;
+    store
+        .vector_put(Oid(1), "Title", 1, tid, "model", &[passage], encoding)
+        .unwrap();
+    store.sync().unwrap();
+    let frames = testing::stored_frames(store).unwrap();
+    let vector = frames
+        .into_iter()
+        .find(|frame| frame.space == KeySpace::Vectors)
+        .unwrap();
+    (vector.key, vector.frame)
 }
 
 /// Check that `store` holds everything of `original`, with the format of
@@ -838,16 +919,25 @@ fn check_5(store: &Store, original: &Original5) {
     assert_eq!(
         store.stored_format().unwrap(),
         Some(StoredFormat {
-            name: "ZOE format 6".to_owned(),
+            name: "ZOE format 7".to_owned(),
             held: original.held.clone(),
         })
     );
+    if let Some((key, frame)) = &original.vector {
+        assert_eq!(&testing::read_vector_frame(store, key).unwrap(), frame);
+    }
     assert!(store.sequence("intids").next().unwrap() > original.sequence);
 }
 
-/// Tell if `error` is the refusal of a store of format 5.
-fn refused_format_5(error: &ZoeError) -> bool {
-    matches!(error, ZoeError::Format(text) if text.contains("ZOE format 5") && text.contains("zoe migrate"))
+/// Return the number of the format `name`.
+fn number(name: &[u8]) -> char {
+    char::from(name[name.len() - 1])
+}
+
+/// Tell if `error` is the refusal of a store of the format `name`.
+fn refused_format(error: &ZoeError, name: &[u8]) -> bool {
+    let name = str::from_utf8(name).unwrap();
+    matches!(error, ZoeError::Format(text) if text.contains(name) && text.contains("zoe migrate"))
 }
 
 /// Check that the files of the log in `after` are the files of `before`,
@@ -867,13 +957,25 @@ fn same_log(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>
 
 #[test]
 fn a_store_of_format_5_is_refused_and_moves_with_the_tool() {
+    is_refused_and_moves(FORMAT_5_NAME);
+}
+
+#[test]
+fn a_store_of_format_6_is_refused_and_moves_with_the_tool() {
+    is_refused_and_moves(FORMAT_6_NAME);
+}
+
+/// Check that a store of the format `name` is refused, moves with the
+/// tool, and moves once.
+fn is_refused_and_moves(name: &[u8]) {
     let vfs = MemVfs::new();
-    let (original, _) = format_5(&vfs, true, None);
+    let (original, _) = format_5_or_6(&vfs, name, true, None);
     match Store::open_vfs(vfs.clone()) {
-        Err(error) => assert!(refused_format_5(&error), "{error}"),
-        Ok(_) => panic!("a store of format 5 opened"),
+        Err(error) => assert!(refused_format(&error, name), "{error}"),
+        Ok(_) => panic!("an older store opened"),
     }
     let before = files(&vfs);
+    let copy = vfs.durable_copy();
     assert_eq!(
         Store::migrate_in(vfs.clone(), SystemClock).unwrap(),
         Migrated::Moved
@@ -881,7 +983,12 @@ fn a_store_of_format_5_is_refused_and_moves_with_the_tool() {
     same_log(&before, &files(&vfs));
     let store = Store::open_vfs(vfs.clone()).unwrap();
     check_5(&store, &original);
+    let identity = check_identity(&store, &vfs);
     drop(store);
+
+    // Each move gives a new identity.
+    Store::migrate_in(copy.clone(), SystemClock).unwrap();
+    assert_ne!(Store::open_vfs(copy).unwrap().identity(), identity);
 
     // A second run writes nothing.
     let before = files(&vfs);
@@ -890,17 +997,28 @@ fn a_store_of_format_5_is_refused_and_moves_with_the_tool() {
         Migrated::Current
     );
     assert!(files(&vfs) == before, "the second run wrote");
-    let store = Store::open_vfs(vfs).unwrap();
+    let store = Store::open_vfs(vfs.clone()).unwrap();
     check_5(&store, &original);
+    assert_eq!(check_identity(&store, &vfs), identity);
 }
 
 #[test]
 fn a_store_of_format_5_whose_log_holds_commits_moves_without_a_fold() {
+    moves_without_a_fold(FORMAT_5_NAME);
+}
+
+#[test]
+fn a_store_of_format_6_whose_log_holds_commits_moves_without_a_fold() {
+    moves_without_a_fold(FORMAT_6_NAME);
+}
+
+/// Check that the move of a store of the format `name` keeps the log.
+fn moves_without_a_fold(name: &[u8]) {
     let vfs = MemVfs::new();
-    let (original, image) = format_5(&vfs, false, None);
+    let (original, image) = format_5_or_6(&vfs, name, false, None);
     match Store::open_vfs(image.clone()) {
-        Err(error) => assert!(refused_format_5(&error), "{error}"),
-        Ok(_) => panic!("a store of format 5 opened"),
+        Err(error) => assert!(refused_format(&error, name), "{error}"),
+        Ok(_) => panic!("an older store opened"),
     }
     let before = files(&image);
     assert_eq!(
@@ -914,12 +1032,22 @@ fn a_store_of_format_5_whose_log_holds_commits_moves_without_a_fold() {
 
 #[test]
 fn every_open_of_a_store_of_format_5_is_refused_and_names_the_tool() {
-    let dir = testing::fresh_dir("format-5-opens");
+    every_open_is_refused(FORMAT_5_NAME);
+}
+
+#[test]
+fn every_open_of_a_store_of_format_6_is_refused_and_names_the_tool() {
+    every_open_is_refused(FORMAT_6_NAME);
+}
+
+/// Check that each kind of open refuses a store of the format `name`.
+fn every_open_is_refused(name: &[u8]) {
+    let dir = testing::fresh_dir(&format!("format-{}-opens", number(name)));
     let oid = {
         let store = Store::open(&dir).unwrap();
         let oid = new_oid(&store);
         commit(&store, oid, Tid::ZERO, PICKLE);
-        testing::write_meta(&store, "format", FORMAT_5_NAME).unwrap();
+        testing::write_meta(&store, "format", name).unwrap();
         oid
     };
     let before = tree(&dir);
@@ -938,8 +1066,8 @@ fn every_open_of_a_store_of_format_5_is_refused_and_names_the_tool() {
     ];
     for (kind, open) in opens {
         match open(&dir) {
-            Err(error) => assert!(refused_format_5(&error), "{kind}: {error}"),
-            Ok(_) => panic!("the {kind} open of a store of format 5 opened"),
+            Err(error) => assert!(refused_format(&error, name), "{kind}: {error}"),
+            Ok(_) => panic!("the {kind} open of an older store opened"),
         }
         if kind != "writer" {
             assert!(tree(&dir) == before, "the {kind} open changed a byte");
@@ -953,14 +1081,25 @@ fn every_open_of_a_store_of_format_5_is_refused_and_names_the_tool() {
     assert_eq!(store.load(oid).unwrap().0, PICKLE);
     assert_eq!(
         store.stored_format().unwrap().map(|format| format.name),
-        Some("ZOE format 6".to_owned())
+        Some("ZOE format 7".to_owned())
     );
 }
 
 #[test]
-fn a_crash_during_the_tool_leaves_a_store_of_format_5_or_of_format_6() {
+fn a_crash_during_the_tool_leaves_a_store_of_format_5_or_of_format_7() {
+    a_crash_leaves_a_whole_format(FORMAT_5_NAME);
+}
+
+#[test]
+fn a_crash_during_the_tool_leaves_a_store_of_format_6_or_of_format_7() {
+    a_crash_leaves_a_whole_format(FORMAT_6_NAME);
+}
+
+/// Check that a crash during the move of a store of the format `name`
+/// leaves that format or the one of this build, whole.
+fn a_crash_leaves_a_whole_format(name: &[u8]) {
     let vfs = MemVfs::new();
-    let (original, _) = format_5(&vfs, true, None);
+    let (original, _) = format_5_or_6(&vfs, name, true, None);
     vfs.mark("migrating");
     assert_eq!(
         Store::migrate_in(vfs.clone(), SystemClock).unwrap(),
@@ -970,13 +1109,15 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_5_or_of_format_6() {
     let images = vfs.crash_images();
     let (mut old, mut new) = (0, 0);
     for image in images.iter().filter(|image| image.is_after("migrating")) {
-        match Store::open_vfs(image.vfs()) {
+        let image_vfs = image.vfs();
+        match Store::open_vfs(image_vfs.clone()) {
             Ok(store) => {
                 new += 1;
                 check_5(&store, &original);
+                check_identity(&store, &image_vfs);
             }
             Err(error) => {
-                assert!(refused_format_5(&error), "{image:?}: {error}");
+                assert!(refused_format(&error, name), "{image:?}: {error}");
                 assert!(!image.is_after("moved"), "{image:?}");
                 old += 1;
                 // The tool runs again on such a store.
@@ -986,7 +1127,9 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_5_or_of_format_6() {
                     Migrated::Moved,
                     "{image:?}"
                 );
-                check_5(&Store::open_vfs(moved).unwrap(), &original);
+                let store = Store::open_vfs(moved.clone()).unwrap();
+                check_5(&store, &original);
+                check_identity(&store, &moved);
             }
         }
     }
@@ -995,13 +1138,24 @@ fn a_crash_during_the_tool_leaves_a_store_of_format_5_or_of_format_6() {
 
 #[test]
 fn an_encrypted_store_of_format_5_moves_without_its_key() {
+    moves_without_its_key(FORMAT_5_NAME);
+}
+
+#[test]
+fn an_encrypted_store_of_format_6_moves_without_its_key() {
+    moves_without_its_key(FORMAT_6_NAME);
+}
+
+/// Check that an encrypted store of the format `name` moves without its
+/// key.
+fn moves_without_its_key(name: &[u8]) {
     let key = WrappingKey::from_bytes(std::array::from_fn(|i| 7u8.wrapping_add(i as u8)));
     let vfs = MemVfs::new();
-    let (original, image) = format_5(&vfs, false, Some(&key));
+    let (original, image) = format_5_or_6(&vfs, name, false, Some(&key));
     let open = |vfs: &MemVfs| Store::open_full(vfs.clone(), SystemClock, options_5(Some(&key)));
     match open(&image) {
-        Err(error) => assert!(refused_format_5(&error), "{error}"),
-        Ok(_) => panic!("an encrypted store of format 5 opened"),
+        Err(error) => assert!(refused_format(&error, name), "{error}"),
+        Ok(_) => panic!("an older encrypted store opened"),
     }
     let before = files(&image);
     assert_eq!(
@@ -1048,14 +1202,25 @@ fn a_store_of_format_5_that_holds_the_table_vectors_fails_the_tool() {
     same_log(&before, &files(&vfs));
     // The store keeps format 5.
     match Store::open_vfs(vfs) {
-        Err(error) => assert!(refused_format_5(&error), "{error}"),
+        Err(error) => assert!(refused_format(&error, FORMAT_5_NAME), "{error}"),
         Ok(_) => panic!("a store of format 5 opened"),
     }
 }
 
 #[test]
 fn a_fork_of_format_5_moves_after_its_base() {
-    let root = testing::fresh_dir("format-5-fork");
+    a_fork_moves_after_its_base(FORMAT_5_NAME);
+}
+
+#[test]
+fn a_fork_of_format_6_moves_after_its_base() {
+    a_fork_moves_after_its_base(FORMAT_6_NAME);
+}
+
+/// Check that a fork of the format `name` moves after its base, and that
+/// each of the two gets its own identity.
+fn a_fork_moves_after_its_base(name: &[u8]) {
+    let root = testing::fresh_dir(&format!("format-{}-fork", number(name)));
     let (base_dir, fork_dir) = (root.join("base"), root.join("fork"));
     let options = Options {
         pack_gc: false,
@@ -1068,9 +1233,11 @@ fn a_fork_of_format_5_moves_after_its_base() {
         let fork = base.fork_to(&fork_dir, Options::default(), true).unwrap();
         let b = new_oid(&fork);
         commit(&fork, b, Tid::ZERO, OTHER);
-        testing::write_meta(&fork, "format", FORMAT_5_NAME).unwrap();
+        testing::write_meta(&fork, "format", name).unwrap();
+        testing::remove_meta(&fork, pair::IDENTITY).unwrap();
         drop(fork);
-        testing::write_meta(&base, "format", FORMAT_5_NAME).unwrap();
+        testing::write_meta(&base, "format", name).unwrap();
+        testing::remove_meta(&base, pair::IDENTITY).unwrap();
         (a, b)
     };
 
@@ -1080,7 +1247,8 @@ fn a_fork_of_format_5_moves_after_its_base() {
     match Store::migrate(&fork_dir) {
         Err(ZoeError::Fork(text)) => {
             assert!(
-                text.contains("ZOE format 5") && text.contains("migrate the base first"),
+                text.contains(str::from_utf8(name).unwrap())
+                    && text.contains("migrate the base first"),
                 "{text}"
             );
         }
@@ -1100,8 +1268,11 @@ fn a_fork_of_format_5_moves_after_its_base() {
     assert_eq!(fork.load(b).unwrap().0, OTHER);
     assert_eq!(
         fork.stored_format().unwrap().map(|format| format.name),
-        Some("ZOE format 6".to_owned())
+        Some("ZOE format 7".to_owned())
     );
+    let identity = fork.identity();
+    drop(fork);
+    assert_ne!(Store::open(&base_dir).unwrap().identity(), identity);
 
     // A fork in memory has no folder of its base: the tool refuses it.
     let vfs = MemVfs::new();
@@ -1110,7 +1281,7 @@ fn a_fork_of_format_5_moves_after_its_base() {
         let fork = base
             .fork_in(vfs.clone(), SystemClock, Options::default())
             .unwrap();
-        testing::write_meta(&fork, "format", FORMAT_5_NAME).unwrap();
+        testing::write_meta(&fork, "format", name).unwrap();
     }
     assert!(matches!(
         Store::migrate_in(vfs, SystemClock),

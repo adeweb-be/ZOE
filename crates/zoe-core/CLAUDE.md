@@ -17,9 +17,9 @@ In `crates/zoe-core/src/`:
 - `merge/`: tiers 1 and 2. `btrees.rs` holds the rules of ZODB, `posting.rs`, `split.rs` and `order.rs` the rules beyond them, `fields.rs` tier 2, `policy.rs` the merge policy.
 - `undo/`: the undo. `pack/`: the pack, its marks (`keep.rs`) and its retention window (`window.rs`). `mark.rs`: the marks and the kept revisions of a store.
 - `blob/`: the blob files, and their recovery at the open.
-- `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store.
+- `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store. `pair.rs`: the identity and the rows of a pair of servers.
 - `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `fork/`: the backend of a fork.
-- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects.
+- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers.
 - `crypt/`: the keys, the seals and the sealed dump. `scrub/`: the scrub.
 - `clock.rs`, `vfs/`: the time, the threads and the files, real and simulated. `worker/`: a thread that follows the commits, for the other crates.
 - `testing.rs`: the hooks that rewrite stored bytes, with the feature `testing`.
@@ -127,6 +127,15 @@ In `crates/zoe-core/src/`:
 - A refused open writes no row and creates no `wal/`.
 - A migration writes the row `format` last, in one synced write with all that the new format adds. So a crash leaves the old format or the new one.
 
+### The identity and the rows of a pair of servers
+
+- Every store has the row `identity`. Each path that makes a store, or that changes the history of one other than by a commit, writes a new one: the creation, a fork, the revert of a pack.
+- The rows of `format/pair.rs` change only in `Store::write_pair` and in the last batch of a revert: one backend write with a sync under the sequencer. `Store::pair` changes after the commit, and holds what the tables hold.
+- The order of a change of the identity: remove `.identity` and sync `blobs/`, commit the row, write the file. The other order leaves, after a crash, a file with an identity that the store does not have, and the store no longer opens for writes.
+- The order of the locks: the sequencer, then `Store::pair`, then `BlobStore::ready`.
+- A write of these rows never folds the log and never waits for the fold: a leader writes `solo` while the fold waits for its standby.
+- Only `Options::open_standby` opens a store with the row `standby` for writes. The refusal comes before the open creates `wal/`.
+
 ### The object count and the transaction index
 
 - In each snapshot, `object_count` is the number of oids with a record, deletions included. The oid count of a transaction row is the number of its records and of its index keys. Change them in one backend write. `put_record` and `remove_record` keep the index and `object_count`. Their caller writes the row.
@@ -156,7 +165,7 @@ In `crates/zoe-core/src/`:
 - Never write into a committed blob file. An undo links it or copies it. Always copy a blob from the base of a fork: a link changes the inode of the base.
 - A failed sync of a placement halts the store (`Unplaced::halts`).
 - Sync the parent of a directory also when it exists: a killed process can stop between a mkdir and its sync.
-- The layout file is durable before any other file of the blob directory. The open recovers only a directory that has one. It takes the locks and checks the layout and the owner before it removes anything.
+- The layout file is durable before any other file of the blob directory. The open recovers only a directory that has one. It takes the locks and checks the layout, the identity and the owner before it removes anything. It writes a missing `.identity` last: a directory that a check refuses gets no file.
 - In `blobs/tmp/`, remove only the names of `is_owned_name`. The ZEO clients of a shared blob directory keep uncommitted files there.
 - The hook `BeforeSync` takes `Waiting::state` inside a durable redb commit. Under that mutex, never take the commit sequencer and never open a backend write.
 - A staged blob stays when a store, a resolved conflict or a restore replaces the pickle of its oid. A deletion drops it.
@@ -308,13 +317,13 @@ In `crates/zoe-core/src/`:
 - After a `fork()` of the process, parent and child give the same sequence values. Open the store after it.
 - A client can link an object from a reference that it read before T, after a step removed the object. No pack detects it, and ZODB has the same limit.
 - A pack can merge its intent into the kept intent file of a deferred commit. A durable commit can then remove the file too early, and a crash leaves orphan files. No data is lost.
-- The check of the owner passes a store without a blob record, and a copy of the other store. The recovery can then remove a committed blob file of a store that crashed.
+- A copy of a store that keeps the identity of the original passes each check of the blob directory of the original. So does a store without a blob record, for a directory without `.identity`. The recovery can then remove a committed blob file of a store that crashed.
 - The mark holds each reachable oid in memory.
 - A pack of the base that already runs when a fork takes its cap can pass F. The next open of the fork then fails with `Fork`.
 - A row of the base that does not decode, or a commit of the base during the copy of a namespace, halts the store of the fork. No acknowledged commit is lost.
 - `kv_restore_durable` on a fork writes no generation row that the dump does not hold. The reads of that namespace then go on to the base.
 - After a killed writer, the next open reads every page of `zoe.redb`. A second kill before a clean close repairs again: the repair writes no free-space map.
-- `meta` has no frames. A read does not detect a flip in `object_count`, `last_tid` or `next_oid`. `zoe verify` compares the count.
+- `meta` has no frames. A read does not detect a flip in `object_count`, `last_tid` or `next_oid`. A flip in `identity` makes the store refuse its own blob directory. `zoe verify` compares the count.
 - redb has four faults with a damaged file. Do not file them from a card. redb verifies its page checksums only in `check_integrity`. The walk of `prepare_leaf` can loop, so a read hangs. The commit of the close can panic twice and abort the process. A lookup in `sequences` or `meta` panics on a `&str` key that is not UTF-8. Give a new table byte keys.
 
 ## Tests

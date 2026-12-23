@@ -199,6 +199,7 @@ impl Failure {
             | ZoeError::Format(_)
             | ZoeError::Fork(_)
             | ZoeError::ReadOnly
+            | ZoeError::Standby
             | ZoeError::NotClosedCleanly
             | ZoeError::RepairFailed(_)
             | ZoeError::TooLarge { .. }

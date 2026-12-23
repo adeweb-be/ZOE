@@ -35,8 +35,8 @@ use zoe_core::testing::format::vectors::{
     self, Components, Encoding, PayloadError, Vector, VectorKey,
 };
 use zoe_core::testing::format::{
-    FORMAT_5_NAME, FORMAT_NAME, FrameError, KeySpace, MAIN_BRANCH, declared, decode_frame,
-    encode_frame, outbox, window,
+    FORMAT_5_NAME, FORMAT_6_NAME, FORMAT_NAME, FrameError, KeySpace, MAIN_BRANCH, declared,
+    decode_frame, encode_frame, outbox, window,
 };
 use zoe_core::testing::{self, commit, new_oid};
 use zoe_core::vfs::MemVfs;
@@ -108,7 +108,7 @@ fn table_names(dir: &Path) -> BTreeSet<String> {
 
 #[test]
 fn a_new_store_of_format_6_holds_no_table_vectors() {
-    assert_eq!(FORMAT_NAME, b"ZOE format 6");
+    assert_eq!(FORMAT_6_NAME, b"ZOE format 6");
     assert_eq!(FORMAT_5_NAME, b"ZOE format 5");
     let vfs = MemVfs::new();
     let store = Store::open_vfs(vfs.clone()).unwrap();
@@ -540,7 +540,7 @@ fn no_two_key_spaces_share_a_tag() {
     );
     assert_eq!(declared::VECTORS.0.name, vectors::VECTORS);
     assert_eq!(declared::VECTORS.1, KeySpace::Vectors);
-    assert_eq!(Mechanism::Vectors.format(), FORMAT_NAME);
+    assert_eq!(Mechanism::Vectors.format(), FORMAT_6_NAME);
     assert!(Mechanism::Vectors.built());
 }
 

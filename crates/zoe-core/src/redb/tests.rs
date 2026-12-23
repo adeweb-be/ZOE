@@ -516,6 +516,7 @@ fn a_store_without_the_blobs_table_has_no_blob_record() {
     {
         let mut meta = txn.open_table(META).unwrap();
         meta.insert(META_FORMAT, format::FORMAT_NAME).unwrap();
+        meta.insert(pair::IDENTITY, &[7; 16][..]).unwrap();
         meta.insert(META_LAST_TID, &format::encode_u64(0)[..])
             .unwrap();
         meta.insert(META_NEXT_OID, &format::encode_u64(1)[..])
@@ -1181,6 +1182,7 @@ fn a_store_without_the_transaction_index_does_not_open() {
     {
         let mut meta = txn.open_table(META).unwrap();
         meta.insert(META_FORMAT, format::FORMAT_NAME).unwrap();
+        meta.insert(pair::IDENTITY, &[7; 16][..]).unwrap();
         meta.insert(META_LAST_TID, &format::encode_u64(0)[..])
             .unwrap();
         meta.insert(META_NEXT_OID, &format::encode_u64(1)[..])
@@ -1330,6 +1332,7 @@ fn a_store_without_the_sequences_table_has_no_sequence_row() {
     {
         let mut meta = txn.open_table(META).unwrap();
         meta.insert(META_FORMAT, format::FORMAT_NAME).unwrap();
+        meta.insert(pair::IDENTITY, &[7; 16][..]).unwrap();
         meta.insert(META_LAST_TID, &format::encode_u64(0)[..])
             .unwrap();
         meta.insert(META_NEXT_OID, &format::encode_u64(1)[..])
