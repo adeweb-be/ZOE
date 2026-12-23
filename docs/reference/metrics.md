@@ -1,13 +1,14 @@
 # Admin port, metrics and logs
 
-`zoe serve` reports through four channels: the admin port, the logs on stderr, the traces over OTLP, and at most three lines on stdout.
+`zoe serve` reports through four channels: the admin port, the logs on stderr, the traces over OTLP, and at most four lines on stdout.
 
 ## stdout
 
-stdout carries only three lines:
+stdout carries only four lines:
 
 - `admin <address>`, when the server has an admin port;
 - `mcp <address>`, when the server has an MCP listener (`--mcp-listen`);
+- `replication <address>`, when the server has a replication port (`--replication-listen`);
 - `listening <address>`, once the server accepts connections on the ZEO port.
 
 So a port of 0 gives a free port, and a supervisor reads the address. With a unix domain socket, the address is the path.
@@ -64,6 +65,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_invalidation_queue_depth` | gauge | `storage` | The messages that wait in the deepest hub queue among the connections of the storage. |
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
+| `zoe_replication_streams` | gauge | `storage` | The open streams of the replication port (`--replication-listen`) for the storage: the backups that read it. |
 | `zoe_maintenance` | gauge | `storage` | 1 while the storage drains or is drained (`zoe admin drain`), 0 while it serves. |
 | `zoe_mcp_sessions` | gauge | none | The sessions of the MCP listener (`--mcp-listen`) that run, for all the storages together. A session can read each storage, so the metric has no label `storage`. |
 | `zoe_mcp_calls_total` | counter | `storage`, `tool` | The calls of each tool of the MCP listener on the storage, the content tools included (see [MCP tools](mcp.md#inside-zoe-serve)). The metric has no sample before the first call. |

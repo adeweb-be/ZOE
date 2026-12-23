@@ -20,6 +20,7 @@ In `crates/zoe-core/src/`:
 - `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store. `pair.rs`: the identity and the rows of a pair of servers.
 - `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `fork/`: the backend of a fork.
 - `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers.
+- `stream/`: the stream of a store: its transactions, the state as of one tid, then each new commit. `state.rs` reads the state, `notes.rs` holds the notes of the writes for the streams. `wal/stream.rs` reads whole commits from the unfolded table.
 - `crypt/`: the keys, the seals and the sealed dump. `scrub/`: the scrub.
 - `clock.rs`, `vfs/`: the time, the threads and the files, real and simulated. `worker/`: a thread that follows the commits, for the other crates.
 - `testing.rs`: the hooks that rewrite stored bytes, with the feature `testing`.
@@ -258,6 +259,15 @@ In `crates/zoe-core/src/`:
 - A direct batch waits for an empty backlog. The open takes the last tid of the tables as folded, so it would drop an earlier commit that only the log holds.
 - Recover `blobs/tmp/` after the replay. Else the recovery removes the file of a blob record of the log.
 - The fold thread holds `Core`, never the store: else the store never closes. It holds no lock across a write, a sync or a wait. A failed slice halts the store. A spare that the fold cannot prepare does not.
+
+### The stream
+
+- The state of a stream comes from one snapshot of the tables, opened after a fold. Its tid is the last tid of that snapshot, because each commit writes its state and the last tid in one backend write. Never read a part of the state from another snapshot.
+- Hold the snapshot for the state only. During the transactions, it would make the file grow for the time of a whole copy.
+- A write of state outside a commit, or of a derived row, adds a note after it succeeded (`Notes`). Without the note, a live stream never gives that write. A new kind of state goes into `Touched` or `Note`, `Section`, `Item` and `RowsOf`.
+- The notes have bounds. A stream that lost notes of the state gives the whole state again: never drop such a note without that sign. A stream that lost notes of vectors or derivations leaves those rows out, because their writers make them again.
+- A stream does not hold back a pack. Its caller lets no pack run while `Stream::is_live` is false.
+- A stream gives content, never a stored frame: its reader can hold another key.
 
 ### Marks and kept revisions
 

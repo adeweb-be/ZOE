@@ -31,7 +31,7 @@ In a Plone process, other C extensions, such as `ExtensionClass`, also turn the 
 A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe verify`, `zoe backup`, `zoe mcp` and Loupe on a store folder each take it. So:
 
 - the tools of the command line and Loupe on a store folder run only while the instance or the server is stopped, or on a copy of the store. Loupe can also connect to a running server, and then takes no lock;
-- `zoe backup` needs the store free: stop the instance or the server for a backup;
+- `zoe backup --path` needs the store free. Behind a server, `zoe backup --server` [reads the running server](backup-restore.md#back-up-a-running-server). In-process, stop the instance for a backup;
 - `read-only true` in `<zoe>` does not let a second process open the store.
 
 ## A copy of the files of a store
@@ -50,7 +50,7 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 
 The store and the server:
 
-- a backup of a store that a server holds, a continuous backup, and dumps to a bucket;
+- a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
 - servers with replicas and a failover, a Helm chart, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;

@@ -4,12 +4,9 @@
 
 ## When to back up
 
-`zoe backup` opens the store itself, and a store has one lock. So it runs only while no other process holds the store:
+With a server, back up [while it runs](#back-up-a-running-server): `zoe backup --server` reads the store from the server, and the clients go on.
 
-- in-process: stop the Zope instance;
-- with a server: stop `zoe serve`.
-
-ZOE has no online backup (see [Known issues](known-issues.md#not-built-yet)). A store that a process holds gives this error:
+`zoe backup --path` opens the store itself, and a store has one lock. So it runs only while no other process holds the store. In-process, stop the Zope instance for it. A store that a process holds gives this error:
 
 ```text
 zoe backup: var/zoe: the store or its blob directory is locked by another open store
@@ -104,6 +101,30 @@ mv var/zoe/*.zoedump backups/zoe/
 ```
 
 `zoe backup` knows only the blob directory `blobs` in the directory of the store. When yours is in another place, keep the backup directory out of it.
+
+### Back up a running server
+
+Give the server a [replication port](../reference/protocol.md#the-replication-port), with TLS and a client CA:
+
+```sh
+zoe serve --path var/zoe --listen 192.0.2.10:8100 --replication-listen 192.0.2.10:8102 \
+  --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem
+```
+
+Then back up from any host that reaches the port. `--storage` names the store, `1` by default:
+
+```sh
+zoe backup --server 192.0.2.10:8102 --to backups/zoe \
+  --tls-cert backup.pem --tls-key backup-key.pem --tls-ca server-ca.pem
+```
+
+- **The dumps** are the same as those of `--path`, and one chain can hold both. The dump ends at the last commit that the command read. A commit after it goes into the next dump.
+- **The port gives the whole store** to each program that reaches it. Without `--tls-client-ca`, it asks nobody who they are. Then keep it on the loopback address, and run the command on the host of the server.
+- **An encrypted store** needs TLS on the port, and its key for the command. The dumps are sealed, and the command writes no plain bytes to a file.
+- **A pack** of the store waits until the command read everything. No commit waits. A first backup reads the whole store, so do not start it just before a pack.
+- **The space.** During the backup, the backup directory needs about twice the bytes of the new transactions: the command first keeps what it reads in files that have no name, then writes the dump. A command that stops leaves nothing of them behind.
+- **A failure of the connection** ends the command with 1, and writes no dump. Run it again.
+- The command does not know the directories of the server. Do not put the backup directory in the directory of the store or in its blob directory. It refuses only a blob directory, which it knows by its layout file.
 
 ### A pack and the chain of dumps
 

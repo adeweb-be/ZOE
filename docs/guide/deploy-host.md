@@ -76,9 +76,10 @@ The memory of the server does not grow with the size of its stores, except by ab
 | store with a registered catalog | the catalog mirrors | `catalog-memory`, 2 GiB by default. Near its end, the build of a mirror takes about 1.6 to 2 times the bytes of `zoe_catalog_mirror_bytes` |
 | catalog with a text index | the writer and the maps of the documents | 256 MiB, and about 12 MB for 1,000,000 documents. The mode `compat` adds about 4 MB for each index |
 | store with a registered catalog | the vector indexes, with their builds | `vector-memory`, 2 GiB by default |
+| stream of the replication port | the parts that it reads and sends | about 3 MiB, or about three times the largest transaction or KV value when that is larger. A storage has at most 4 streams |
 | storage of the MCP listener | the [answer cache](../reference/mcp.md#the-answer-cache), with `mcp-principal` | `mcp-answers-memory`, 64 MiB by default |
 
-The threads add their stacks, at most 2 MiB each: one runtime thread for each core, and at most 512 blocking threads, plus the threads of `blocking-threads`, plus one more for each core, plus two more for each storage: one for its pack and one for its writes outside a transaction.
+The threads add their stacks, at most 2 MiB each: one runtime thread for each core, and at most 512 blocking threads, plus the threads of `blocking-threads`, plus one more for each core, plus two more for each storage: one for its pack and one for its writes outside a transaction. With `replication-listen`, add four more for each storage.
 
 A store without a registered catalog has no mirror, no text index and no vector index. So a server with one catalog mirror at the default needs a limit 2 GiB higher than a server without one.
 
@@ -96,7 +97,15 @@ It answers `1: ready` with the status 200 when every store is open. Then connect
 
 ## Back up
 
-`zoe backup` needs the store free, so stop the server for the backup (see [Back up and restore](backup-restore.md)):
+Give the server a replication port on the loopback address, with the key `replication-listen = "127.0.0.1:8102"` of its configuration file, and restart it. Then back up while it runs (see [Back up a running server](backup-restore.md#back-up-a-running-server)):
+
+```sh
+sudo -u zoe zoe backup --server 127.0.0.1:8102 --to /var/backups/zoe
+```
+
+Create `/var/backups/zoe` for the user `zoe` first. Each program of the host can read the stores through this port. When you do not trust them all, set `tls-client-ca`, which also covers the ZEO port.
+
+Without a replication port, stop the server for the backup:
 
 ```sh
 systemctl stop zoe
@@ -104,4 +113,4 @@ sudo -u zoe zoe backup --path /var/lib/zoe --to /var/backups/zoe
 systemctl start zoe
 ```
 
-Create `/var/backups/zoe` for the user `zoe` first. Run the backup as that user: the dumps then belong to it, and a repair of the store keeps the owner of the store. The clients reconnect when the server is back. ZOE has no online backup (see [Known issues](known-issues.md#not-built-yet)).
+Run it as the user `zoe`: a repair of the store then keeps the owner of the store. The clients reconnect when the server is back.

@@ -44,7 +44,7 @@ On SIGTERM, the server completes the `tpc_finish` calls that it received, aborts
 
 The PodDisruptionBudget stops a node drain from evicting the server, because one replica means that an eviction stops all writes. Move the pod in a manual window: delete it, and the StatefulSet starts it again.
 
-The manifests hold no backup job. `zoe backup --path` opens the store itself, and a running server holds the lock of the store: the backup runs only while the server is stopped (see [Back up and restore](../docs/guide/backup-restore.md) in the user guide).
+The manifests hold no backup job and open no replication port. `zoe backup --server` backs up a running server through that port (see [Back up and restore](../docs/guide/backup-restore.md) in the user guide).
 
 ## A host with systemd or supervisor
 

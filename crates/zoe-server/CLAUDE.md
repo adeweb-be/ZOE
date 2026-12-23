@@ -10,13 +10,14 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - `main.rs`: the binary. `cli/`: the command line, with a file for each subcommand. `cli/mod.rs` holds the parse, the exit codes, the key options and the read-only opens. `cli/config.rs` (s) reads the file of `zoe serve`, `cli/tail.rs` (s) follows the feed for `zoe mcp`, and `cli/descriptors.rs` (s) raises the limit of open files.
 - `settings.rs`: the settings of a store. `defaults.rs`: the default values that the command and the server share.
-- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
+- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
 - `protocol/` (s): the protocol.
   - The bytes: `frame.rs`, `message.rs`, `method.rs` (the table of the methods), `negotiation.rs` (the extensions), `fuzz.rs` (the entry of the fuzz targets).
   - A connection: `pipeline.rs` (the lanes and the end of the calls), `sending.rs`, `send_queue.rs`, `progress.rs`, `newcomer.rs`, `blob.rs`, `iteration.rs`, `compress.rs`.
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -54,7 +55,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 ### The runtime and its threads
 
 - tokio, `zoe-wire` and rmcp come only with the feature `serve`. `zoe-py` builds this crate without it: `cargo tree -p zoe-py -e normal` must not list rmcp.
-- The code of a connection, of an admin connection and of the feed reaches its tasks, blocking threads and timers only through `runtime::Runtime`: the simulator drives no task and no timer of tokio.
+- The code of a connection, of an admin connection, of the feed and of the replication port reaches its tasks, blocking threads and timers only through `runtime::Runtime`: the simulator drives no task and no timer of tokio.
 - No core call runs on a runtime thread: it stops the other connections there.
 - A blocking thread waits only through `runtime::block_on`, never with `blocking_recv` or `blocking_send`. A runtime thread never calls `block_on`.
 - Write `biased;` in each `select!`. Otherwise the order of the branches is random.
@@ -169,6 +170,16 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - Both hold a store only during a round or a walk. They check the stop between two steps, and start no walk after it.
 - A walk of the scrub runs on its own thread, never on the read pool or the blocking pool. Its log lines hold no payload.
 
+### The replication port
+
+- Take the share of the place of the packs before the first read of the store, and give it back only when the stream is live. A pack between the two removes records that the reader did not get. Take the share again before the stream goes back to the tables.
+- A stream holds a thread of `Leader::pool` only for one step. It holds no thread, and no lock of the store, while a write waits for the reader.
+- The pool has a thread for each stream, `STREAMS` for each storage. `Leader::threads` is its term in the blocking threads of the runtime. A new wait on a thread there needs its own bound.
+- The refusal of an encrypted store without TLS comes before the first content of the store. Keep each refusal in the `welcome`: the reader shows its text.
+- The leader keeps only weak references to the stores, and upgrades one for one step. Else a stream keeps a store open at a stop.
+- A change of a message is a change of the wire: `VERSION` of `message.rs`, and a reader also reads the version before it. An unknown key of `hello` or `welcome` is not an error.
+- `zoe backup --server` ends the connection before it writes the dump, so a pack waits for the stream only.
+
 ### TLS and the read-only clients
 
 - Read the files of TLS before the server binds a port or opens a store: a failed start creates no store.
@@ -247,6 +258,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - A metric: `metrics::render` or `catalog::render`, and the table of `docs/reference/metrics.md`.
 - A call of the admin port: `admin::call`, `cli/admin.rs`, and "The admin calls" of `docs/reference/protocol.md`.
 - An extension: `SERVED`, and "Extensions" of `docs/reference/protocol.md`.
+- The messages, the items, the refusals and the bounds of the stream: `replication/message.rs`, `replication/leader.rs`, and "The replication port" of `docs/reference/protocol.md`.
 - The check of the MCP address: `mcp::check` and `cli/serve.rs`.
 - The cap of a call with a plan, `_CAP_VALUES` and `_CAP_BYTES` of `zoe.plone`, stays below `message::MAX_VALUES` and the default of `--max-frame-size`. A longer frame closes the connection.
 - The causes of an end, their bounds and what a dead host keeps: the code and "The end of a connection" of `docs/reference/protocol.md`.

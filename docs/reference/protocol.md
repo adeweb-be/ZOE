@@ -1,6 +1,6 @@
 # Protocol
 
-`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the frames of the protocol, the limits and the end of a connection, the methods and what `zoe serve` does with each group, the ZOE extensions, and the feed of the admin port. The [technical specification](../spec/technical-specification.md) gives the design, and `docs/spikes/zeo-wire.md` the shapes of the messages.
+`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the frames of the protocol, the limits and the end of a connection, the methods and what `zoe serve` does with each group, the ZOE extensions, the feed of the admin port, and the stream of the replication port. The [technical specification](../spec/technical-specification.md) gives the design, and `docs/spikes/zeo-wire.md` the shapes of the messages.
 
 ## Who talks to whom
 
@@ -41,7 +41,7 @@ The calls of one connection run concurrently, so a reply can come before the rep
 | the invalidations that wait for the client | `--client-queue-size` messages for each connection | The connection closes. |
 | the open transactions, and the connections that hold early locks | 384 for the server | The transaction does not begin: its later calls do nothing, and its vote fails with `StorageError`. A `lock_intent` fails with it at once. |
 | the downloads (`sendBlob`) | 64 for the server | The download waits for its turn, in the order of arrival. The client gets no error. |
-| the packs (`pack`) | 1 for each storage | The pack waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the pack does not run, and fails with `StorageError`. |
+| the packs (`pack`) | 1 for each storage, and none during a copy on [the replication port](#the-replication-port) | The pack waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the pack does not run, and fails with `StorageError`. |
 | the writes outside a transaction: `derivation_put`, `derivation_delete`, `derivation_drop`, `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` | 1 for each storage, for the six together | The write waits for its turn, in the order of arrival. The client gets no error. At a drain or a stop, the write does not run and gets no reply. The connection closes, and the native client [calls again when it has a server](python-api.md#a-client-without-a-server). |
 
 Only the two limits with an option can change.
@@ -321,3 +321,96 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
 A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log. `POST /admin/acknowledge` and `POST /admin/unsubscribe` write the store, as `POST /admin/subscribe` does, so a read-only storage refuses them too with 409 `read_only`.
+
+## The replication port
+
+`--replication-listen HOST:PORT` opens the replication port of `zoe serve` (ADR 0075). A reader gets a whole copy of one storage there, then each new commit. `zoe backup --server` reads the copy, or the transactions after its last dump. The port takes the TLS options of the ZEO port. It is no ZEO port: it sends nothing before the first message of the reader.
+
+A frame is a 4-byte big-endian length and a payload, as on the ZEO port, and a payload is one msgpack value. An oid and a tid are 8 bytes, big-endian. Bytes are bin, and a name is str.
+
+### The messages
+
+The reader sends an array: the kind, then the values.
+
+| Message of the reader | Values |
+| --- | --- |
+| `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup |
+| `confirm` | the number of the last message that the reader made durable. The server reads it, and nothing waits for it |
+
+Each message of the server is the array `[number, [kind, values...]]`. The numbers start at 1 and go up by one.
+
+| Message of the server | Values |
+| --- | --- |
+| `welcome`, the first message | a map: `version`; `identity`; `terms`, an array of `[term, last tid before it]`; `last`, the last tid of the store; `watermark`, its pack watermark; `encrypted`, a boolean; `follows`, what comes next (below) |
+| `blob` | the oid, the tid, the offset, the bytes: a part of a blob. The parts come in order, before the record of the blob. An empty blob has no part |
+| `transaction` | the tid; `[user, description, extension]`, or nil in a later part; the items; true in the last part. A large transaction has several parts, one after the other |
+| `sequence` | the name, and the end: each value that the store gave is below it |
+| `rows` | what the rows belong to; a namespace or nil; a boolean; the tid that the rows are as of; the items. With true, the rows replace each row of that kind, or of that namespace. With false, they add to it |
+| `packed` | the tid of a pack that ended, and true when it collected garbage |
+| `beat` | the last published tid, once a second, also while the server waits |
+
+`follows` is one of these arrays:
+
+| `follows` | What comes next |
+| --- | --- |
+| `["follow"]` | the transactions after `last` of the reader |
+| `["cut", tid]` | the same, after the reader removed its transactions after the tid. This server never sends it |
+| `["copy"]` | the whole store: the server does not hold the transaction `last` of the reader, or a pack ran after it |
+| `["refused", code, text]` | nothing: the server closes the connection. The text is for a person |
+
+| Code | When |
+| --- | --- |
+| `version` | the version of the reader is older than the one of the server. A reader reads its own version and the one before it, so the reader upgrades first |
+| `format` | the reader has another format name |
+| `unknown_storage` | the server has no such storage |
+| `busy` | 4 streams of the storage are open |
+| `tls` | the store is encrypted, and the connection has no TLS |
+| `identity` | the reader has the identity of another store |
+| `fork` | the store is a fork |
+
+A reader ignores a key of `hello` and of `welcome` that it does not know.
+
+### The items
+
+An item is an array: its kind, then its values. A blob record is `[hash, size]`, with the BLAKE3 hash.
+
+| Item | Values |
+| --- | --- |
+| `record` | the oid; the pickle, or nil for a deletion; the blob record, or nil |
+| `text` | the oid of the catalog; the index; the rid, or nil for a clear delta; `[language, text]`, or nil for an unindex |
+| `ephemeral` | the namespace, the key, the time when the row expires in milliseconds since the Unix epoch, the value |
+| `durable` | the namespace, the key, the payload. The empty key is the generation row |
+| `removed` | `ephemeral` or `durable`, the namespace, the key |
+| `message` | the topic, the tid, the index in its transaction, the payload |
+| `consumer` | the topic, the name, the position, `live` or `dropped` |
+| `mark` | the oid, the tid, the owner, the tid of the commit that set it |
+| `unmark` | the oid, the tid, the owner |
+| `kept` | the oid, the tid, the tid of the pack, the pickle, the blob record or nil |
+| `vectors` | the oid of the catalog, the index, the rid, the tid, the model, the payloads in the order of their numbers |
+| `derivation` | the oid, the tid, the kind, the name, the value |
+| `watermark` | the pack watermark |
+
+The first value of `rows` is `ephemeral`, `durable`, `outbox`, `consumers`, `marks`, `kept`, `vectors`, `derivations` or `watermark`.
+
+### The three parts of a stream
+
+1. **The transactions**, in tid order, each with its records and its text deltas. The vectors and the derivations of a transaction follow it, as `rows`.
+2. **The state** that has no history: the sequences, the namespaces, the outbox, the consumers, the marks, the kept revisions and the pack watermark. It is as of one tid, the last tid of the transactions before it. The rows `watermark` end it.
+3. **The live part**: each commit after its sync, with every write of it, and each new end of a sequence. When the reader is slower than the write-ahead log, or a store writes a commit past the log, the stream goes back to the first two parts. The state then holds only what those commits wrote, or everything. A vector or a derivation written for an older transaction meanwhile can stay out: its writer makes it again.
+
+A backup closes the connection at the end of the state.
+
+### The limits of a stream
+
+| What | Limit | Past the limit |
+| --- | --- | --- |
+| the streams of one storage | 4 | `busy` |
+| a message of the reader | 64 KiB | The connection closes. |
+| the time to the `hello` | the bounds of [a new connection](#the-end-of-a-connection) | The connection closes. |
+| a write of 64 KiB that waits for the reader | 60 seconds | The connection closes. |
+| the items of one message | about 1 MiB, and one item when it is larger | Another message follows. |
+
+- **No commit waits for a reader.** The streams have threads of their own, 4 for each storage, and hold none while they wait for a reader. A stream holds in memory about 1 MiB of parts and their message, or one transaction when it is larger.
+- **A pack** of the storage waits for the end of each copy, until the stream is live. A reader that a pack left behind gets the end of the connection, connects again, and gets `copy`.
+- **During the state**, the database file grows with each commit, because the state comes from one snapshot. A slow reader makes that time long.
+- Any other bytes than a `confirm` after the `hello` end the connection. No other connection ends.

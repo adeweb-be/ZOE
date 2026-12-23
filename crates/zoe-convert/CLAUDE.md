@@ -13,7 +13,7 @@ The converters between a `Data.fs` and a store in both directions, the check of 
 - `src/walk.rs`: the walks over the record keys, the durable rows, the marks and the kept revisions.
 - `src/classes.rs`: `records_of_classes`. `src/verify.rs`: `verify`. `src/rename.rs`: `rename_classes`.
 - `src/export.rs`: `export_parquet`, with the feature `parquet`.
-- `src/backup/`: `mod.rs` holds `dumps`; `backup.rs` `backup`; `chain.rs` the chain and the names of the dumps; `dump.rs` the layout of a dump, its writer and its reader; `restore.rs` the restores; `check.rs` `verify_backup`; `tests.rs` the unit tests.
+- `src/backup/`: `mod.rs` holds `dumps`; `backup.rs` `backup`; `chain.rs` the chain and the names of the dumps; `dump.rs` the layout of a dump, its writer and its reader; `stream.rs` the backup from the stream of a running store, with its files in `scratch.rs`; `restore.rs` the restores; `check.rs` `verify_backup`; `tests.rs` the unit tests.
 
 ## Every tool
 
@@ -82,6 +82,9 @@ The converters between a `Data.fs` and a store in both directions, the check of 
 - ADR 0030 and its amendments give the layout of a dump. A change of it is a stop-and-ask. It takes the next version, and a build reads only the version that it writes.
 - The plain bytes of a sealed dump never reach a file: not the `.tmp` file, and not the copy of a check.
 - `backup` reads the last tid of the store, then the ends of the sequences, then the transactions. In another order, a dump can hold a value of a sequence above its end, and the restored store gives that value again.
+- `Entries` of `backup/dump.rs` is the one layout of the entries. `backup` and `StreamBackup` both write through it, so a chain can go on with either. A second writer of an entry breaks that.
+- `StreamBackup` keeps what comes before the state in two unlinked files of the backup directory, because a dump starts with its last tid and its state. For an encrypted store, it seals their bytes. It writes no `.tmp` file before the end of the stream.
+- The stream of a server carries the ephemeral namespaces, the outbox, its consumers and the derivations for a standby. `StreamBackup` leaves them out.
 - A chain holds one history. The pack watermark never excuses a last tid of the dumps that the store does not have, because it does not tell one store from another. A pack after that tid, or the revert of a pack that ran before the full dump, needs a new full dump in a new directory.
 - Each refusal of `backup` comes before it writes a dump, and before its return for a store with nothing new. A fork and a missing key fail before the directory exists. A backup never changes a dump, and a restore never writes into a store that exists.
 - `restore` checks the hash of every dump before it creates anything. It builds the store in the work directory and renames it at the end.
