@@ -349,6 +349,8 @@ It prints the new term and the last transaction of each storage before it, and e
 
 The server serves the clients at once. It acknowledges alone until a standby is in sync, so bring the second server back soon. The new leader holds each commit that a client saw, unless the old one acknowledged alone before it stopped: its log then has the line `the server acknowledges the commits alone`.
 
+**After a failover that lost commits, restart the instances.** A client that saw a lost commit refuses the new leader until the leader has a later commit. When each client saw it, no client can make that commit, and all of them wait. The log of the client has the line `Client cache is out of sync with the server`. Restart each instance. For `<zeoclient>` with a `client` key, remove its cache file (`.zec`) before the start. The native client drops its cache file by itself.
+
 Never say `--leader-is-stopped` of a server that runs. The two servers would then both take commits, and one of them loses its own at the end.
 
 ### The old leader comes back
