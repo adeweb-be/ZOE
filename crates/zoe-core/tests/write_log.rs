@@ -24,9 +24,10 @@
 mod common;
 mod support;
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -36,8 +37,8 @@ use support::{CountingClock, MeteredVfs, Rng, wal};
 use zoe_core::testing::{self, ManualClock, commit, commit_all, commit_as, new_oid, try_commit};
 use zoe_core::vfs::{MemVfs, Vfs};
 use zoe_core::{
-    DurableRow, Flavour, Observer, Oid, PackReport, Store, SystemClock, Tid, WriteLog, ZoeError,
-    timestamp,
+    Clock, DurableRow, Flavour, Observer, Oid, PackReport, Store, SystemClock, Tid, Waiter,
+    WriteLog, ZoeError, timestamp,
 };
 
 /// Open the store in `vfs` and return the error of the open.
@@ -723,6 +724,132 @@ fn a_scan_of_a_namespace_skips_the_rows_that_the_log_deletes() {
         store.kv_get(Flavour::Durable, REGISTRY, &keys[0]).unwrap(),
         None
     );
+}
+
+/// A clock that lets the fold run at one reading of the time by a commit.
+///
+/// The fold stops when it reads the time, until a commit reads the time
+/// for the time number `at`. That commit goes on when the fold sleeps with
+/// no limit, or after 100 ms when it holds a lock that the fold needs.
+#[derive(Clone, Default)]
+struct Meeting(Arc<(Mutex<Met>, Condvar)>);
+
+#[derive(Default)]
+struct Met {
+    /// The number of the reading that lets the fold run. 0 lets it run at
+    /// once.
+    at: usize,
+    readings: usize,
+    asleep: bool,
+}
+
+thread_local! {
+    /// True on a thread that a `Meeting` started.
+    static FOLDS: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Meeting {
+    /// Stop the fold until the reading number `at` from now.
+    fn stop(&self, at: usize) {
+        *self.0.0.lock().unwrap() = Met {
+            at,
+            ..Met::default()
+        };
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Met)) {
+        change(&mut self.0.0.lock().unwrap());
+        self.0.1.notify_all();
+    }
+
+    /// Wait while `waits` is true, `limit` at most.
+    fn wait(&self, limit: Duration, waits: impl Fn(&mut Met) -> bool) {
+        let met = self.0.0.lock().unwrap();
+        drop(self.0.1.wait_timeout_while(met, limit, waits).unwrap());
+    }
+}
+
+impl Clock for Meeting {
+    fn now(&self) -> SystemTime {
+        SystemClock.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        if FOLDS.get() {
+            self.wait(HOUR, |met| met.readings < met.at);
+        } else {
+            let mut now = false;
+            self.change(|met| {
+                met.readings += 1;
+                now = met.readings == met.at;
+            });
+            if now {
+                self.wait(Duration::from_millis(100), |met| !met.asleep);
+            }
+        }
+        SystemClock.monotonic()
+    }
+
+    fn waiter(&self) -> Arc<dyn Waiter> {
+        Arc::new(MetWaiter(self.clone(), SystemClock.waiter()))
+    }
+
+    fn spawn(&self, name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        let work = move || {
+            FOLDS.set(true);
+            work();
+        };
+        SystemClock.spawn(name, Box::new(work))
+    }
+}
+
+/// A waiter of `Meeting`.
+struct MetWaiter(Meeting, Arc<dyn Waiter>);
+
+impl Waiter for MetWaiter {
+    fn wait(&self, timeout: Duration) {
+        let sleeps = FOLDS.get() && timeout == Duration::MAX;
+        if sleeps {
+            self.0.change(|met| met.asleep = true);
+        }
+        self.1.wait(timeout);
+        if sleeps {
+            self.0.change(|met| met.asleep = false);
+        }
+    }
+
+    fn wake(&self) {
+        self.1.wake();
+    }
+}
+
+#[test]
+fn a_commit_that_comes_at_the_end_of_a_slice_still_folds_by_its_age() {
+    // Each commit is due at once. The fold takes the first commit and
+    // sleeps at each step of the second one that reads the time.
+    let write_log = WriteLog {
+        fold_age: Duration::ZERO,
+        ..WriteLog::default()
+    };
+    for at in 1.. {
+        let clock = Meeting::default();
+        let options = options(write_log.clone());
+        let store = Store::open_full(MemVfs::new(), clock.clone(), options).unwrap();
+        let oid = new_oid(&store);
+        clock.stop(usize::MAX);
+        let tid = commit(&store, oid, Tid::ZERO, b"first");
+        assert!(store.backlog_bytes() > 0);
+        clock.stop(at);
+        commit(&store, oid, tid, b"second");
+        let readings = clock.0.0.lock().unwrap().readings;
+        clock.stop(0);
+        clock.change(|_| ());
+        testing::wait_until(|| store.backlog_bytes() == 0);
+        if readings < at {
+            assert!(at > 1, "a commit reads no time");
+            break;
+        }
+    }
 }
 
 #[test]
