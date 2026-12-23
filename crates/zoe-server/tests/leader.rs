@@ -564,19 +564,17 @@ fn a_server_with_the_row_solo_leads_when_a_person_says_so_and_waits_when_its_sta
     // Another server can lead by the next start, and the peer does not
     // answer. So the server takes no client until a person says that the
     // peer is stopped.
-    let zeo = TcpListener::bind(LOCAL).unwrap().local_addr().unwrap();
-    let listen = zeo.to_string();
-    let alone = ["--path", s(&path), "--listen", &listen];
-    let mut server = lead(&[&alone[..], &["--replication-timeout", "10m"]].concat());
-    assert!(server.standby, "the server leads without an answer");
-    assert!(TcpStream::connect(zeo).is_err());
+    let mut server = lead_store(&path, "10m");
+    let admin = server.admin.unwrap();
+    assert_eq!(get_status(admin, "/readyz").0, 503);
+    assert!(TcpStream::connect(server.addr).is_err());
     let promote = "/admin/promote?leader-is-stopped=yes";
-    let (status, _, body) = request(server.admin.unwrap(), "POST", promote);
+    let (status, _, body) = request(admin, "POST", promote);
     assert_eq!(status, 200, "{body}");
+    wait_until("the server ready", || get_status(admin, "/readyz").0 == 200);
 
     // It does not wait for the timeout then. The reply to a call of a client
     // comes within `TIMEOUT`.
-    server.addr = zeo;
     let mut client = server.client("1");
     let two = commit(&mut client, 1, &[(OBJECT, one, record(b"2"))]).unwrap();
     assert!(!in_sync(&server, "1"));
