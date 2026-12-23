@@ -112,7 +112,9 @@ fn create(dir: &Path) {
     txn.store(CATALOG, Tid::ZERO, &references(&[])).unwrap();
     txn.vote().unwrap();
     txn.finish().unwrap();
-    round(&store, 0);
+    // Another number than the last round: a text that does not change gives
+    // no delta, and the vectors of a round need one.
+    round(&store, 9);
     let mut kept = Tid::ZERO;
     for n in [101, 102] {
         let mut file = store.new_blob_file().unwrap();
