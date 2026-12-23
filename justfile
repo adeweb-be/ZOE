@@ -1259,9 +1259,20 @@ loupe command="run":
 
 # Check the deployment files in deploy/. `just deploy check` runs the
 # tests of deploy/tests on CPython 3.13: the Tier 1 and Tier 2 manifests,
-# the systemd unit, the supervisor program and the Grafana dashboard. Its
-# environment goes to target/deploy/venv.
-deploy command="check":
+# the Helm chart, which they render and lint, the systemd unit, the
+# supervisor program, the Grafana dashboard and the parts of
+# `just deploy kind` that need no cluster. Its environment goes to
+# target/deploy/venv.
+#
+# `just deploy kind` runs a pair on a Kubernetes cluster in Docker, in the
+# profile `kind` of the shell: a kill of the leader, a lost node, a partition,
+# a rolling restart, a stop of the API server. It builds the static binary of
+# the checkout and makes an image of it, then removes the cluster and the
+# image. The arguments go to deploy/kind/run.py: `--binary FILE` or
+# `--image NAME` in the place of the build, and the names of the scenarios:
+# `just deploy kind --binary target/dist/zoe kill node`. Its clients are the
+# native client of the checkout, on CPython 3.13.
+deploy command="check" *args:
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{ command }}" in
@@ -1269,8 +1280,28 @@ deploy command="check":
             export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/deploy/venv"
             uv run --locked --project deploy --python 3.13 pytest -q deploy/tests
             ;;
+        kind)
+            for tool in docker kind kubectl helm; do
+                if ! command -v "$tool" >/dev/null; then
+                    echo "just deploy kind: no $tool. Docker comes from the host, the others" \
+                        "from the profile: devenv --profile kind shell -- just deploy kind" >&2
+                    exit 2
+                fi
+            done
+            args=({{ args }})
+            case " {{ args }} " in
+                *" --binary"* | *" --image"* | *" --help "*) ;;
+                *)
+                    just release binary target/deploy/kind/binary
+                    args+=(--binary target/deploy/kind/binary/zoe)
+                    ;;
+            esac
+            export UV_PROJECT_ENVIRONMENT=.venv-3.13
+            exec uv run --locked --project python --python 3.13 \
+                python deploy/kind/run.py "${args[@]}"
+            ;;
         *)
-            echo "just deploy: unknown command {{ command }}. Use check." >&2
+            echo "just deploy: unknown command {{ command }}. Use check or kind." >&2
             exit 2
             ;;
     esac

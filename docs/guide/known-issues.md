@@ -68,7 +68,7 @@ The store and the server:
 
 - a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
 - a failover without a person on a host: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`. On Kubernetes, [the Lease](deploy-kubernetes.md#who-leads) decides;
-- a backup from the standby of a pair, a second replica, a Helm chart, and a backup job in the manifests for Kubernetes;
+- a backup from the standby of a pair, a second replica, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;
 - a converter from RelStorage;

@@ -98,6 +98,8 @@ in
     pkgs.mdbook
     pkgs.nodejs_24
     pkgs.git
+    # `just deploy check` renders and lints the Helm chart.
+    pkgs.kubernetes-helm
     dagger
   ] ++ lib.optionals isLinux [
     setpriv
@@ -206,6 +208,17 @@ in
   profiles.qdrant.module = {
     packages = [ qdrant ];
     processes.qdrant.exec = "just qdrant";
+  };
+
+  # The tools of `just deploy kind`, which runs a pair of servers on a
+  # Kubernetes cluster in Docker. Enter the profile with
+  # `devenv --profile kind shell`. The default shell and CI do not fetch
+  # them. Docker comes from the host.
+  profiles.kind.module = {
+    packages = [
+      pkgs.kind
+      pkgs.kubectl
+    ];
   };
 
   # Loupe, the Tauri app, and its end-to-end tests. Enter the profile with
