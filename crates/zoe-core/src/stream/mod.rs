@@ -53,6 +53,8 @@ use crate::store::Store;
 use crate::text::TextDelta;
 use crate::types::{Oid, Tid};
 
+#[cfg(feature = "testing")]
+pub(crate) use apply::BOUNDS;
 pub use apply::{Apply, Packs};
 pub(crate) use notes::{Derived, Note, Notes, Touched};
 use notes::{Reader, Wake};

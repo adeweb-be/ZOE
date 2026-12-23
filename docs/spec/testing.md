@@ -62,7 +62,7 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 3. **Power loss on a device**, not built, no phase: the same loop on `dm-flakey`, or in a QEMU guest that is force-stopped.
 4. **Blob atomicity**: no blob file without its record, no record without its file. C1, each PR; C2.
 5. **Pack under load**: reads and commits go on, and each reachable object loads (`crates/zoe-core/tests/pack_incremental.rs`, `acceptance/test_pack.py`), each PR. The latency: `just bench pack`, on demand.
-6. **Deterministic simulation** (N18): `crates/zoe-server/tests/simul*.rs`, 50 seeds each PR; `just crash` runs three of them with more. The production code runs on a simulated network, clock and disk. A seed decides the schedule, the faults and the crashes; `ZOE_SIM_SEED` repeats it. Not covered: a graceful stop, blob downloads, pack, named storages, read-only mode.
+6. **Deterministic simulation** (N18): `crates/zoe-server/tests/simul*.rs`, 50 seeds each PR; `just crash` runs three of them with more. The production code runs on a simulated network, clock and disk. A seed decides the schedule, the faults and the crashes; `ZOE_SIM_SEED` repeats it. Not covered: a graceful stop, blob downloads, named storages, read-only mode. The runs of a pair (section F) pack, the others do not.
 
 ## D. Concurrency and free-threading
 
@@ -80,6 +80,7 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 ## F. Replication and Kubernetes (Tier 2 and 3)
 
 - **The standby**, each PR: after commits of every kind, a catch-up and a pack, the store of the standby holds what the store of its leader holds. Each crash image of a copy, a catch-up, a live batch and a pack opens as a standby that goes on (`standby.rs` of `zoe-core`). The same between two processes, with kills, and with the indexes (`standby.rs` of `zoe-server`).
+- **The simulated pair**, each PR, 50 seeds, more with `ZOE_SIM_SEEDS`: a leader with clients and a standby, each with its own disk and its own clock, on one simulated network (`simulated_pair.rs` of `zoe-server`). The seed kills each server, or takes its power, also during a copy, a long catch-up, a pack and a new copy. It cuts the link, makes the link or a disk slow, moves the clocks, and packs with or without garbage collection. The transactions of each store are always a prefix of those of the leader. A store that says that it is whole holds what its transactions wrote. No client reads an older state than one that a client saw. Once the faults end, the standby gets live again and both stores are equal. Not covered: two commits in one batch, TLS, encryption, the indexes, several storages, and each change of the roles.
 - **The leader**, each PR: no client, feed, consumer or backup sees a commit before the standby confirmed it, or before the row `solo` is durable. The test plays the standby, then runs two servers as a pair, with kills (`leader.rs` of `zoe-server`). Each crash image of the steps to solo and back has the row when a client saw more than the standby (`leading.rs`).
 
 The rest is not built.
