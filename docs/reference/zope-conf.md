@@ -185,6 +185,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `mcp-principal-history` | `--mcp-principal-history` | If true, the principal of the listener reads a tid before the last published tid. The default is false. It needs `mcp-principal`. |
 | `mcp-answers-memory` | `--mcp-answers-memory` | The most bytes of each answer cache of the MCP listener, such as `64MB`. The default is 64MB. 0 turns the caches and their tools off. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
+| `election` | `--election` | What decides which server of a pair leads: `kubernetes`, for one Lease in the namespace of the pod. Without it, a person decides, with `zoe admin promote`. It needs `peer`. |
 | `invalidation-queue-size` | `--invalidation-queue-size` | The most transactions that `getInvalidations` covers. |
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |
 | `client-queue-size` | `--client-queue-size` | The most messages that wait for one client. |

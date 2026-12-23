@@ -246,6 +246,15 @@ pub(super) struct ServeArgs {
     )]
     feed_connections: NonZeroUsize,
 
+    /// What decides which server of a pair leads. kubernetes: one Lease in
+    /// the namespace of the pod, with the name of its StatefulSet. The
+    /// standby takes the place of a leader that is gone, when the Lease
+    /// says that it is in sync. The pod gives its name in POD_NAME, and its
+    /// service account can get, create and update the Lease. Without it, a
+    /// person decides, with zoe admin promote. Needs --peer.
+    #[arg(long, env = "ZOE_ELECTION", value_name = "REFEREE", value_enum)]
+    election: Option<Election>,
+
     /// The most transactions that getInvalidations covers. A client that
     /// reconnects further behind gets nil and verifies its cache.
     #[arg(
@@ -1132,6 +1141,13 @@ fn listen_address(value: &str) -> Result<Listen, String> {
     })
 }
 
+/// What decides which server of a pair leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum Election {
+    /// A Lease of the API of Kubernetes.
+    Kubernetes,
+}
+
 /// The format of the log lines of `zoe serve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(super) enum LogFormat {
@@ -1289,6 +1305,13 @@ pub(super) fn configure(
                 "--mcp-listen {addr} is not a loopback address: it needs --tls-cert and \
                  --tls-client-ca, because the tools give decoded object state"
             )));
+        }
+        if serve.election.is_some() {
+            return Err(usage_error(
+                "--election needs --peer, and this zoe serve has no such option: it cannot be a \
+                 server of a pair"
+                    .to_owned(),
+            ));
         }
         if shadow(serve) && serve.resolution_log.is_none() {
             return Err(usage_error(
@@ -1725,6 +1748,21 @@ mod tests {
         for bad in ["", "a,,b"] {
             assert!(with(&["--mcp-principal", bad]).is_err(), "{bad:?}");
         }
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn an_election_without_a_peer_does_not_start() {
+        let line = ["zoe", "serve", "--path", "store", "--election"];
+        let parse = |referee: &str| {
+            let args = line.iter().chain([&referee]).map(std::ffi::OsString::from);
+            super::super::parse(args.collect::<Vec<_>>())
+        };
+        let error = parse("kubernetes").unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("--election needs --peer"));
+        let error = parse("nobody").unwrap_err().to_string();
+        assert!(error.contains("[possible values: kubernetes]"), "{error}");
     }
 
     #[test]

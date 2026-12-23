@@ -1123,6 +1123,13 @@
         for all the storages together. The default is 32.
       </description>
     </key>
+    <key name="election" datatype="string">
+      <description>
+        What decides which server of a pair leads: kubernetes, for one Lease
+        in the namespace of the pod. Without it, a person decides, with zoe
+        admin promote. It needs peer.
+      </description>
+    </key>
     <key name="invalidation-queue-size" datatype="string">
       <description>
         The most transactions that getInvalidations covers.

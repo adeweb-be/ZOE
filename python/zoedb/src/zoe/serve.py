@@ -67,6 +67,7 @@ KEYS = (
     "mcp-principal-history",
     "mcp-answers-memory",
     "feed-connections",
+    "election",
     "invalidation-queue-size",
     "invalidation-age",
     "client-queue-size",

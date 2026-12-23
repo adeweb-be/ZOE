@@ -62,6 +62,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_MCP_PRINCIPAL_HISTORY` | `zoe serve` | the principal of the MCP listener reads older tids |
 | `ZOE_MCP_ANSWERS_MEMORY` | `zoe serve` | the most bytes of each answer cache of the MCP listener |
 | `ZOE_FEED_CONNECTIONS` | `zoe serve` | the most streams of the feed at once |
+| `ZOE_ELECTION` | `zoe serve` | what decides which server of a pair leads: `kubernetes` |
 | `ZOE_INVALIDATION_QUEUE_SIZE` | `zoe serve` | the most transactions that `getInvalidations` covers |
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |
 | `ZOE_CLIENT_QUEUE_SIZE` | `zoe serve` | the most messages that wait for one client |
@@ -160,6 +161,8 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_OTLP_ENDPOINT` | `zoe serve` | The OTLP endpoint of the traces, such as `http://127.0.0.1:4318`. Without it, or empty, no exporter starts. It has no option and no key of the configuration file. See [Traces](metrics.md#traces). |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `zoe serve` | The OTLP protocol, with `ZOE_OTLP_ENDPOINT`: `grpc`, `http/protobuf`, the default, or `http/json`. Another value fails the start with 1. |
 | `OTEL_SERVICE_NAME` | `zoe serve` | The service name of the traces. The default is `zoe`. |
+| `POD_NAME` | `zoe serve` | With `--election kubernetes`, the name of the pod: the name of the server in the Lease. Without its number, it is the name of the StatefulSet and of the Lease. The manifest sets it from `metadata.name`. |
+| `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT` | `zoe serve` | With `--election kubernetes`, the address of the API server. Kubernetes sets both in each pod. |
 | `ZOE_BINARY` | `python -m zoe.serve`, `zoe.testing` | The `zoe` binary to run. `python -m zoe.serve` takes the key `binary` first, then this variable, then the `zoe` binary on the PATH. `zoe.testing` takes this variable, else the debug build of the repository. |
 | `ZOE_PLONE_BACKENDS` | `zoe.plone`, `zoe.plone.testing` | The backends of `zoe.plone` to install, separated by commas: `locking`, `indexing`, `registry`, `catalog`, `security`, `scales`, `versioning` and `reindex`. An instance sets it with `<environment>` in `zope.conf`; the ZCML of `zoe.plone` reads it when it loads. An unknown name raises `ValueError`. |
 | `ZOE_PLONE_REINDEX_EVENT` | `zoe.plone.reindex` | `1` makes the drain of the reindex queue send `ObjectModifiedEvent` for each object before its reindex; `0` or nothing sends none. The subscribers run as for a save: in Plone, `reindexOnModify` of plone.dexterity reindexes every index and sets the modification date of the object, and a retry after a conflict sends the event again. Another value raises `ValueError` at `install()`. |
