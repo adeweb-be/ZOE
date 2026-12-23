@@ -251,7 +251,7 @@ impl Confirmations {
         } else if state.out.is_none() {
             state.out = Some(self.runtime.now());
         }
-        self.metrics.leads(state.row, in_sync && !state.row);
+        self.metrics.standby_in_sync(in_sync && !state.row);
         let now = in_sync || state.visible.is_none();
         self.steady.send_if_modified(|steady| {
             let changes = *steady != now;
@@ -501,8 +501,10 @@ impl Standby {
     pub(super) fn went_back(&self) {
         let now = self.storage.runtime.now();
         self.change(|link| {
+            // It counts after the last message that waits.
+            let last = link.sent.back().map(|sent| sent.number);
             link.sent.push_back(Sent {
-                number: link.number,
+                number: last.unwrap_or(link.answered),
                 what: What::Back,
                 at: Some(now),
             });

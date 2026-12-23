@@ -60,11 +60,10 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
-//! - `zoe_replication_role{role}`: 1 for the role of the server in its
-//!   pair, `leader` or `solo`, a leader that acknowledges alone, and 0 for
-//!   the other one (ADR 0075). A server without a peer gives no sample.
 //! - `zoe_replication_in_sync`: 1 while the standby holds each commit that
-//!   the leader published and the store has no row `solo`.
+//!   the leader published, and 0 while it does not or the leader
+//!   acknowledges alone (ADR 0075). A storage that no standby follows gives
+//!   no sample.
 //! - `zoe_replication_confirm_seconds`: the time from the write of a commit
 //!   to the standby to its confirmation.
 //! - `zoe_maintenance`: 1 while the storage drains or is drained, 0 while
@@ -120,7 +119,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use zoe_core::{Store, Tid};
@@ -288,11 +287,9 @@ pub(crate) struct Metrics {
     pub(crate) feed_messages: AtomicU64,
     /// The open streams of the replication port of the storage.
     pub(crate) replication_streams: AtomicU64,
-    /// The place of the server in its pair: 0 without a peer, 1 for a
-    /// leader, 2 for a leader that acknowledges alone.
-    replication_role: AtomicU64,
-    /// 1 while the standby is in sync.
-    replication_in_sync: AtomicU64,
+    /// True while the standby of the storage is in sync. Empty when the
+    /// server leads no pair.
+    replication_in_sync: OnceLock<AtomicBool>,
     /// The time from the write of a commit to the standby to its
     /// confirmation.
     pub(crate) replication_confirm: Histogram,
@@ -587,8 +584,7 @@ impl Default for Metrics {
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
             replication_streams: AtomicU64::new(0),
-            replication_role: AtomicU64::new(0),
-            replication_in_sync: AtomicU64::new(0),
+            replication_in_sync: OnceLock::new(),
             replication_confirm: Histogram::new(SECONDS),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
@@ -611,13 +607,10 @@ impl Default for Metrics {
 }
 
 impl Metrics {
-    /// Set the place of a leader in its pair: `solo` when it acknowledges
-    /// alone, and `in_sync` when its standby is in sync.
-    pub(crate) fn leads(&self, solo: bool, in_sync: bool) {
-        let role = if solo { 2 } else { 1 };
-        self.replication_role.store(role, Ordering::Relaxed);
-        self.replication_in_sync
-            .store(u64::from(in_sync), Ordering::Relaxed);
+    /// Record that the server leads a pair, and if its standby is in sync.
+    pub(crate) fn standby_in_sync(&self, in_sync: bool) {
+        let gauge = self.replication_in_sync.get_or_init(AtomicBool::default);
+        gauge.store(in_sync, Ordering::Relaxed);
     }
 }
 
@@ -724,31 +717,6 @@ fn head(out: &mut String, name: &str, kind: &str, help: &str) {
 /// Return the value of `counter`.
 fn get(counter: &AtomicU64) -> u64 {
     counter.load(Ordering::Relaxed)
-}
-
-/// Write the metrics of the pair of the server (ADR 0075). A server without
-/// a peer gives no sample.
-fn replication(out: &mut String, storages: &[(&Exported, String)]) {
-    let pairs: Vec<_> = (storages.iter())
-        .map(|(storage, labels)| (&storage.metrics, labels))
-        .filter(|(metrics, _)| get(&metrics.replication_role) != 0)
-        .collect();
-    let name = "zoe_replication_role";
-    let help = "1 for the role of the server in its pair: leader, or solo for a leader that acknowledges alone.";
-    head(out, name, "gauge", help);
-    for (metrics, labels) in &pairs {
-        for (number, role) in [(1, "leader"), (2, "solo")] {
-            let set = u64::from(get(&metrics.replication_role) == number);
-            let _ = writeln!(out, "{name}{{{labels},role=\"{role}\"}} {set}");
-        }
-    }
-    let name = "zoe_replication_in_sync";
-    let help = "1 while the standby holds each commit that the leader published, 0 while it does not or the leader acknowledges alone.";
-    head(out, name, "gauge", help);
-    for (metrics, labels) in &pairs {
-        let set = get(&metrics.replication_in_sync);
-        let _ = writeln!(out, "{name}{{{labels}}} {set}");
-    }
 }
 
 /// Write the metrics of the embedding providers of `storages` (ADR 0072,
@@ -1154,7 +1122,19 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The number of open streams of the storage on the replication port: a standby or a backup.",
         &|s| get(&s.metrics.replication_streams),
     );
-    replication(&mut out, &storages);
+    let name = "zoe_replication_in_sync";
+    head(
+        &mut out,
+        name,
+        "gauge",
+        "1 while the standby holds each commit that the leader published, 0 while it does not or the leader acknowledges alone.",
+    );
+    for (storage, labels) in &storages {
+        if let Some(in_sync) = storage.metrics.replication_in_sync.get() {
+            let in_sync = u64::from(in_sync.load(Ordering::Relaxed));
+            let _ = writeln!(out, "{name}{{{labels}}} {in_sync}");
+        }
+    }
     scalar(
         &mut out,
         "zoe_maintenance",
@@ -1479,8 +1459,21 @@ mod tests {
         one.metrics
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
+        one.metrics.standby_in_sync(true);
+        one.metrics
+            .replication_confirm
+            .observe_duration(Duration::from_millis(2));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 53);
+        assert_eq!(text.matches("# TYPE ").count(), 55);
+        for line in [
+            "zoe_replication_in_sync{storage=\"1\"} 1\n",
+            "zoe_replication_confirm_seconds_count{storage=\"1\"} 1\n",
+            "zoe_replication_confirm_seconds_count{storage=\"a\\\"b\"} 0\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        // A storage that no standby follows gives no sample.
+        assert_eq!(text.matches("zoe_replication_in_sync{").count(), 1);
         assert!(
             text.contains("zoe_replication_streams{storage=\"1\"} 0\n"),
             "{text}"
