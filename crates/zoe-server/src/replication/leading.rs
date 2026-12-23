@@ -754,9 +754,9 @@ impl Leading {
     }
 
     /// Write the row `standby` into each store, when the standby holds each
-    /// commit of each storage and each pack of the server ended, and return the
-    /// last tid of each store. The
-    /// caller ended the work of the clients, so no commit comes meanwhile.
+    /// commit of each storage and each pack of the server ended, and return
+    /// the last tid of each store. The caller ended the work of the clients,
+    /// so no commit comes meanwhile.
     pub(crate) async fn give_away(&self) -> Result<Vec<Tid>, Kept> {
         let storages = self.storages.clone();
         let work = move || {

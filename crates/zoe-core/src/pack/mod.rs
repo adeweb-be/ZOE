@@ -75,8 +75,9 @@
 //! also look at their stop each `LOOK` objects or rows that they read: in
 //! the mark, in the scans that select the rows of a batch, and in the marks
 //! of the finishes. No look comes between the start of a backend write and
-//! its end. So a stop in the first mark leaves the store as before the
-//! pack, and a later stop leaves whole batches.
+//! its end. A stop in the first mark leaves each row that the mark reads:
+//! the pack only closed the windows that are due and folded the log. A later
+//! stop leaves whole batches.
 //!
 //! A pack that wrote its watermark and did not end is open
 //! (`Store::open_pack`): records at or before the watermark can still be
@@ -770,8 +771,9 @@ impl Store {
     /// each time that it read about 1,000 objects or rows. So a stop does not
     /// wait for the end of the mark. `stop` can run under the commit
     /// sequencer, so it must be cheap and must not call the store. The pack
-    /// ends with `Closed`. A pack that stops in its mark removed nothing and
-    /// wrote nothing. Else the rules of `pack_until` apply.
+    /// ends with `Closed`. A pack that stops in its mark removed nothing: it
+    /// only closed the windows that are due and folded the log. Else the
+    /// rules of `pack_until` apply.
     pub fn pack_with_steps(
         &self,
         at: Tid,

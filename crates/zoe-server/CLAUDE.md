@@ -197,9 +197,9 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 ### The standby
 
 - A standby writes only what the stream gives, its packs and its sweep. Another background writer of `zoe serve` must not start on it: `Builder::storage` and the start of `Server` choose.
-- The sweep of a standby runs in the task of its storage (`Standby::sweep`), not in the task of the server: its store closes and opens again. Each work beside the apply takes a thread of `Standby::THREADS` and the signal `Opened::closing`.
+- The sweep of a standby runs in the task of its storage (`Standby::sweep`), not in the task of the server: its store closes and opens again. Each work beside the apply takes a thread of `Standby::THREADS` and the signal `Opened::closing`, and looks at it often: a promotion waits for the end of that work.
 - Send the rows `consumers` in one message (`message::rows`). The apply refuses a part of them.
-- `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
+- `zoe serve` replaces a store only after `terms::next_step` gave `Copy` for the answer of the leader and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
 - Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
 - Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
 - The ZEO port and the MCP listener listen only while the server leads. A standby that opens its ZEO port gives old data as current.
@@ -215,6 +215,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - No store opens before the answer of the peer, except one with the row `standby` and an empty one. An open of a store that led folds and publishes commits that no standby confirmed. Read a closed store with `Store::standing`.
 - `role.rs`, `port.rs` and `standby.rs` use no socket, no path and no timer of tokio. They reach the stores and the clients through `Host`, `Stores` and `Serving`, the peer through `Dial`, and the time through `Runtime`. The simulator gives its own ones.
 - The order of a switchover on the leader: end the work of the clients, wait for the last confirmation, write the row `standby` into each store with a sync, then answer `yours`. An answer before the last sync gives two leaders after a crash.
+- A leader gives its lead away only without an open pack (`leading::open_pack`), and looks again after the drain: the drain can stop a pack after it raised the watermark. A standby asks only when `Store::missed_pack` gives nothing. A promotion with `leader-is-stopped` looks at no pack.
 - A server that was replaced must not go alone while it closes: `Leading::gives` comes before the end of its clients.
 - `Doing::Takes` goes to the port before the last question to the peer, at a start and at a promotion, and stays until `Doing::Leads`. A question before it lets two servers lead.
 - The port drops what it heard of the peer, then reads the role, then the state of the store. Another order gives the peer an answer that is older than its question.
@@ -314,7 +315,6 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - 64 connections that send nothing hold the probes for up to 2 seconds. An admin call holds its place until its reply.
 - After its timeout, a drain closes the connections, then waits without a bound for the calls that run in them.
 - A clock that panics while a finish waits in the queue of group commit leaves its member there. A later batch commits it without a tid for the skin, and the hub publishes no later commit of that store until a restart. The system clock does not panic.
-- A stop during the mark of a pack can pass `--shutdown-timeout`. The store then does not close cleanly, but loses nothing.
 - Without a socket, or when its send queue does not read, `linger` ends after 500 ms. A later byte can then reset the connection.
 - A client of a shared blob directory has the trust of the server: it can put a link in the place of its file after the check.
 

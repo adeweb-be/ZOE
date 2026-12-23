@@ -708,7 +708,8 @@ impl Role {
 
     /// Refuse a switchover while the store of a storage did not end the pack
     /// of its leader. The server would lead with a lower pack watermark, and
-    /// its old leader would take a new copy.
+    /// its old leader would take a new copy. The standby cannot know if the
+    /// pack of the leader ended, so the text names both cases.
     async fn packed(&self) -> Result<(), Refused> {
         let port = Arc::clone(&self.port);
         let count = self.settings.names.len();
@@ -721,7 +722,8 @@ impl Role {
                 "not_packed",
                 format!(
                     "the standby did not end the pack of its leader at {} for the storage {}: run \
-                     the command again after it",
+                     the command again after it. When the pack of the leader stopped before its \
+                     end, pack the storage again first",
                     tid.repr(),
                     self.settings.names[n]
                 ),
