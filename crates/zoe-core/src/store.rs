@@ -3,7 +3,7 @@
 use std::io;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -686,6 +686,9 @@ pub struct Store {
     /// tables hold them. A write takes this lock under the commit
     /// sequencer.
     pub(crate) pair: Mutex<PairRows>,
+    /// True from an open outside the pair of the store to its first commit,
+    /// which writes the row `solo` first (`Store::leave_pair`).
+    pub(crate) leaves_pair: AtomicBool,
 }
 
 impl Store {
@@ -1646,6 +1649,10 @@ impl Store {
         let last_tid = backend.last_tid();
         let frames = backend.frames().clone();
         let pair = backend.pair_rows()?;
+        let leaves_pair = !pair.terms.is_empty()
+            && pair.standby.is_none()
+            && pair.solo.is_none()
+            && !(options.await_standby || read_only || fork.is_some());
         // A store in memory gives its database file a path without a
         // folder.
         let folder = dir
@@ -1709,6 +1716,7 @@ impl Store {
             outbox: crate::outbox::State::new(options.outbox_max_age),
             notes: Arc::default(),
             pair: Mutex::new(pair),
+            leaves_pair: AtomicBool::new(leaves_pair),
         })
     }
 
@@ -2384,7 +2392,6 @@ impl std::str::FromStr for Compression {
 pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]

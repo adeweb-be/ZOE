@@ -12,6 +12,8 @@
 //! again (`BlobStore::change_identity`). So a crash leaves a missing file,
 //! never the identity of before, and the next writer open writes it.
 
+use std::sync::atomic::Ordering;
+
 use crate::blob::IdentityChange;
 use crate::error::{Result, ZoeError};
 use crate::format::pair::{Identity, PairRows, Standby, Term};
@@ -107,10 +109,28 @@ impl Store {
     /// before the start of its last term fails with `Protocol` too: it does
     /// not hold each transaction of the terms before.
     pub fn promote(&self, term: u64) -> Result<Term> {
+        self.start_term(term, false)
+    }
+
+    /// Start the term `term` in the store, as `promote` does, and write the
+    /// row `solo` in the same write. Then the store waits for no standby:
+    /// each commit that waits, and each later one, counts as confirmed.
+    ///
+    /// The one write matters. The new leader serves its clients at once, so
+    /// a crash must not leave a store that leads and that does not say that
+    /// it acknowledged alone. A store that has the row keeps its tid.
+    pub fn promote_alone(&self, term: u64) -> Result<Term> {
+        let started = self.start_term(term, true)?;
+        self.go_alone()?;
+        Ok(started)
+    }
+
+    fn start_term(&self, term: u64, alone: bool) -> Result<Term> {
         let mut started = Term {
             term,
             before: Tid::ZERO,
         };
+        let confirmed = self.backend.confirmed();
         self.write_pair(None, |rows, last| {
             if rows.standby == Some(Standby::Copying) {
                 return Err(ZoeError::Protocol(
@@ -120,6 +140,9 @@ impl Store {
             started.before = last;
             rows.terms.push(started);
             rows.standby = None;
+            if alone {
+                rows.solo.get_or_insert(last.min(confirmed));
+            }
             Ok(())
         })?;
         Ok(started)
@@ -142,6 +165,29 @@ impl Store {
             rows.solo = confirmed;
             Ok(())
         })
+    }
+
+    /// Write the row `solo` with the last tid, when a store of a pair is
+    /// open outside the pair: a writer that holds no commit back, as a tool
+    /// or a server without a peer is one. The first batch of commits calls
+    /// it before its write. So the store says that the standby lacks its
+    /// later commits, also after a crash. A store that never had a peer has
+    /// no term, and writes nothing.
+    ///
+    /// A failed write leaves the store halted.
+    pub(crate) fn leave_pair(&self) -> Result<()> {
+        if !self.leaves_pair.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.write_pair(None, |rows, last| {
+            // The rows can have changed since the open.
+            if rows.standby.is_none() {
+                rows.solo.get_or_insert(last);
+            }
+            Ok(())
+        })?;
+        self.leaves_pair.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Tell if the store holds its commits back until a standby confirms
@@ -196,6 +242,7 @@ impl Store {
         if self.awaits_standby() {
             return Ok(self.backend.confirmed());
         }
+        self.leaves_pair.store(false, Ordering::Relaxed);
         self.backend.await_standby(last);
         Ok(last)
     }
