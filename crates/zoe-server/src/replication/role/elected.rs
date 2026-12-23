@@ -24,7 +24,8 @@
 //!
 //! **A leader that lost the Lease and its standby** closes the ports of its
 //! clients. Its stores stay open, and its replication port too, so its
-//! standby can come back.
+//! standby can come back. It asks its peer each `ASK`, because the peer can
+//! lead by now, and nothing else tells it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -342,6 +343,7 @@ impl Role {
         let terms = storages.iter().map(|s| last_term(&s.store().terms()));
         let term = terms.max().unwrap_or(0);
         let opened = leading.opened();
+        let mut asked = self.runtime.now();
         let facts = |serves: bool| {
             let solo = leading.solo();
             // A server that is alone waits for nothing.
@@ -427,6 +429,18 @@ impl Role {
             if leading.wants_lead() {
                 let reason = "the Lease decides who leads (--election)";
                 leading.answer(|_| Word::Stays(reason.to_owned()));
+            }
+            // Without the Lease, only the peer can tell that it leads.
+            let now = self.runtime.now();
+            if serving.is_none() && !leading.connected() && now.saturating_sub(asked) >= ASK {
+                let closed = || facts(false);
+                let higher = tokio::select! {
+                    biased;
+                    () = stopping.wait() => return Leaves::End,
+                    higher = election.during(&closed, self.higher_term(storages)) => higher,
+                };
+                election.hears(higher.unwrap_or(0));
+                asked = self.runtime.now();
             }
         }
     }

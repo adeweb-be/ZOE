@@ -468,15 +468,22 @@ async fn a_leader_with_neither_closes_its_clients_and_its_standby_leads() {
         })
         .await;
 
-    // The old leader is back: it follows, and its lost commit goes.
+    // The old leader reaches its peer again, and not the API server yet. It
+    // follows, and its lost commit goes.
     world.links(Link::Up);
-    world.cut_lease(0, false);
     world
         .until("the old leader in sync", |w| {
             !w.serves(0) && w.record() == ("zoe-1", 2, "zoe-0")
         })
         .await;
     assert_eq!(world.says(0), STANDBY);
+    assert!(!world.side(0).promotions.can_take_over());
+    world.cut_lease(0, false);
+    world
+        .until("a standby that can lead", |w| {
+            w.side(0).promotions.can_take_over()
+        })
+        .await;
     assert_eq!(world.ends().await, [1, 2]);
 }
 

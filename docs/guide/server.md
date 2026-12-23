@@ -287,7 +287,7 @@ A larger `--replication-timeout` holds the site longer when the standby stops. A
 
 ### Change the leader
 
-`zoe admin promote` makes a server lead. On Kubernetes with `--election`, the command is refused, and you [move the leader](deploy-kubernetes.md#move-the-leader) in another way. Run it against the server that must lead, not against the leader:
+`zoe admin promote` makes a server lead. Run it against the server that must lead, not against the leader:
 
 ```sh
 zoe admin promote --admin 127.0.0.1:8101
