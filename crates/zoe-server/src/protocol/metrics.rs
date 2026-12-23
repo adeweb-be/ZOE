@@ -1419,7 +1419,11 @@ mod tests {
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 52);
+        assert_eq!(text.matches("# TYPE ").count(), 53);
+        assert!(
+            text.contains("zoe_replication_streams{storage=\"1\"} 0\n"),
+            "{text}"
+        );
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),
