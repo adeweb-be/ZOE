@@ -44,8 +44,9 @@ WAIT_TIMEOUT = 120
 CLIENT_CLASSES = {
     # ZEO imports msgpack in its handshake, asyncio encodes the host with
     # the idna codec when it connects, and the first commit of ZEO encodes
-    # with latin-1. The native client imports zoe.zodb when it opens. A
-    # round would count these imports.
+    # with latin-1. The native client imports zoe.zodb when it opens, and
+    # looks up the version of ZODB in its metadata. A round would count
+    # these imports.
     ZEO_CLIENT: (
         "ZEO.ClientStorage",
         "ClientStorage",
@@ -55,7 +56,7 @@ CLIENT_CLASSES = {
     NATIVE_CLIENT: (
         "zoe.zeo",
         "ClientStorage",
-        ("zoe._zoe", "zoe.zodb"),
+        ("zoe._zoe", "zoe.zodb", "importlib.metadata._adapters"),
         {"native": True},
     ),
 }
