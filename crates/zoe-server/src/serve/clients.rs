@@ -20,6 +20,7 @@ use crate::feed::Feeds;
 use crate::protocol::scrub::{self, Scrubber};
 use crate::protocol::{NamedStorage, Pool, Stopping, Storages, sweep};
 use crate::replication::Serving;
+use crate::runtime::Tokio;
 use crate::tls::Tls;
 
 /// The ports of the clients. Each accepts after the open of the stores.
@@ -100,7 +101,8 @@ impl Clients {
         });
         let feeds = Feeds::new(exported, pool, stopping.clone(), options.feed_connections);
         // The expired keys of the ephemeral namespaces go once a minute.
-        runtime.spawn(sweep::run(sweep::stores(&storages), stopping.clone()));
+        let swept = sweep::stores(&storages);
+        runtime.spawn(sweep::run(swept, stopping.clone(), Arc::new(Tokio)));
         let tasks = Arc::new(Tasks::default());
         // The accept loop counts as a task from now on, so a stop waits for
         // it.

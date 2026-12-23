@@ -58,7 +58,7 @@ impl Clock for SimClock {
     fn monotonic(&self) -> Duration {
         let state = self.0.lock();
         match world::thread_generation() {
-            Some(generation) if generation != state.server.generation || world::killed() => {
+            Some(generation) if !state.live.contains(&generation) || world::killed() => {
                 Duration::MAX
             }
             _ => state.now,
@@ -80,6 +80,48 @@ impl Clock for SimClock {
             world::thread_generation().unwrap_or_else(|| self.0.lock().server.generation);
         world::spawn_store_thread(&self.0, generation, name, work);
         Ok(())
+    }
+}
+
+/// The clock of a server of a pair: the simulated clock, with a wall-clock
+/// time that can be wrong (`pair::World::wall`).
+#[derive(Clone)]
+pub(crate) struct NodeClock {
+    pub(crate) clock: SimClock,
+    /// The number of the server.
+    pub(crate) node: usize,
+}
+
+impl Clock for NodeClock {
+    fn now(&self) -> SystemTime {
+        let mut state = self.clock.0.lock();
+        let now = state.now;
+        UNIX_EPOCH + state.pair.wall(self.node, now)
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.clock.monotonic()
+    }
+
+    fn waiter(&self) -> Arc<dyn Waiter> {
+        self.clock.waiter()
+    }
+
+    fn spawn(&self, name: &str, work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        self.clock.spawn(name, work)
+    }
+}
+
+/// A clock whose wall-clock time stands still, at a time since the epoch.
+/// Its monotonic time, its waiters and its threads are those of the
+/// system: the driver opens a store with it while no thread of the
+/// simulation runs.
+#[derive(Clone, Copy)]
+pub(crate) struct StillClock(pub(crate) Duration);
+
+impl Clock for StillClock {
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + self.0
     }
 }
 
@@ -109,6 +151,10 @@ impl SimWaiter {
             id: state.new_waiter(),
             shared: Arc::clone(shared),
         }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 }
 
@@ -252,6 +298,16 @@ impl Caches {
         Ok(())
     }
 
+    /// Return a copy of the caches, which later writes do not change.
+    pub(crate) fn copy(&self) -> Caches {
+        let caches = self.lock();
+        let copies = caches.iter().map(|(name, cache)| {
+            let cached = cache.lock().clone();
+            (name.clone(), Arc::new(Cache(Mutex::new(cached))))
+        });
+        Caches(Mutex::new(copies.collect()))
+    }
+
     /// Apply to `disk` what a crash keeps of the cached writes of each
     /// file, in the order of the names, as `Cache::crash` does, and empty
     /// the caches. Return how many writes landed whole or torn, and how
@@ -274,6 +330,7 @@ impl Caches {
 /// The disk of the server: a `MemVfs` whose database file and files of
 /// the write-ahead log give the baton back at each sync, and keep their
 /// writes in `caches` until then.
+#[derive(Clone)]
 pub(crate) struct SimVfs {
     pub(crate) disk: MemVfs,
     pub(crate) caches: Arc<Caches>,

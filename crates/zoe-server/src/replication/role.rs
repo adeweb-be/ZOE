@@ -982,6 +982,7 @@ impl Role {
             // The row `solo` opens the ports at once.
             let mut opened = leading.opened();
             tokio::select! {
+                biased;
                 _ = opened.wait_for(|opened| *opened) => {}
                 () = self.runtime.sleep(TAKEN) => {}
             }

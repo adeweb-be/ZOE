@@ -79,6 +79,24 @@ const WRITE: usize = 16 << 20;
 /// The most rows of one read of the rows that a state replaces.
 const CHUNK: usize = 1024;
 
+#[cfg(feature = "testing")]
+thread_local! {
+    /// The bounds in the place of `HELD` and `WRITE` for each apply that
+    /// starts on this thread, for `testing::with_catch_up`.
+    pub(crate) static BOUNDS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Return the bytes that wait at most in a held catch-up, and between two
+/// writes of the parts.
+fn bounds() -> (usize, usize) {
+    #[cfg(feature = "testing")]
+    if let Some(bounds) = BOUNDS.get() {
+        return bounds;
+    }
+    (HELD, WRITE)
+}
+
 /// The apply of one stream (`Store::follow`). A stream that ends drops it:
 /// the next stream starts another one.
 pub struct Apply {
@@ -247,6 +265,7 @@ impl Store {
         };
         self.start_standby(state, identity, terms, empty.then_some(watermark))?;
         *self.lock_outbox() = Tid::ZERO;
+        let (held, write) = bounds();
         Ok(Apply {
             phase: match state {
                 Standby::Copying => Phase::Parts,
@@ -254,8 +273,8 @@ impl Store {
             },
             waiting: Vec::new(),
             size: 0,
-            held: HELD,
-            write: WRITE,
+            held,
+            write,
             fresh: empty,
             consumers: Tid::ZERO,
             files: BTreeMap::new(),
