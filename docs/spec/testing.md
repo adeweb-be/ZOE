@@ -84,6 +84,7 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 
 - **The roles**, each PR: the two tables as pure functions, for each pair of stores (`start.rs`, `terms.rs`). Two roles in memory that take the lead at the same moment, by the table or by a promotion (`role.rs`). Two servers change the lead under commits, and after a kill of the leader. An old leader cuts, stops or follows. A leader that was replaced while it ran closes its clients. At the end of each test, the two stores are equal (`pair.rs` of `zoe-server`). A crash image at each step of a promotion and of a cut leads with all its commits, or does not lead (`cut.rs` and `pair_alone.rs` of `zoe-core`).
 - **The clients of a pair**, each PR: the native client and the stock client of ZEO commit during a switchover and after a kill, and no acknowledged commit is missing (`test_native_failover.py`).
+- **The failover**, on demand: `just bench failover`. Rounds of a kill, a lost host and a switchover, with the native client and the stock client of ZEO. It gives the time to the promotion and to the first commit of each client, and fails when an acknowledged commit is missing. No recorded run.
 
 The rest is not built.
 
