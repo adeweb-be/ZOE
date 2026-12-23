@@ -33,6 +33,7 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench pack` | `zoe-bench pack`: the p50 and the p99 of the reads and of the commits during a full pack and during a pack in steps, on a store of its own (F26); writes `target/bench/zoe-bench/pack-<started>.json` (see [The pack benchmark](#the-pack-benchmark)) |
 | `just bench pair` | `zoe-bench pair`: the latency and the rate of the commits on a server alone, on a leader whose standby is away and on a leader with its standby (B4); writes `target/bench/zoe-bench/pair-<started>.json` (see [What a standby costs](#what-a-standby-costs)) |
 | `just bench catch-up` | `zoe-bench catch-up`: the time until a standby that was away is in sync again; writes `target/bench/zoe-bench/catch-up-<started>.json` |
+| `just bench failover` | the time without a leader after the end of the leader of a pair, and the commits that remain (ADR 0075); writes `target/bench/failover/<started>.json`, prints its rows, and fails when an acknowledged commit is lost (see [The failover benchmark](#the-failover-benchmark)) |
 | `just bench load` | `zoe-bench load`: clients against `zoe serve` on a new store; gives the throughput, the latency of `loadBefore` and the contention, and writes `target/bench/zoe-bench/load-<started>.json` |
 | `just bench saturate` | `zoe-bench saturate`: adds clients step by step until the p99 of `loadBefore` passes a ceiling, on `zoe serve` with a new store; writes `target/bench/zoe-bench/saturate-<started>.json` |
 | `just bench replay RUN` | the log replay (B6): the transactions of a B5 run that kept its store, at 1x, 4x and 16x against ZEO and against `zoe serve`, with the conflicts of each stack; writes `target/bench/replay/<started>.json` (see [The log replay](#the-log-replay)) |
@@ -43,7 +44,7 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 
 Every harness of `bench/` (the baseline, the Plone end-to-end benchmark, the log replay, the retrieval benchmark of the vectors, the showcase and `publish`) starts and stops its servers, and records where its numbers come from, through `bench/common`, the package `benchcommon`. It uses the standard library only, so the log replay, which runs in the interpreter of a Plone instance, takes it from `PYTHONPATH`; the other harnesses take it as an editable path source. It holds a free port; the start of a ZEO server, and the start of `zoe serve`, which waits for its line `listening <address>`; the stop of a server: SIGTERM, then a wait, then SIGKILL; the `zoe` binary; the environment of a server, without the `ZOE_*` variables of the caller; the atomic write of a result; the bench lock; and the provenance of a result: the machine, its CPU model, the commit and whether the tree differs from it. `just check` checks that the harnesses that build zoedb pin the forks of `persistent`, `zodbpickle` and `BTrees` that `python/` pins.
 
-**The bench lock.** One benchmark runs at a time. Each benchmark of `just bench` holds an exclusive `flock(2)` on `ZOE_BENCH_LOCK` (`target/bench/bench.lock` by default) from before its build to its end: `run`, `native`, `client`, `load`, `saturate`, `pack`, `pair`, `catch-up`, `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`, `catalog replay` (also `--text`), `catalog plans`, `catalog` and its scenarios, `replay RUN`, `replay conflicts`, and `vectors` with its commands. When another holds it, the recipe says `wait for the bench lock` and waits. The showcase holds it for each of its runs. A child command of a holder, such as the native gate of a run of the showcase, takes the lock through the open file of its parent, which `ZOE_BENCH_LOCK_FD` names, so it does not wait for its parent. The tests, the reports, `gate`, `index`, `publish` and `--plan` take no lock.
+**The bench lock.** One benchmark runs at a time. Each benchmark of `just bench` holds an exclusive `flock(2)` on `ZOE_BENCH_LOCK` (`target/bench/bench.lock` by default) from before its build to its end: `run`, `native`, `client`, `failover`, `load`, `saturate`, `pack`, `pair`, `catch-up`, `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`, `catalog replay` (also `--text`), `catalog plans`, `catalog` and its scenarios, `replay RUN`, `replay conflicts`, and `vectors` with its commands. When another holds it, the recipe says `wait for the bench lock` and waits. The showcase holds it for each of its runs. A child command of a holder, such as the native gate of a run of the showcase, takes the lock through the open file of its parent, which `ZOE_BENCH_LOCK_FD` names, so it does not wait for its parent. The tests, the reports, `gate`, `index`, `publish` and `--plan` take no lock.
 
 The bench project takes `python/zoedb` as an editable path source, as the uv workspace of the Python tests does. So the harness runs the Python code of the tree. uv builds the extension with maturin in the release profile, and the cache keys in `python/zoedb/pyproject.toml` tell uv to build it again when the Rust code changes.
 
@@ -337,7 +338,52 @@ just bench catch-up --rows 1000000                  # a leader with a large stat
 
 `live_seconds` is the time from the start of the process of the standby until the leader has it in sync, and `opened_seconds` the part until its store was open. The leader looks at its standby every 100 ms, so the times are not more exact than that.
 
-**Not built.** The time from a kill of the leader to the first commit on the new one.
+The time from the end of a leader to the first commit on the new one is the work of [the failover benchmark](#the-failover-benchmark).
+
+## The failover benchmark
+
+`just bench failover` measures how long a pair of servers serves nobody when its leader ends, and checks that no acknowledged commit is lost (ADR 0075, sections 6 and 8). It runs in the environment of `bench/shootout` (`shootout.failover`, `shootout.pair`).
+
+```sh
+just bench failover                                # 5 rounds of each end of a leader
+just bench failover --end kill --rounds 20         # one end only
+just bench failover --wait 60                      # a longer wait for the first commit of a client
+```
+
+**The clients.** Two clients know the addresses of both servers: the native client, and the stock `ZEO.ClientStorage` (`zeo`). Each one adds 1 to an object of its own, with a pause of 10 ms after each commit or failed try. That is a low load on small stores: the benchmark measures a change of the leader, not a throughput.
+
+**The ends of a leader.** Each one has a pair of its own, with the default options of `zoe serve`:
+
+| `--end` | What happens |
+| --- | --- |
+| `kill` | SIGKILL ends the process of the leader, and the kernel closes its connections |
+| `gone` | the host of the leader is gone: its connections stay open, and nothing answers any more. Linux only |
+| `switchover` | both servers are up, and the leader gives the lead away |
+
+**A round.** The pair is in sync, and each client commits. The harness ends the leader and runs `zoe admin promote` against the standby at once, with `--leader-is-stopped` except in a switchover. After a refusal `leader_answers`, `no_answer` or `busy`, it runs the command again after 0.1 s, as the guide tells a person. It waits until each client has a commit on the new leader, for `--wait` seconds (30) at most. Then the old leader starts again and follows. In a switchover, it follows by itself. The next round starts when the pair is in sync, with the roles changed.
+
+**The result.** For each end, `summary` holds the median, the lowest and the highest of the rounds, and `missing`, the rounds without that number. `rounds` holds each round:
+
+| Key | Tells |
+| --- | --- |
+| `promoted_seconds` | from the end of the leader to the reply of the promotion, repeats included. In a switchover, the end is the start of the command |
+| `refusals` | the code of each refusal of the promotion |
+| `first_commit_seconds` | from the end of the leader to the first commit on the new leader that a client got the reply of. In `clients`, the same for each client, or null when it had none in `--wait` seconds |
+| `gap_seconds` | the time that the client was without a commit: from its last one on the old leader to its first one on the new leader |
+| `returned_seconds` | from the start of the old leader until it is in sync again. In a switchover, from the reply of the promotion |
+| `stopped` | the reason of an old leader that does not follow and waits for a person, or null. The next round then starts with an empty store in its place |
+| `acknowledged`, `lost` | the commits that the clients got a reply for since the start of the pair, and the tids of those that the new leader does not hold |
+
+**A lost commit fails the command.** After each round, a new client reads each acknowledged commit from the new leader. When one is missing, the round is the last one, the result names the tids, the command names them on stderr, and it exits with 1. The times of that round mean nothing. The stores and the logs of both servers stay in the work directory, as after an error. A leader that acknowledged alone before its end loses commits by design, so this can also happen when the standby was away. The log of the old leader then has the line `the server acknowledges the commits alone`.
+
+**What the numbers cannot tell.**
+
+- **The person is missing.** The harness sends the promotion right after the end of the leader. So the numbers are the time that ZOE needs. The time until a person sees the loss, looks at the old server and runs the command comes on top, and it is the longest part.
+- **`gone` is a process that stops, and packets that stop.** SIGSTOP stops the leader, and it never goes on. That alone is no lost host: its kernel still answers the TCP keepalive and acknowledges bytes, so no client would leave it. So a relay stands in front of each port of such a pair and drops every packet that arrives, 0.2 s after SIGSTOP, with the socket option `IP_MINTTL`. The clients and the standby then get no answer, no close and no refusal, as from a host without power. The 0.2 s are in the numbers. What it does not show: a network that loses a part of the packets, a router that answers for the lost host, a host that comes back with its memory, and the start of a machine.
+- **`zeo` has no number in `gone`.** The stock client waits for the limits of the operating system, about 15 minutes on Linux ([the settings](../docs/guide/clients.md#the-settings-for-the-stock-client)). `--wait` ends the wait of the harness. The client goes on when the old leader is back.
+- **The clients wait between their tries.** Both clients try to connect about once a second. So the first commit comes up to 2 seconds after the promotion, also when the new leader is ready at once.
+- **A slow disk shows in each time.** The promotion, a commit and the return of the old leader wait for syncs, and both servers use one disk. When another program makes the disk stall for some seconds, one of these times grows by as much. So read the median, and repeat a run whose `high` is far from it.
+- Everything runs on one machine, with small stores. A real network adds its round trips, and a large store takes longer to open again: `returned_seconds` is a lower bound.
 
 ## The catalog fixture
 
