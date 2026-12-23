@@ -86,7 +86,7 @@ fn rows(store: &Store) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
 /// of the last commit, the one of the text.
 fn write_all(store: &Store, blob: Oid, n: u8) -> Tid {
     let oid = new_oid(store);
-    commit(store, oid, Tid::ZERO, &seeded_noise(2500, n.into()));
+    let first = commit(store, oid, Tid::ZERO, &seeded_noise(2500, n.into()));
     let serial = store.load(blob).map_or(Tid::ZERO, |(_, serial)| serial);
     let mut file = store.new_blob_file().unwrap();
     std::io::Write::write_all(&mut file, &[n; 100]).unwrap();
@@ -98,7 +98,7 @@ fn write_all(store: &Store, blob: Oid, n: u8) -> Tid {
     txn.kv_set(Flavour::Ephemeral, "session", &[n], b"value", hour)
         .unwrap();
     txn.outbox_put("jobs", &[n]).unwrap();
-    txn.keep(oid, None, "owner").unwrap();
+    txn.keep(oid, Some(first), "owner").unwrap();
     commit_txn(txn);
     set(store, 1, &format!("the text number {n}"))
 }
