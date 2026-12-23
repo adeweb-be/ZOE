@@ -28,16 +28,21 @@
 //! | is a standby that is not whole | follow, or a new copy |
 //! | has a term that the leader does not have, or has with another tid before it | stop: two servers led in one term |
 //! | led in the last term of the leader | stop: two servers led in one term |
+//! | ends at or before E, the leader goes on from there, and its last pack is after the one of the leader | a new copy |
 //! | ends at or before E, and the leader goes on from there | follow. A store that led first becomes a standby |
 //! | has the row `solo` | stop: clients saw its commits |
-//! | led, and its tables end at or before E | cut after E, then follow |
+//! | led, its tables end at or before E, and it packed no more than the leader | cut after E, then follow |
 //! | led, and ends after E | a new copy |
 //! | ends at or before E, and at or before the pack watermark of the leader | a new copy |
 //! | else | stop: the leader lost commits that the store holds |
 //!
-//! A store that led and packed after the last pack of the leader takes a new
-//! copy, never a cut: a later commit of the leader can mark a revision that
-//! this pack removed.
+//! A store that packed after the last pack of the leader takes a new copy in
+//! the place of a follow or of a cut, whatever its row `standby` says: an
+//! undo or a mark of the leader can name a revision that this pack removed.
+//! The leader can lead with a lower pack watermark than a store that comes
+//! back: the pack of the old leader did not end, or the one of the new
+//! leader did not start. A standby packs only after its leader did, so its
+//! watermark is never above the one of that leader.
 //!
 //! So a store loses commits in two cases only: the store led, and has no row
 //! `solo` that tells of a client that saw them, or the store is a part of a
@@ -118,9 +123,12 @@ pub(crate) fn next_step(own: &Standing, welcome: &Welcome) -> Step {
     let new = welcome.terms.strip_prefix(&own.terms[..]);
     // The last tid that the leader can share with this store.
     let end = new.map(|new| new.first().map_or(Tid::MAX, |term| term.before));
+    // A later commit of the leader can bring back or mark a revision that the
+    // pack of this store removed.
+    let packed_more = own.watermark > welcome.watermark;
     if own.standby == Some(Standby::Copying) {
         return match end {
-            Some(end) if goes_on && own.last <= end => Step::Follow,
+            Some(end) if goes_on && own.last <= end && !packed_more => Step::Follow,
             _ => Step::Copy,
         };
     }
@@ -133,13 +141,12 @@ pub(crate) fn next_step(own: &Standing, welcome: &Welcome) -> Step {
     if led && new.is_empty() {
         return stop("this store led in the term of the leader: two servers led in one term");
     }
-    // A later commit of the leader can mark a revision that the pack removed.
-    let packed_more = led && own.watermark > welcome.watermark;
     if goes_on && own.last <= end {
-        return match (led, packed_more) {
-            (false, _) => Step::Follow,
-            (true, false) => Step::Cut(own.last),
-            (true, true) => Step::Copy,
+        // The leader holds each commit of the store, so a copy loses none.
+        return match (packed_more, led) {
+            (true, _) => Step::Copy,
+            (false, false) => Step::Follow,
+            (false, true) => Step::Cut(own.last),
         };
     }
     if own.solo.is_some() {
@@ -350,6 +357,43 @@ mod tests {
         // The leader holds each commit of the store, so none is lost.
         assert_eq!(leader.step(&solo(packed(40))), Step::Copy);
         stops(leader.step(&solo(packed(60))), "acknowledged commits alone");
+    }
+
+    /// The old leader of a switchover has the row `standby` before it
+    /// follows. A crash inside a new copy leaves the row of a store that is
+    /// not whole on the old data.
+    #[test]
+    fn a_store_that_packed_more_never_follows_whatever_its_row_says() {
+        let leader = Leader::new();
+        for state in [None, Some(Standby::Complete), Some(Standby::Copying)] {
+            for own_terms in [terms(&[(1, 5)]), Leader::new().terms] {
+                let led = state.is_none() && own_terms.len() == 2;
+                let own = |watermark| Standing {
+                    terms: own_terms.clone(),
+                    standby: state,
+                    watermark: Tid(watermark),
+                    ..old(40)
+                };
+                let follows = match state {
+                    None => Step::Cut(Tid(40)),
+                    Some(_) => Step::Follow,
+                };
+                for (watermark, step) in [(10, follows.clone()), (20, follows), (30, Step::Copy)] {
+                    let own = own(watermark);
+                    if led {
+                        stops(leader.step(&own), "led in one term");
+                    } else {
+                        assert_eq!(leader.step(&own), step, "{own:?}");
+                    }
+                }
+            }
+        }
+        // A store that the leader lost commits of still stops.
+        let ahead = Standing {
+            watermark: Tid(30),
+            ..standby(95)
+        };
+        stops(leader.step(&ahead), "it lost commits");
     }
 
     #[test]
