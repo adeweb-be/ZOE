@@ -146,7 +146,11 @@ fn the_standby_is_a_prefix_of_its_leader_and_equal_once_the_faults_end() {
 fn a_seed_gives_the_same_trace_again() {
     let mut traces = Vec::new();
     for seed in simulated::seeds(TWICE).into_iter().take(TWICE as usize) {
-        let (first, second) = (run(seed), run(seed));
+        let kept = || {
+            println!("ZOE_SIM_SEED={seed}");
+            Pair::new(seed).keep_choices().run()
+        };
+        let (first, second) = (kept(), kept());
         let differ = first
             .trace
             .iter()
@@ -154,11 +158,19 @@ fn a_seed_gives_the_same_trace_again() {
             .position(|(first, second)| first != second);
         if let Some(at) = differ {
             panic!(
-                "ZOE_SIM_SEED={seed}: the line {at} is {:?}, then {:?}",
-                first.trace[at], second.trace[at]
+                "ZOE_SIM_SEED={seed}: the line {at} is {:?}, then {:?}\n{}",
+                first.trace[at],
+                second.trace[at],
+                first.difference(&second)
             );
         }
-        assert_eq!(first.trace.len(), second.trace.len(), "ZOE_SIM_SEED={seed}");
+        let lengths = [first.trace.len(), second.trace.len()];
+        assert_eq!(
+            lengths[0],
+            lengths[1],
+            "ZOE_SIM_SEED={seed}\n{}",
+            first.difference(&second)
+        );
         assert_eq!(first.events, second.events, "ZOE_SIM_SEED={seed}");
         traces.push(first.trace);
     }

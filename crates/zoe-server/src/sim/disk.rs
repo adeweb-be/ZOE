@@ -17,6 +17,7 @@
 //! what was synced, and of the rest only what a disk can keep.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -185,7 +186,7 @@ impl Waiter for SimWaiter {
 }
 
 /// A write to a cached file that waits for the next sync of the file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 enum Cached {
     Write { offset: u64, data: Vec<u8> },
     SetLen(u64),
@@ -199,6 +200,14 @@ struct Cache(Mutex<Vec<Cached>>);
 impl Cache {
     fn lock(&self) -> MutexGuard<'_, Vec<Cached>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Return the number of the cached writes, and their hash.
+    fn written(&self) -> (usize, u64) {
+        let cached = self.lock();
+        let mut hasher = DefaultHasher::new();
+        cached.hash(&mut hasher);
+        (cached.len(), hasher.finish())
     }
 
     /// Write the cached writes to `file` in order, then sync `file`.
@@ -339,6 +348,7 @@ pub(crate) struct SimVfs {
 /// A file of the disk of the server.
 #[derive(Debug)]
 pub(crate) struct SimFile {
+    name: String,
     inner: MemFile,
     /// The cache of the file, for the database file and the files of the
     /// write-ahead log. Other files have none.
@@ -430,6 +440,7 @@ impl StorageBackend for SimFile {
             return self.inner.sync_data();
         };
         if world::thread_generation().is_some() {
+            world::note_sync(&self.name, || cache.written());
             let grows = matches!(cache.lock().last(), Some(Cached::SetLen(_)));
             match world::give_back(Why::Sync { grows }) {
                 Resume::Go => {}
@@ -465,6 +476,7 @@ impl SimVfs {
 
     fn file(&self, name: &str, inner: MemFile) -> SimFile {
         SimFile {
+            name: name.to_owned(),
             inner,
             cache: cached(name).then(|| self.caches.of(name)),
         }
