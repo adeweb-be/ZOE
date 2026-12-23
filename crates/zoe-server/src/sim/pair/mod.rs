@@ -1479,9 +1479,10 @@ impl Driver {
                         return;
                     }
                 }
-                // With an election, a server that follows looks at its own
-                // store each second, on a thread. That says nothing.
-                Err(_) if self.elects && self.calls() && now - start <= SETTLE => {}
+                // A standby takes the `beat` of each second on a thread, and
+                // with an election it looks at its own store there too. Such
+                // a call says nothing. A call that does not end fails the run.
+                Err(_) if self.calls() && now - start <= SETTLE => {}
                 Err(reason) => {
                     since = None;
                     if now - start > SETTLE {
