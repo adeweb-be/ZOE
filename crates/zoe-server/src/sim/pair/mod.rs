@@ -1,25 +1,35 @@
-//! A pair of servers in the simulator: a leader and its standby (ADR 0075).
+//! A pair of servers in the simulator: a leader and its standby, which
+//! change their roles (ADR 0075).
 //!
 //! Each server has its own disk and its own clock. The two servers and the
 //! clients share one network. The servers run the production code: the
-//! sessions of the ZEO port, `replication::serve` for the leader, and
-//! `replication::Standby`. The clients run `zoe-client`.
+//! sessions of the ZEO port, and `replication::Role`, which asks the peer,
+//! follows it or leads (`node`). The clients run `zoe-client`. A person
+//! promotes a server (`person`).
 //!
-//! A run has rounds. In a round, the clients commit, and the steps of the
-//! seed (`plan`) stop servers, cut the link, make things slow, move clocks
-//! and pack. Then everything gets normal again, and the run waits until the
-//! pair is even: the standby is whole and live, and both stores have the
-//! same last tid. A pair that does not get there within `SETTLE` fails the
-//! run. Then the run compares both stores, row by row.
+//! A run has two rounds. In each one, the clients commit, and the steps of
+//! the seed (`plan`) stop servers, cut the link, make things slow, move
+//! clocks and pack. In the second round, they also change the leader. Then
+//! everything gets normal again, and the run waits until the pair is even:
+//! one server leads, the other one is whole and live, no store has the row
+//! `solo`, and both have the same last tid. A pair that does not get there
+//! within `SETTLE` fails the run. Then the run compares both stores, row by
+//! row.
 //!
 //! At each stop, and at the end of each round, the run reads what the disk
 //! of a server holds (`oracle::Snapshot`). At its end, it checks each of
 //! these against the commits that the clients saw.
 //!
+//! **The people.** When no server leads for `NOBODY`, a person promotes one,
+//! or two people promote both. A server that stops with a word keeps its
+//! commits. The person then moves its directory away, once nothing disturbs
+//! the pair, and the run checks that this directory holds the commits that
+//! the other server lacks. A server may stop so only after a person said
+//! that it is stopped.
+//!
 //! **What comes next.** A new event is a `plan::Step`, and `Driver::perform`
-//! runs it. A new role of a process is a branch of `node::Process::run`. A
-//! rule on what a store may hold is a check of `oracle`. The clients already
-//! look for the server that serves them.
+//! runs it. A rule on what a store may hold is a check of `oracle`, and a
+//! rule on the leaders is one of `opens`.
 //!
 //! **Turns.** The core holds mutexes of the system while it waits for a sync
 //! or for the fold, so the threads of each process take turns
@@ -33,6 +43,7 @@
 mod client;
 mod node;
 mod oracle;
+mod person;
 mod plan;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -47,23 +58,25 @@ use super::Faults;
 use super::common::{ADDR, OIDS};
 use super::disk::{Caches, START, SimVfs, StillClock};
 use super::executor::{Executor, Picked, Turns};
-use super::net::{self, LINK};
+use super::net;
 use super::rng::Rng;
-use super::world::{self, Owner, Resume, Shared, Task, Timer, Wait, Why};
-use crate::protocol::Storages;
-use crate::replication::Leader;
+use super::server::Closing;
+use super::world::{Owner, Resume, Shared, State, Task, Timer, Wait, Why};
+use crate::protocol::{Storages, metrics::Exported};
+use crate::replication::{Port, Promotions, Shown};
 use client::{Actor, Consumer, MOST_TRIES, OWN, Writer};
-use node::Process;
-use oracle::{History, Seen, Snapshot};
-use plan::{Moment, Planned, Settings, Stage, Step};
+use node::Server;
+use oracle::{History, Leads, Seen, Snapshot};
+use person::Person;
+use plan::{Moment, People, Planned, Settings, Stage, Step, Who};
 
 /// The servers of a pair.
 const NODES: usize = 2;
 
-/// The server whose store has transactions at the start: it leads.
+/// The server whose store has transactions at the start: it leads first.
 const FIRST: usize = 0;
 
-/// The server whose store is empty at the start: it follows.
+/// The server whose store is empty at the start: it follows first.
 const SECOND: usize = 1;
 
 /// The rounds of a run, the writers of a round and their transactions.
@@ -95,6 +108,14 @@ const QUIET: Duration = Duration::from_secs(80);
 /// two tries.
 const SETTLE: Duration = Duration::from_secs(600);
 
+/// The time without a leader after which a person promotes a server that
+/// runs. It is longer than each wait of a server that finds its role alone.
+const NOBODY: Duration = Duration::from_secs(20);
+
+/// The time after which a person believes that a server that stopped with a
+/// word stays so.
+const STOPPED: Duration = Duration::from_secs(15);
+
 /// The longest simulated time of a run.
 const MOST_TIME: Duration = Duration::from_secs(7_200);
 
@@ -107,29 +128,55 @@ pub(crate) fn name(node: usize) -> String {
 }
 
 /// What a server process does.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Role {
-    /// It opens its store.
-    #[default]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Does {
+    /// It reads its store, and asks its peer.
     Starts,
-    Leads,
+    /// It waits for its peer or for a person.
+    Waits,
+    /// Its store cannot follow the peer without a person.
+    Stopped,
     Follows,
+    Leads,
 }
 
-/// The ports of a server that leads.
+/// The ZEO port of a server that leads.
 struct Ports {
-    /// The ZEO port.
     storages: Arc<Storages>,
-    /// The replication port.
-    leader: Arc<Leader>,
+    closing: Closing,
+}
+
+/// The lead of a server, from the start of its clients to their stop.
+struct Lead {
+    term: u64,
+    /// The ZEO port, once it is open.
+    ports: Option<Ports>,
+    /// The state of the storage. It holds no store.
+    exported: Exported,
+    /// The newest commit of the lead that a client saw acknowledged.
+    acked: u64,
 }
 
 /// A server of the pair.
 struct Node {
     /// The process that runs, or `None` while the server is down.
     generation: Option<u32>,
-    role: Role,
-    ports: Option<Ports>,
+    /// The replication port of the process, and the way to promote it.
+    port: Option<Arc<Port>>,
+    promotions: Option<Promotions>,
+    lead: Option<Lead>,
+    /// What the process shows to a person while it does not lead, and the
+    /// time from which it does.
+    shown: Option<(Shown, Duration)>,
+    /// A person promotes the server with the word that its leader is
+    /// stopped. The next higher term of the server takes it.
+    word: bool,
+    /// The other server leads by such a word about this one.
+    told: bool,
+    /// The disk had the row `solo` at the last stop of the process.
+    alone: bool,
+    /// The last term that the server followed or led.
+    followed: u64,
     /// The open store of the process.
     store: Weak<Store>,
     /// The time by which its wall clock is wrong, in milliseconds.
@@ -141,7 +188,7 @@ struct Node {
     was_whole: bool,
     /// A new copy took the place of the store and is not whole yet.
     renewed: bool,
-    /// Why the server does not run.
+    /// Why the run cannot go on with the server.
     halted: Option<String>,
 }
 
@@ -149,8 +196,14 @@ impl Default for Node {
     fn default() -> Self {
         Self {
             generation: None,
-            role: Role::Starts,
-            ports: None,
+            port: None,
+            promotions: None,
+            lead: None,
+            shown: None,
+            word: false,
+            told: false,
+            alone: false,
+            followed: 0,
             store: Weak::new(),
             clock_off: 0,
             sync: SYNC,
@@ -161,11 +214,47 @@ impl Default for Node {
     }
 }
 
+impl Node {
+    fn does(&self) -> Does {
+        match &self.shown {
+            _ if self.lead.is_some() => Does::Leads,
+            None => Does::Starts,
+            Some((Shown::Standby, _)) => Does::Follows,
+            Some((Shown::Waiting(_), _)) => Does::Waits,
+            Some((Shown::Stopped(_), _)) => Does::Stopped,
+        }
+    }
+
+    /// Tell if the server serves clients. A leader that gives its place away
+    /// keeps its port for a moment, and refuses each call.
+    fn serves(&self) -> bool {
+        let lead = self.lead.as_ref();
+        lead.is_some_and(|lead| lead.ports.is_some() && lead.exported.maintenance.serves())
+    }
+
+    /// Return why the server cannot follow its peer without a person, and
+    /// the time from which it says so. Two servers with one term both wait
+    /// for a person.
+    fn stopped(&self) -> Option<(&str, Duration)> {
+        match self.shown.as_ref().filter(|_| self.lead.is_none())? {
+            (Shown::Stopped(reason), since) => Some((reason, *since)),
+            (Shown::Waiting(reason), since) if reason.contains("in the same term") => {
+                Some((reason, *since))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The part of the state of a run that a pair needs. A run without a pair
 /// has no nodes.
 #[derive(Default)]
 pub(crate) struct World {
     nodes: Vec<Node>,
+    /// The server that served clients last.
+    leader: usize,
+    /// The server and the term that each client connected to last.
+    served: BTreeMap<usize, Leads>,
     /// The server of each generation, from the generation 1 on.
     processes: Vec<usize>,
     /// The longest one-way delay of the link, when it is slow.
@@ -175,9 +264,11 @@ pub(crate) struct World {
     seen: Seen,
     /// The tries of the transactions so far.
     tries: u64,
-    /// The writers that run, and the clients that run.
+    /// The writers that run, and the clients that run. A person is a client.
     writing: usize,
     running: usize,
+    /// The people who promote a server.
+    persons: usize,
     /// The clients that pack.
     packers: BTreeSet<usize>,
     /// The last pack of the leader stopped before its end.
@@ -200,20 +291,29 @@ impl World {
         self.processes.get(index).copied()
     }
 
-    /// Return the process of the server `node` and its ZEO port, when it
-    /// serves clients.
-    pub(crate) fn zeo_port(&self, node: usize) -> Option<(u32, Arc<Storages>)> {
-        let node = &self.nodes[node];
-        let ports = node.ports.as_ref()?;
-        Some((node.generation?, Arc::clone(&ports.storages)))
+    /// Connect `client` to the ZEO port of the server `node`, when it is
+    /// open. Return the process, the port and its close.
+    pub(crate) fn zeo_port(
+        &mut self,
+        client: usize,
+        node: usize,
+    ) -> Option<(u32, Arc<Storages>, Closing)> {
+        let server = &self.nodes[node];
+        let lead = server.lead.as_ref()?;
+        let ports = lead.ports.as_ref()?;
+        self.served.insert(client, (node, lead.term));
+        Some((
+            server.generation?,
+            Arc::clone(&ports.storages),
+            ports.closing.clone(),
+        ))
     }
 
     /// Return the process of the server `node` and its replication port,
-    /// when it serves streams.
-    pub(crate) fn replication_port(&self, node: usize) -> Option<(u32, Arc<Leader>)> {
-        let node = &self.nodes[node];
-        let ports = node.ports.as_ref()?;
-        Some((node.generation?, Arc::clone(&ports.leader)))
+    /// which is open while the process runs.
+    pub(crate) fn replication_port(&self, node: usize) -> Option<(u32, Arc<Port>)> {
+        let server = &self.nodes[node];
+        Some((server.generation?, Arc::clone(server.port.as_ref()?)))
     }
 
     /// Return the right wall-clock time at `now`, since the epoch.
@@ -236,6 +336,83 @@ impl World {
     fn count(&mut self, what: &str) {
         *self.events.entry(what.to_owned()).or_default() += 1;
     }
+
+    /// Return the last term in which a server served clients.
+    fn last_term(&self) -> u64 {
+        self.seen.terms.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// Return the server that is `who` now.
+    fn who(&self, who: Who) -> usize {
+        match who {
+            Who::Leader => self.leader,
+            Who::Standby => (self.leader + 1) % NODES,
+        }
+    }
+
+    /// Note that a client saw the server and the term of `by` acknowledge
+    /// the commit `label` with `tid`.
+    fn acknowledge(&mut self, label: &str, tid: u64, by: Leads) {
+        self.seen.acknowledge(label, tid, by);
+        let (node, term) = by;
+        let lead = self.nodes[node].lead.as_mut();
+        if let Some(lead) = lead.filter(|lead| lead.term == term) {
+            lead.acked = lead.acked.max(tid);
+        }
+    }
+}
+
+/// Open the ZEO port `ports` of the server `node`, which leads.
+///
+/// At no moment do two servers serve clients. A server that a person
+/// promoted without its leader can lack the commits that this leader
+/// acknowledged alone. So the clients forget what they saw then.
+fn opens(state: &mut State, node: usize, ports: Ports) {
+    let now = state.now;
+    let other = (node + 1) % NODES;
+    let pair = &mut state.pair;
+    let last = pair.last_term();
+    let Some(lead) = &mut pair.nodes[node].lead else {
+        return;
+    };
+    let term = lead.term;
+    lead.ports = Some(ports);
+    pair.leader = node;
+    let server = &mut pair.nodes[node];
+    server.followed = server.followed.max(term);
+    let word = term > last && std::mem::take(&mut server.word);
+    let mut faults = Vec::new();
+    if pair.nodes[other].serves() {
+        faults.push(format!(
+            "at {} ms, {} serves clients in the term {term} while {} serves them too",
+            now.as_millis(),
+            name(node),
+            name(other)
+        ));
+    }
+    if term < last {
+        faults.push(format!(
+            "at {} ms, {} serves clients in the term {term}, after the term {last}",
+            now.as_millis(),
+            name(node)
+        ));
+    }
+    pair.seen.leads((node, term));
+    if word {
+        pair.nodes[other].told = true;
+        if pair.nodes[other].alone {
+            pair.seen.give_up(other, term);
+            state.known.clear();
+        }
+    }
+    state.trace(format!(
+        "{} opens its ZEO port in the term {term}",
+        name(node)
+    ));
+    for fault in faults {
+        state.trace(format!("fault: {fault}"));
+        state.pair.seen.faults.push(fault);
+    }
 }
 
 /// What a run of a pair gives.
@@ -243,12 +420,12 @@ impl World {
 pub struct PairReport {
     /// Each break of a rule, as text: an acknowledged commit that is lost, a
     /// store that is no prefix of the leader or that does not hold what its
-    /// transactions wrote, two stores that differ at the end of a round, a
-    /// client that reads an older state than one that a client saw, and a
-    /// finding of `zoe verify`.
+    /// transactions wrote, two servers that lead at once or in one term, two
+    /// stores that differ at the end of a round, a client that reads an older
+    /// state than one that a client saw, and a finding of `zoe verify`.
     pub faults: Vec<String>,
     /// How often each kind of event came: the steps of the plan, the stage
-    /// of a server at its stop, the packs, and the new copies.
+    /// of a server at its stop, the packs, the new copies and the promotions.
     pub events: BTreeMap<String, usize>,
     /// The commits that a client saw acknowledged.
     pub acknowledged: usize,
@@ -318,12 +495,39 @@ impl Disk {
     }
 }
 
-/// A stop that waits for its moment.
+/// What waits for its moment on a server.
 struct Armed {
     node: usize,
-    power: bool,
     at: Moment,
-    down: Duration,
+    what: What,
+}
+
+enum What {
+    /// Stop the server.
+    Stop {
+        power: bool,
+        down: Duration,
+        people: Option<People>,
+    },
+    /// Cut the link, or only the connections that the server `from` opens.
+    Cut {
+        length: Duration,
+        silent: bool,
+        from: Option<usize>,
+    },
+}
+
+/// Cut the link between the servers, or only the connections that the
+/// server `from` opens.
+fn cut(state: &mut State, length: Duration, silent: bool, from: Option<usize>) {
+    for node in (0..NODES).filter(|&node| from.is_none_or(|from| from == node)) {
+        net::cut(state, net::link(node), length, silent);
+    }
+    state.pair.count(match (from, silent) {
+        (Some(_), _) => "a cut in one direction",
+        (None, true) => "a silent cut",
+        (None, false) => "a cut",
+    });
 }
 
 /// The driver of a run.
@@ -341,6 +545,10 @@ struct Driver {
     before: usize,
     /// The last known stage of each server.
     stages: [Option<Stage>; NODES],
+    /// The time from which both servers run and none leads.
+    nobody: Option<Duration>,
+    /// The server that the next lone person promotes when none leads.
+    turn: usize,
     /// The clients so far.
     clients: usize,
     steps: u64,
@@ -379,6 +587,8 @@ impl Driver {
             armed: Vec::new(),
             before: 0,
             stages: [None; NODES],
+            nobody: None,
+            turn: SECOND,
             clients: 0,
             steps: 0,
             snapshots: Vec::new(),
@@ -408,7 +618,8 @@ impl Driver {
     /// Put the root and some old records into the store of the first server.
     fn fill(&self) {
         let disk = self.disks[FIRST].files.clone();
-        let identity = Identity::from_bytes([FIRST as u8 + 1; 16]);
+        // No process of the run has this number.
+        let identity = Identity::from_bytes([u8::MAX; 16]);
         let (clock, options) = (StillClock(START), self.settings.options());
         let store =
             zoe_core::testing::with_identity(identity, || Store::open_full(disk, clock, options));
@@ -438,20 +649,17 @@ impl Driver {
         state.pair.processes.push(node);
         let generation = u32::try_from(state.pair.processes.len()).expect("few processes");
         state.live.insert(generation);
-        let server = &mut state.pair.nodes[node];
-        server.generation = Some(generation);
-        server.role = Role::Starts;
+        state.pair.nodes[node].generation = Some(generation);
         state.trace(format!("{} starts", name(node)));
         drop(state);
-        let process = Process {
+        let server = Server {
             shared: Arc::clone(&self.shared),
             node,
             generation,
             vfs: self.disks[node].vfs(),
             settings: Arc::clone(&self.settings),
         };
-        let work = Box::new(move || process.run());
-        world::spawn_thread(&self.shared, generation, None, None, work);
+        server.start();
         self.executor.adopt();
     }
 
@@ -479,9 +687,11 @@ impl Driver {
         }
         state.live.remove(&generation);
         let server = &mut state.pair.nodes[node];
-        let leads = server.role == Role::Leads;
-        server.store = Weak::new();
-        let ports = server.ports.take();
+        let store = std::mem::take(&mut server.store);
+        let lead = server.lead.take();
+        let acked = lead.as_ref().map_or(0, |lead| lead.acked);
+        let process = (server.port.take(), server.promotions.take(), lead);
+        server.shown = None;
         // The system of a killed process closes its connections. A host
         // without power tells nothing: a peer finds out later.
         let silence = match down {
@@ -499,9 +709,15 @@ impl Driver {
             state.after(down, Timer::Start { node });
         }
         drop(state);
-        self.executor.end(generation, Box::new(ports));
+        // A commit that waits for its confirmation holds the fold back, and
+        // the end of the process waits for the fold. The disk has its image
+        // already, so this changes nothing that the run reads.
+        if let Some(store) = store.upgrade() {
+            store.confirm(Tid::MAX);
+        }
+        self.executor.end(generation, Box::new(process));
         self.disks[node] = Disk::new(image);
-        self.read(node, leads, "after a stop");
+        self.read(node, acked);
     }
 
     /// Start the clients of a round.
@@ -521,6 +737,7 @@ impl Driver {
         }
         let consumer = Consumer {
             actor: self.actor(),
+            at: None,
         };
         self.spawn(consumer.actor.id, Box::pin(consumer.run()));
         self.executor.adopt();
@@ -552,6 +769,74 @@ impl Driver {
         self.executor.adopt();
     }
 
+    /// Start a person who promotes the server `node`.
+    fn person(&mut self, node: usize) {
+        self.clients += 1;
+        let person = Person {
+            shared: Arc::clone(&self.shared),
+            rng: self.rng.fork(),
+            node,
+        };
+        self.shared.lock().pair.persons += 1;
+        self.spawn(self.clients, Box::pin(person.run()));
+        self.executor.adopt();
+    }
+
+    /// Note which term the standby follows. When no server leads for
+    /// `NOBODY`, let a person promote one of them, or two people both at the
+    /// same moment.
+    fn tend(&mut self) {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        let now = state.now;
+        for node in 0..NODES {
+            let peer = &state.pair.nodes[(node + 1) % NODES];
+            let Some(lead) = &peer.lead else { continue };
+            let (term, leader) = (lead.term, peer.generation);
+            let server = &mut state.pair.nodes[node];
+            let known = server.followed >= term && !server.told && !server.word;
+            if known || server.generation.is_none() {
+                continue;
+            }
+            // The first confirmation comes after the write of the terms.
+            let confirms = state.conns.values().any(|conn| {
+                Some(conn.generation) == leader
+                    && conn.dialer == server.generation
+                    && conn.frames_to_server() > 1
+            });
+            if confirms {
+                server.followed = term;
+                (server.told, server.word) = (false, false);
+            }
+        }
+        let nodes = &state.pair.nodes;
+        let leads = nodes.iter().any(|server| server.lead.is_some());
+        let down = nodes.iter().any(|server| server.generation.is_none());
+        if leads || down || state.pair.persons > 0 {
+            self.nobody = None;
+            return;
+        }
+        if now.saturating_sub(*self.nobody.get_or_insert(now)) < NOBODY {
+            return;
+        }
+        self.nobody = None;
+        let both = self.rng.chance(0.5);
+        for node in 0..NODES {
+            if both || node == self.turn {
+                state.at(now, Timer::Promote { node });
+            }
+        }
+        if !both {
+            self.turn = (self.turn + 1) % NODES;
+        }
+        state.trace("no server leads");
+        state.pair.count(if both {
+            "no leader, and two people"
+        } else {
+            "no leader, and one person"
+        });
+    }
+
     /// Run one step: the timers and the events that are due, then one task
     /// or one thread. When none can run, move the clock.
     fn drive(&mut self) {
@@ -565,6 +850,7 @@ impl Driver {
             self.fire(timer);
         }
         self.follow_plan();
+        self.tend();
         match self.executor.pick() {
             Some(Picked::Task(id)) => self.executor.poll(id),
             Some(Picked::Thread(id)) => self.run_thread(id),
@@ -587,6 +873,7 @@ impl Driver {
         match fired {
             Ok(wakers) => wakers.into_iter().for_each(|waker| waker.wake()),
             Err(Timer::Start { node }) => self.start(node),
+            Err(Timer::Promote { node }) => self.person(node),
             Err(_) => unreachable!("the timer of a run without a pair"),
         }
     }
@@ -617,8 +904,8 @@ impl Driver {
         }
     }
 
-    /// Perform the steps of the plan that are due, and the stops whose
-    /// moment came.
+    /// Perform the steps of the plan that are due, and what waited for a
+    /// moment that came.
     fn follow_plan(&mut self) {
         let acked = self.shared.lock().pair.seen.acked.len() - self.before;
         while let Some(planned) = self.plan.pop_front_if(|planned| planned.after <= acked) {
@@ -641,10 +928,40 @@ impl Driver {
                 armed.at.steps = armed.at.steps.saturating_sub(1);
                 due
             });
-            if let Some(due) = due {
-                let armed = self.armed.remove(due);
-                self.stop(armed.node, armed.power, Some(armed.down));
+            let Some(due) = due else { continue };
+            match self.armed.remove(due).what {
+                What::Stop {
+                    power,
+                    down,
+                    people,
+                } => {
+                    self.stop(node, power, Some(down));
+                    if let Some(people) = people {
+                        self.react(node, down, people);
+                    }
+                }
+                What::Cut {
+                    length,
+                    silent,
+                    from,
+                } => cut(&mut self.shared.lock(), length, silent, from),
             }
+        }
+    }
+
+    /// Let `people` act on the stop of the server `node`, which starts again
+    /// after `down`.
+    fn react(&self, node: usize, down: Duration, people: People) {
+        let mut state = self.shared.lock();
+        for node in 0..NODES {
+            state.partitions.remove(&net::link(node));
+        }
+        let other = (node + 1) % NODES;
+        state.after(people.after, Timer::Promote { node: other });
+        if people.both {
+            // The start of the server has the same time, and comes first.
+            state.after(down, Timer::Promote { node });
+            state.pair.count("a command to each server");
         }
     }
 
@@ -654,27 +971,46 @@ impl Driver {
         state.trace(format!("step {step:?}"));
         match step {
             Step::Stop {
-                node,
+                who,
                 power,
                 at,
                 down,
+                people,
             } => self.armed.push(Armed {
-                node,
-                power,
+                node: state.pair.who(who),
                 at,
-                down,
+                what: What::Stop {
+                    power,
+                    down,
+                    people,
+                },
             }),
-            Step::Cut { length, silent } => {
-                net::cut(&mut state, LINK, length, silent);
-                state
-                    .pair
-                    .count(if silent { "a silent cut" } else { "a cut" });
+            Step::Cut {
+                length,
+                silent,
+                from,
+                at,
+            } => {
+                let from = from.map(|who| state.pair.who(who));
+                match at {
+                    None => cut(&mut state, length, silent, from),
+                    Some(at) => self.armed.push(Armed {
+                        node: state.pair.who(Who::Leader),
+                        at,
+                        what: What::Cut {
+                            length,
+                            silent,
+                            from,
+                        },
+                    }),
+                }
             }
             Step::SlowLink { delay } => {
                 state.pair.link_delay = Some(delay);
                 state.pair.count("a slow link");
             }
-            Step::SlowDisk { node, sync } => {
+            Step::SlowDisk { who, sync } => {
+                let node = state.pair.who(who);
                 state.pair.nodes[node].sync = sync;
                 state.pair.count("a slow disk");
             }
@@ -686,6 +1022,18 @@ impl Driver {
                 drop(state);
                 self.pack(back);
             }
+            Step::Promote { who, commands } => {
+                let one = who.map(|who| state.pair.who(who));
+                let now = state.now;
+                for node in (0..NODES).filter(|&node| one.is_none_or(|one| one == node)) {
+                    for _ in 0..commands {
+                        state.at(now, Timer::Promote { node });
+                    }
+                }
+                if one.is_none() || commands > 1 {
+                    state.pair.count("two commands at once");
+                }
+            }
         }
     }
 
@@ -696,7 +1044,9 @@ impl Driver {
         self.armed.clear();
         let mut state = self.shared.lock();
         state.trace("the round is over: nothing disturbs the pair");
-        state.partitions.remove(&LINK);
+        for node in 0..NODES {
+            state.partitions.remove(&net::link(node));
+        }
         state.faults.loss = 0.0;
         state.pair.link_delay = None;
         for node in &mut state.pair.nodes {
@@ -706,7 +1056,8 @@ impl Driver {
     }
 
     /// Run until the pair is even. A pack that stopped before its end runs
-    /// again.
+    /// again, and a server that stopped with a word starts again with an
+    /// empty directory.
     fn settle(&mut self) {
         let start = self.shared.now();
         let quiet = start + self.rng.between(Duration::ZERO, QUIET);
@@ -723,6 +1074,7 @@ impl Driver {
             if packs {
                 self.pack(None);
             }
+            self.moves_away();
             match self.even() {
                 Ok(()) => {
                     let since = *since.get_or_insert(now);
@@ -740,8 +1092,59 @@ impl Driver {
         }
     }
 
+    /// Let a person move away the directory of a server that stopped with a
+    /// word, once the other server serves the clients. The run keeps what
+    /// the directory holds.
+    fn moves_away(&mut self) {
+        let mut found = None;
+        {
+            let state = self.shared.lock();
+            for node in 0..NODES {
+                let stopped = state.pair.nodes[node].stopped();
+                let Some((reason, since)) = stopped else {
+                    continue;
+                };
+                let other = &state.pair.nodes[(node + 1) % NODES];
+                if state.now.saturating_sub(since) >= STOPPED && other.serves() {
+                    let told = state.pair.nodes[node].told;
+                    found = Some((node, reason.to_owned(), told));
+                }
+            }
+        }
+        let Some((node, reason, told)) = found else {
+            return;
+        };
+        let name = name(node);
+        if !told {
+            self.fail(&format!(
+                "{name} stopped, and no person said that it is stopped: {reason}"
+            ));
+        }
+        self.stop(node, false, None);
+        self.disks[node] = Disk::new(MemVfs::new());
+        let mut state = self.shared.lock();
+        if let Some(snapshot) = self.snapshots.last() {
+            state.pair.seen.keeps(&snapshot.rows);
+        }
+        state.trace(format!("a person moves the directory of {name} away"));
+        state.pair.count("a directory that a person moved away");
+        let server = &mut state.pair.nodes[node];
+        (server.was_whole, server.renewed) = (false, false);
+        (server.told, server.followed) = (false, 0);
+        state.after(Duration::from_secs(1), Timer::Start { node });
+    }
+
     /// Tell if the pair is even, or why it is not.
     fn even(&mut self) -> Result<(), String> {
+        let leader = {
+            let state = self.shared.lock();
+            if state.pair.running > 0 {
+                return Err("a client runs".to_owned());
+            }
+            let nodes = &state.pair.nodes;
+            let leader = nodes.iter().position(Node::serves);
+            leader.ok_or("no server serves clients")?
+        };
         let mut last = Vec::new();
         for node in 0..NODES {
             let stage = self.stage(node);
@@ -749,9 +1152,10 @@ impl Driver {
             let server = &state.pair.nodes[node];
             let generation = server.generation;
             let generation = generation.ok_or_else(|| format!("{} is down", name(node)))?;
-            let wanted = match server.role {
-                Role::Leads => Stage::Leads,
-                Role::Starts | Role::Follows => Stage::Live,
+            let wanted = if node == leader {
+                Stage::Leads
+            } else {
+                Stage::Live
             };
             if stage != Some(wanted) {
                 return Err(format!("{} is in the stage {stage:?}", name(node)));
@@ -767,11 +1171,11 @@ impl Driver {
             }
             let store = store.upgrade();
             let store = store.ok_or_else(|| format!("{} has no open store", name(node)))?;
+            if store.solo().is_some() {
+                return Err(format!("{} has the row solo", name(node)));
+            }
             let watermark = store.pack_watermark().map_err(|error| error.to_string())?;
             last.push((store.last_transaction(), watermark));
-        }
-        if self.shared.lock().pair.running > 0 {
-            return Err("a client runs".to_owned());
         }
         if last[FIRST] == last[SECOND] {
             Ok(())
@@ -781,15 +1185,27 @@ impl Driver {
     }
 
     /// Return the stage of the server `node`, or `None` while it is down or
-    /// opens its store. While a thread can hold a mutex of the store, the
-    /// stage is the last known one.
+    /// reads its store at its start. While a thread can hold a mutex of the
+    /// store, the stage is the last known one.
     fn stage(&mut self, node: usize) -> Option<Stage> {
         let state = self.shared.lock();
         let server = &state.pair.nodes[node];
         let generation = server.generation?;
-        let role = server.role;
-        if role == Role::Starts {
-            return None;
+        let does = server.does();
+        let gives = server
+            .lead
+            .as_ref()
+            .is_some_and(|lead| !lead.exported.maintenance.serves());
+        let known = match does {
+            Does::Starts => return None,
+            Does::Waits => Some(Stage::Waits),
+            Does::Stopped => Some(Stage::Stopped),
+            Does::Leads if gives => Some(Stage::Gives),
+            Does::Leads | Does::Follows => None,
+        };
+        if known.is_some() {
+            self.stages[node] = known;
+            return known;
         }
         let packs = state.threads.values().any(|thread| {
             // A finite wait in the core is the pause of a pack. A vote that
@@ -799,8 +1215,8 @@ impl Driver {
                 Wait::Parked { waiter, deadline }
                     if waiter != thread.own && deadline != Duration::MAX
             );
-            let packer = match role {
-                Role::Leads => thread
+            let packer = match does {
+                Does::Leads => thread
                     .client
                     .is_some_and(|c| state.pair.packers.contains(&c)),
                 _ => true,
@@ -817,9 +1233,12 @@ impl Driver {
             let standby = store.as_ref().and_then(|store| store.standby());
             let mut state = self.shared.lock();
             let server = &mut state.pair.nodes[node];
-            let stage = match (role, standby) {
+            let stage = match (does, standby) {
                 _ if packs => Stage::Packs,
-                (Role::Leads, _) => Stage::Leads,
+                (Does::Leads, _) => {
+                    server.was_whole = true;
+                    Stage::Leads
+                }
                 (_, Some(Standby::Complete)) => {
                     (server.was_whole, server.renewed) = (true, false);
                     if live { Stage::Live } else { Stage::Away }
@@ -858,17 +1277,18 @@ impl Driver {
         }
     }
 
-    /// Read what the disk of the server `node` holds, for the checks at the
-    /// end of the run.
-    fn read(&mut self, node: usize, leads: bool, when: &str) {
+    /// Read what the disk of the server `node` holds after a stop, for the
+    /// checks at the end of the run. A client saw the server acknowledge the
+    /// commit `acked`, unless it is 0.
+    fn read(&mut self, node: usize, acked: u64) {
         let (store, _) = self.open(node, &self.disks[node].files);
-        let (at, acked) = {
-            let state = self.shared.lock();
-            (state.now.as_millis(), state.pair.seen.newest)
-        };
-        let name = format!("{} at {at} ms, {when}", name(node));
-        match Snapshot::read(name.clone(), &store, if leads { acked } else { 0 }) {
-            Ok(snapshot) => self.snapshots.push(snapshot),
+        let at = self.shared.now().as_millis();
+        let name = format!("{} at {at} ms, after a stop", name(node));
+        match Snapshot::read(name.clone(), &store, acked) {
+            Ok(snapshot) => {
+                self.shared.lock().pair.nodes[node].alone = snapshot.alone;
+                self.snapshots.push(snapshot);
+            }
             Err(error) => self
                 .faults
                 .push(format!("{name}: the store does not read: {error}")),
@@ -877,16 +1297,19 @@ impl Driver {
 
     /// Compare the two stores at the end of the round `round`.
     fn compare(&mut self, round: usize) {
-        let newest = self.shared.lock().pair.seen.newest;
+        let (newest, leader) = {
+            let state = self.shared.lock();
+            (state.pair.seen.newest, state.pair.leader)
+        };
         let mut stores = Vec::new();
-        for node in 0..NODES {
+        for node in [leader, (leader + 1) % NODES] {
             let image = self.disks[node].image(false, &mut self.rng);
             let (store, files) = self.open(node, &image);
             let name = format!("{} at the end of the round {round}", name(node));
             // Both stores hold each acknowledged commit now.
             match Snapshot::read(name.clone(), &store, newest) {
                 Ok(snapshot) => {
-                    if node == FIRST {
+                    if node == leader {
                         self.history.clone_from(&snapshot.rows);
                     }
                     self.snapshots.push(snapshot);
@@ -900,7 +1323,7 @@ impl Driver {
             self.faults.extend(found);
             stores.push(store);
         }
-        match oracle::compare(&stores[FIRST], &stores[SECOND]) {
+        match oracle::compare(&stores[0], &stores[1]) {
             Ok(found) => {
                 let rows = found.iter().take(10);
                 let rows =
@@ -954,19 +1377,27 @@ impl Driver {
         for node in 0..NODES {
             let state = self.shared.lock();
             let server = &state.pair.nodes[node];
-            let (generation, role) = (server.generation, server.role);
+            let (generation, does) = (server.generation, server.does());
             let store = server.store.clone();
+            let term = server.lead.as_ref().map(|lead| lead.term);
+            let serves = server.serves();
+            text += &format!(
+                "{} {does:?} in the stage {:?}, term {term:?}, serves clients: {serves}, shows {:?}",
+                name(node),
+                self.stages[node],
+                server.shown
+            );
             drop(state);
-            let stage = self.stages[node];
-            text += &format!("{} {role:?} in the stage {stage:?}", name(node));
             match generation {
                 None => text += ", down",
                 Some(generation) if self.executor.is_free(generation) => {
                     if let Some(store) = store.upgrade() {
                         let (last, standby) = (store.last_transaction(), store.standby());
+                        let (terms, solo) = (store.terms(), store.solo());
                         let watermark = store.pack_watermark();
                         text += &format!(
-                            ", last tid {last:x?}, standby {standby:?}, packed {watermark:x?}"
+                            ", last tid {last:x?}, standby {standby:?}, solo {solo:x?}, \
+                             packed {watermark:x?}, {terms:x?}"
                         );
                     }
                 }

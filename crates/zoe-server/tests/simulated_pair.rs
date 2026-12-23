@@ -1,5 +1,5 @@
-//! Acceptance test: a leader and its standby under the deterministic
-//! simulator (ADR 0075, sections 2, 5 and 7).
+//! Acceptance test: a pair of servers that change their roles under the
+//! deterministic simulator (ADR 0075, sections 2 to 7).
 //!
 //! Each seed runs two servers, each with its own disk and its own clock, on
 //! one simulated network. Clients commit records, large records, blobs,
@@ -8,16 +8,29 @@
 //! servers or takes their power, during a copy, a long catch-up, the live
 //! stream, a pack and a new copy. It also cuts the link, makes it slow,
 //! makes a disk slow, moves the clocks, and packs the leader with or without
-//! garbage collection. Then the faults end, and the run waits until the
-//! standby is whole, live and up to date.
+//! garbage collection.
+//!
+//! A person of the seed also promotes a server, with and without the word
+//! that the leader is stopped, and at the wrong moment: while the other
+//! server starts, stops or takes the lead too. A server stops or the link
+//! ends in the middle of the change, and the link ends in one direction
+//! only. Then the faults end, and the run waits until one server leads, and
+//! the other one is whole, live and up to date.
 //!
 //! `PairReport::faults` holds each break of these rules:
 //!
-//! - the transactions of a store are always a prefix of those of the leader;
+//! - the transactions of a standby are always a prefix of those of the
+//!   leader. An old leader can hold more, but no commit that a client saw,
+//!   unless a person gave it up;
 //! - a store that says that it is whole holds what its transactions wrote;
-//! - the store of the leader holds each commit that a client saw
-//!   acknowledged;
-//! - no client reads an older state than one that a client saw;
+//! - the leader at the end holds each commit that a client saw acknowledged.
+//!   A commit that a server acknowledged alone can be missing, when a person
+//!   said that this server is stopped. Then the server stops with a word,
+//!   and its directory holds the commit;
+//! - no two servers serve clients at once, or acknowledge commits in one
+//!   term;
+//! - no client reads an older state than one that a client saw, also across
+//!   a change of the leader;
 //! - both stores are equal once the faults end.
 //!
 //! A pair that does not get live again fails the run, with the state of both
@@ -42,7 +55,7 @@ const SEEDS: u64 = 50;
 const TWICE: u64 = 4;
 
 /// What happens at least once in `SEEDS` seeds.
-const EVENTS: [&str; 18] = [
+const EVENTS: [&str; 26] = [
     "n1 stops in Copies",
     "n1 stops in CatchesUp",
     "n1 stops in Live",
@@ -61,6 +74,14 @@ const EVENTS: [&str; 18] = [
     "a jump of a clock",
     "a pack",
     "a new copy",
+    "a promotion",
+    "a promotion with a stopped leader",
+    "a refused promotion",
+    "two commands at once",
+    "a cut in one direction",
+    "a lead by a hello of the peer",
+    "a server stops with a word",
+    "a directory that a person moved away",
 ];
 
 /// Run the pair with `seed`, and name the seed first, so that a failure

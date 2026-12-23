@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use zoe_core::Store;
 
-use super::net::{Conn, LINK};
+use super::net::{Conn, is_link};
 use super::pair;
 use super::pool::PoolLog;
 use super::rng::Rng;
@@ -112,6 +112,8 @@ pub(crate) enum Timer {
     Flush { generation: u32 },
     /// The server of this number of a pair starts again.
     Start { node: usize },
+    /// A person promotes the server of this number of a pair.
+    Promote { node: usize },
 }
 
 /// The driver side of a thread.
@@ -355,7 +357,7 @@ impl State {
     /// Return a one-way delay of the network for a frame of `client`. The
     /// link of a pair can have a delay of its own.
     pub(crate) fn latency_of(&mut self, client: usize) -> Duration {
-        match self.pair.link_delay.filter(|_| client == LINK) {
+        match self.pair.link_delay.filter(|_| is_link(client)) {
             Some(delay) => self.rng.between(delay / 2, delay),
             None => self.latency(),
         }

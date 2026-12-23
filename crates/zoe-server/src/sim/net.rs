@@ -11,11 +11,13 @@
 //! traces each frame with its method.
 //!
 //! In a run of a pair, a client connects to one of the two servers
-//! (`connect_node`), and the standby to the replication port of its peer
-//! (`connect_link`). The connections of the link belong to the client
-//! `LINK`, so a partition of that client cuts the link. A connection of the
-//! link holds at most `WINDOW` bytes on the way in each direction, as the
-//! buffers of the sockets do, so a leader waits for a slow standby.
+//! (`connect_node`), and a server to the replication port of its peer
+//! (`connect_link`). The connections that the server `n` opens to its peer
+//! belong to the client `link(n)`. So a partition of that client cuts one
+//! direction of the link: the other server still connects to this one. A
+//! connection of the link holds at most `WINDOW` bytes on the way in each
+//! direction, as the buffers of the sockets do, so a leader waits for a
+//! slow standby.
 
 use std::collections::VecDeque;
 use std::io;
@@ -29,7 +31,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zoe_client::liveness::BOUND;
 
 use super::pair;
-use super::server;
+use super::server::{self, Closing};
 use super::world::{NetFault, Owner, Shared, State, Timer, killed, sleep};
 
 /// The longest time that a connect waits for a server that a partition
@@ -39,8 +41,19 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// The shortest and the longest partition.
 const PARTITION: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(3));
 
-/// The client of the connections between the two servers of a pair.
-pub(crate) const LINK: usize = usize::MAX;
+/// The first of the clients of the connections between two servers.
+const LINKS: usize = usize::MAX - 1;
+
+/// Return the client of the connections that the server `node` of a pair
+/// opens to its peer.
+pub(crate) fn link(node: usize) -> usize {
+    LINKS + node
+}
+
+/// Tell if the connections of `client` are those of a server to its peer.
+pub(crate) fn is_link(client: usize) -> bool {
+    client >= LINKS
+}
 
 /// The most bytes that a connection of the link holds in one direction.
 const WINDOW: usize = 256 << 10;
@@ -241,16 +254,19 @@ pub(crate) fn fire(state: &mut State, timer: Timer) -> Result<Vec<Waker>, Timer>
             }
             Vec::new()
         }
-        Timer::Restart | Timer::Flush { .. } | Timer::Start { .. } => return Err(timer),
+        Timer::Restart | Timer::Flush { .. } | Timer::Start { .. } | Timer::Promote { .. } => {
+            return Err(timer);
+        }
     };
     Ok(woken)
 }
 
 /// Return the name of `client` in the trace.
 fn who(client: usize) -> String {
-    match client {
-        LINK => "the link".to_owned(),
-        client => format!("c{client}"),
+    if is_link(client) {
+        format!("the link of {}", pair::name(client - LINKS))
+    } else {
+        format!("c{client}")
     }
 }
 
@@ -483,7 +499,7 @@ impl AsyncWrite for SimStream {
             Some(conn) if conn.closed => {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
-            Some(conn) if conn.client == LINK => {
+            Some(conn) if is_link(conn.client) => {
                 let pipe = conn.pipe(!self.client_side);
                 n = n.min(WINDOW.saturating_sub(pipe.held));
                 if n == 0 && !buf.is_empty() {
@@ -646,7 +662,8 @@ async fn connect_to(shared: &Arc<Shared>, client: usize, admin: bool) -> io::Res
     let task = if admin {
         server::accept_admin(shared, client, conn, generation, far, health)
     } else {
-        server::accept(shared, client, conn, generation, far, storages)
+        let closing = Closing::never();
+        server::accept(shared, client, conn, generation, far, storages, closing)
     };
     state.spawn(&shared.ready, Owner::Server(generation), task);
     Ok(near)
@@ -662,7 +679,7 @@ pub(crate) async fn connect_node(
     let name = format!("c{client}");
     reach(shared, client, &name).await?;
     let mut state = shared.lock();
-    let Some((generation, storages)) = state.pair.zeo_port(node) else {
+    let Some((generation, storages, closing)) = state.pair.zeo_port(client, node) else {
         return Err(refused(&mut state, &name));
     };
     let names = (name.clone(), pair::name(node));
@@ -670,7 +687,7 @@ pub(crate) async fn connect_node(
     let to = pair::name(node);
     state.trace(format!("{name} connects to {to}: connection {conn}"));
     let (near, far) = ends(shared, conn);
-    let task = server::accept(shared, client, conn, generation, far, storages);
+    let task = server::accept(shared, client, conn, generation, far, storages, closing);
     state.spawn(&shared.ready, Owner::Server(generation), task);
     Ok(near)
 }
@@ -683,21 +700,23 @@ pub(crate) async fn connect_link(
     node: usize,
 ) -> io::Result<LinkStream> {
     let name = pair::name(from);
-    reach(shared, LINK, &name).await?;
+    reach(shared, link(from), &name).await?;
     let mut state = shared.lock();
-    let Some((generation, leader)) = state.pair.replication_port(node) else {
+    let Some((generation, port)) = state.pair.replication_port(node) else {
         return Err(refused(&mut state, &name));
     };
     let names = (name.clone(), pair::name(node));
-    let mut conn = Conn::new(LINK, names, generation, false);
+    let mut conn = Conn::new(link(from), names, generation, false);
     conn.dialer = Some(dialer);
     let conn = state.new_conn(conn);
     let to = pair::name(node);
-    state.trace(format!("{name} follows {to}: connection {conn}"));
+    state.trace(format!(
+        "{name} connects to its peer {to}: connection {conn}"
+    ));
     let (near, far) = ends(shared, conn);
     let now = state.now;
     let peer = (name, LinkStream(far));
-    let task = server::accept_link(shared, conn, generation, now, peer, leader);
+    let task = server::accept_link(shared, conn, generation, now, peer, port);
     state.spawn(&shared.ready, Owner::Server(generation), task);
     Ok(LinkStream(near))
 }

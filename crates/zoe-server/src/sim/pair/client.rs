@@ -24,7 +24,7 @@ use super::super::rng::Rng;
 use super::super::server::SimRuntime;
 use super::super::world::{Shared, sleep};
 use super::NODES;
-use super::oracle::Writes;
+use super::oracle::{Leads, Writes};
 use crate::protocol::STORAGE_NAME;
 
 /// The oids of the blobs, after the shared oids.
@@ -109,6 +109,11 @@ impl Actor {
         sleep(&self.shared, pause).await;
     }
 
+    /// Return the server and the term of the last connection.
+    fn leader(&self) -> Leads {
+        self.shared.lock().pair.served[&self.id]
+    }
+
     /// Connect to the server that serves clients. Try again until one does.
     async fn connect(&mut self) -> Client {
         let options = Options {
@@ -116,14 +121,19 @@ impl Actor {
             ..Options::default()
         };
         loop {
-            let newest = self.shared.lock().pair.seen.newest;
+            let (newest, times) = {
+                let state = self.shared.lock();
+                (state.pair.seen.newest, state.pair.seen.times())
+            };
             let runtime = Arc::new(SimRuntime::client(&self.shared, self.id));
             let address = SocketAddr::new(ADDR.ip(), ADDR.port() + self.node as u16);
             match Client::open(runtime, address, STORAGE_NAME, &options).await {
                 Ok(client) => {
                     let last = client.last_transaction().0;
                     self.trace(&format!("registers at the tid {last:x}"));
-                    if last < newest {
+                    // A person can give up commits during the connect.
+                    let counts = self.shared.lock().pair.seen.times() == times;
+                    if counts && last < newest {
                         self.fault(format!(
                             "registers at {last:x}, before the acknowledged commit {newest:x}"
                         ));
@@ -230,11 +240,14 @@ impl Writer {
                 .chain(blobs)
                 .collect()
         });
-        for oid in oids {
-            let known = state.known.entry(oid).or_default();
-            *known = (*known).max(tid.0);
+        let by = state.pair.served[&self.actor.id];
+        if state.pair.seen.counts(by) {
+            for oid in oids {
+                let known = state.known.entry(oid).or_default();
+                *known = (*known).max(tid.0);
+            }
         }
-        state.pair.seen.acknowledge(label, tid.0);
+        state.pair.acknowledge(label, tid.0, by);
     }
 
     /// Return the current serial of `oid`. No later load of a client may
@@ -243,9 +256,12 @@ impl Writer {
         let shared = &self.actor.shared;
         let load = client.load(Oid(oid));
         let (serial, _) = common::load(shared, self.actor.id, oid, load).await?;
+        let by = self.actor.leader();
         let mut state = shared.lock();
-        let known = state.known.entry(oid).or_default();
-        *known = (*known).max(serial.0);
+        if state.pair.seen.counts(by) {
+            let known = state.known.entry(oid).or_default();
+            *known = (*known).max(serial.0);
+        }
         Ok(serial)
     }
 
@@ -312,7 +328,8 @@ impl Writer {
         if self.actor.rng.chance(0.3) {
             let value = client.sequence_next(SEQUENCE).await;
             let value = value.map_err(|error| failed(&error))?;
-            self.actor.shared.lock().pair.seen.value(value);
+            let by = self.actor.leader();
+            self.actor.shared.lock().pair.seen.value(value, by);
             writes.value = Some(value);
         }
         let ttl = [0.5, 5.0, 60.0, 1e6][self.actor.rng.below(4) as usize];
@@ -381,11 +398,18 @@ impl Writer {
 /// each writer ended and nothing is left.
 pub(super) struct Consumer {
     pub(super) actor: Actor,
+    /// The server and the term that gave the last position.
+    pub(super) at: Option<Leads>,
 }
+
+/// The most reads in a row that fail with an error of the server. A server
+/// that stops its clients refuses the calls for some seconds.
+const REFUSED: usize = 100;
 
 impl Consumer {
     pub(super) async fn run(mut self) {
         let mut connection: Option<Client> = None;
+        let mut refused = 0;
         loop {
             let last = self.actor.shared.lock().pair.writing == 0;
             let client = match connection.take() {
@@ -397,11 +421,18 @@ impl Consumer {
                     client.close().await;
                     break;
                 }
-                Ok(_) => connection = Some(client),
+                Ok(_) => {
+                    refused = 0;
+                    connection = Some(client);
+                }
                 Err(Error::Disconnected) => {}
                 Err(error) => {
-                    self.actor.fault(format!("reads no message: {error}"));
-                    break;
+                    refused += 1;
+                    if refused == REFUSED {
+                        self.actor.fault(format!("reads no message: {error}"));
+                        break;
+                    }
+                    connection = Some(client);
                 }
             }
             self.actor.pause().await;
@@ -410,19 +441,20 @@ impl Consumer {
     }
 
     /// Read the messages after the position and acknowledge them. Return how
-    /// many came.
+    /// many came. The position can go back only when the leader changes: it
+    /// needs no confirmation of the standby.
     async fn read(&mut self, client: &Client) -> Result<usize, Error> {
         let (topic, consumer) = (TOPIC.as_bytes(), CONSUMER.as_bytes());
         let position = client.outbox_subscribe(topic, consumer).await?;
-        let first = {
+        let by = self.actor.leader();
+        let same = self.at.replace(by) == Some(by);
+        let acknowledged = {
             let mut state = self.actor.shared.lock();
             let seen = &mut state.pair.seen;
             seen.subscribed.get_or_insert(position.0);
-            let back = position.0 < seen.position;
-            seen.position = seen.position.max(position.0);
-            (back, seen.position)
+            std::mem::replace(&mut seen.position, position.0)
         };
-        if let (true, acknowledged) = first {
+        if same && position.0 < acknowledged {
             self.actor.fault(format!(
                 "is at the message {:x}, and acknowledged {acknowledged:x}",
                 position.0

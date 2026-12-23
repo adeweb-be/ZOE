@@ -1,41 +1,40 @@
-//! A server process of a pair: it opens its store, takes its role and runs
-//! the code of `zoe serve` for that role.
+//! A server process of a pair: the role of production on a simulated host.
 //!
-//! The start of the process is a thread of the simulation, because the open
-//! of a store syncs and starts the threads of the store. The role is the one
-//! that `zoe serve` takes: a store with the row `standby` and an empty store
-//! follow the peer, and another store leads.
+//! `replication::Role` decides if the server waits, follows or leads, and
+//! runs each change. The confirmations of the standby, the return of an old
+//! leader and the promotion come with it. `Server` is its `Host`: the store
+//! on the simulated disk, and the clients on the simulated network. It does
+//! the steps of `serve::pair` and of `serve::clients`.
 //!
-//! - A leader serves its ZEO port and its replication port, and sweeps its
-//!   store.
-//! - A standby runs `replication::Standby`, with a `Dial` on the simulated
-//!   network and an `Open` on the simulated disk. The task owns the store,
-//!   so nothing here keeps it: `World` has a weak reference.
+//! The replication port is open from the start of the process on. The ZEO
+//! port is open while the server leads, from the moment at which its
+//! standby is in sync or it acknowledges alone.
+//!
+//! The role owns the store, so nothing here keeps it: `World` has a weak
+//! reference. No stop signal comes to a process: the driver kills it.
 
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
+use tokio::sync::watch;
 use zoe_client::runtime::Stream;
 use zoe_core::testing::with_identity;
-use zoe_core::{Clock, Identity, SWEEP_INTERVAL, Store, Tid};
+use zoe_core::{Clock, Identity, Standby, Standing, Store, Term, Tid, ZoeError};
 
 use super::super::disk::{NodeClock, SimClock, SimVfs};
 use super::super::net;
-use super::super::server::SimRuntime;
+use super::super::server::{Closer, Closing, SimRuntime};
 use super::super::world::{Owner, Shared, killed};
 use super::super::{SIM_POOL, STORE_PATH};
 use super::plan::Settings;
-use super::{NODES, Ports, Role, name};
-use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Stopping, Storages};
-use crate::replication::{Leader, Opened, Standby};
-use crate::runtime::Runtime;
+use super::{Lead, NODES, Ports, name, opens};
+use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Stopping, Storages, sweep};
+use crate::replication::{Host, Opened, Opens, Port, Role, RoleSettings, Serving, Shown, Stores};
+use crate::serve::{DEFAULT_REPLICATION_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT};
 
-/// The threads of the pool of a standby.
-const THREADS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(Standby::THREADS).unwrap();
-
-/// A server process that starts.
-pub(super) struct Process {
+/// A server process.
+pub(super) struct Server {
     pub(super) shared: Arc<Shared>,
     pub(super) node: usize,
     pub(super) generation: u32,
@@ -45,25 +44,49 @@ pub(super) struct Process {
     pub(super) settings: Arc<Settings>,
 }
 
-impl Process {
-    /// Start the server, on a thread of the process.
-    pub(super) fn run(self) {
-        let opened = self.open(false);
-        if killed() {
-            return;
-        }
-        match opened {
-            Ok(store) if store.standby().is_some() || store.last_transaction() == Tid::ZERO => {
-                self.follow(store);
-            }
-            Ok(store) => self.lead(store),
-            Err(error) => {
-                let mut state = self.shared.lock();
-                let fault = format!("the store of {} does not open: {error}", name(self.node));
-                state.trace(&fault);
-                state.pair.nodes[self.node].halted = Some(fault);
-            }
-        }
+impl Server {
+    /// Start the process: its replication port and the task of its role.
+    pub(super) fn start(self) {
+        let (node, generation) = (self.node, self.generation);
+        let peer = (node + 1) % NODES;
+        let shared = Arc::clone(&self.shared);
+        let network = Arc::clone(&self.shared);
+        let settings = RoleSettings {
+            names: vec![STORAGE_NAME.to_owned()],
+            peer: name(peer),
+            timeout: DEFAULT_REPLICATION_TIMEOUT,
+            drain: DEFAULT_SHUTDOWN_TIMEOUT,
+        };
+        let dial = Arc::new(move || {
+            let network = Arc::clone(&network);
+            let dialed: crate::runtime::BoxFuture<Result<Box<dyn Stream>, String>> =
+                Box::pin(async move {
+                    let link = net::connect_link(&network, (node, generation), peer).await;
+                    let link = link.map_err(|error| error.to_string())?;
+                    Ok(Box::new(link) as Box<dyn Stream>)
+                });
+            dialed
+        });
+        let port = Port::new([STORAGE_NAME.to_owned()]);
+        let (held, write) = self.settings.catch_up;
+        let runtime = Arc::new(self.runtime().catch_up(held, write));
+        let (_, never) = Stopping::new();
+        let host = Arc::new(self);
+        let (role, promotions) = Role::new(settings, dial, host, Arc::clone(&port), runtime, never);
+        let decided = role.decided();
+        let ended = Arc::clone(&shared);
+        let task = async move {
+            role.run().await;
+            let first = decided.borrow().clone();
+            let mut state = ended.lock();
+            let fault = format!("the role of {} ended, after {first:?}", name(node));
+            state.pair.nodes[node].halted = Some(fault);
+        };
+        let mut state = shared.lock();
+        let server = &mut state.pair.nodes[node];
+        server.port = Some(port);
+        server.promotions = Some(promotions);
+        state.spawn(&shared.ready, Owner::Server(generation), Box::pin(task));
     }
 
     fn clock(&self) -> NodeClock {
@@ -73,117 +96,204 @@ impl Process {
         }
     }
 
-    /// Open the store. With `renews`, put an empty standby in its place
-    /// first.
-    fn open(&self, renews: bool) -> Result<Arc<Store>, String> {
-        let (vfs, options) = (self.vfs.clone(), self.settings.options());
-        // A new store has a random identity. The one of a run comes from the
-        // server, so that a seed gives the same bytes.
-        let identity = Identity::from_bytes([self.node as u8 + 1; 16]);
-        let opened = with_identity(identity, || {
-            if renews {
-                Store::renew_standby_in(vfs, self.clock(), options)
-            } else {
-                Store::open_full(vfs, self.clock(), options)
-            }
-        });
-        let store = Arc::new(opened.map_err(|error| error.to_string())?);
-        if killed() {
-            return Ok(store);
-        }
-        let mut state = self.shared.lock();
-        let node = &mut state.pair.nodes[self.node];
-        node.store = Arc::downgrade(&store);
-        node.renewed |= renews;
-        if renews {
-            state.trace(format!("{} starts a new copy", name(self.node)));
-            state.pair.count("a new copy");
-        }
-        Ok(store)
-    }
-
-    fn storage(&self, store: Arc<Store>) -> NamedStorage {
-        NamedStorage::new(STORAGE_NAME, Path::new(STORE_PATH), store, Queues::DEFAULT)
-            .started_at(self.clock().now())
-            .in_memory()
-    }
-
-    fn opened(&self, store: Arc<Store>) -> Opened {
-        let storage = self.storage(store);
-        // As `Builder::standby` does: the metrics give the role.
-        storage.lag();
-        Opened::new(storage, None)
-    }
-
     fn runtime(&self) -> SimRuntime {
         SimRuntime::server(&self.shared, self.generation, None, None)
     }
 
-    /// Serve the clients and the standby with `store`.
-    fn lead(self, store: Arc<Store>) {
-        let storage = Arc::new(self.storage(store));
-        let pool = Pool::new(SIM_POOL);
-        let leader = Leader::new(std::slice::from_ref(&storage));
-        let storages = Storages::new(vec![Arc::clone(&storage)], Queues::DEFAULT.client);
-        let ports = Ports {
-            storages: Arc::new(storages.with_pool(pool.clone())),
-            leader: Arc::new(leader),
-        };
-        let task = sweep(self.runtime(), pool, storage);
-        let mut state = self.shared.lock();
-        state.trace(format!("{} leads", name(self.node)));
-        let node = &mut state.pair.nodes[self.node];
-        node.role = Role::Leads;
-        node.ports = Some(ports);
-        let owner = Owner::Server(self.generation);
-        state.spawn(&self.shared.ready, owner, Box::pin(task));
+    /// Return the text of an error of the store. The run fails with it: no
+    /// step of a run damages a store.
+    fn failed(&self, what: &str, error: &ZoeError) -> String {
+        let text = format!("the store of {} does not {what}: {error}", name(self.node));
+        if !killed() {
+            self.shared.lock().pair.nodes[self.node].halted = Some(text.clone());
+        }
+        text
     }
 
-    /// Follow the peer with `store`.
-    fn follow(self, store: Arc<Store>) {
-        let opened = self.opened(store);
-        let (node, generation) = (self.node, self.generation);
-        let peer = (node + 1) % NODES;
-        let shared = Arc::clone(&self.shared);
-        let network = Arc::clone(&self.shared);
-        let (held, write) = self.settings.catch_up;
-        let runtime = Arc::new(self.runtime().catch_up(held, write));
-        // No stop of the server comes: the simulator kills a process.
-        let (_, stopping) = Stopping::new();
-        let standby = Standby {
-            name: STORAGE_NAME.to_owned(),
-            peer: name(peer),
-            dial: Arc::new(move || {
-                let network = Arc::clone(&network);
-                Box::pin(async move {
-                    let link = net::connect_link(&network, (node, generation), peer).await;
-                    let link = link.map_err(|error| error.to_string())?;
-                    Ok(Box::new(link) as Box<dyn Stream>)
-                })
-            }),
-            open: Arc::new(move |renews| Ok(self.opened(self.open(renews)?))),
-            runtime,
-            pool: Pool::new(THREADS),
-            stopping,
+    /// Open the store, as `serve::pair` does.
+    fn open_store(&self, how: Opens) -> Result<Store, ZoeError> {
+        let options = self.settings.served();
+        if how == Opens::Copies {
+            let store = Store::open_full(self.vfs.clone(), self.clock(), options.clone())?;
+            if store.standby().is_none() {
+                store.set_standby(Standby::Copying, store.identity(), &store.terms())?;
+            }
+        }
+        let (vfs, clock) = (self.vfs.clone(), self.clock());
+        let store = match how {
+            Opens::Copies => Store::renew_standby_in(vfs, clock, options)?,
+            Opens::Kept | Opens::Leads { .. } => Store::open_full(vfs, clock, options)?,
         };
-        let mut state = shared.lock();
-        state.trace(format!("{} follows {}", name(node), name(peer)));
-        state.pair.nodes[node].role = Role::Follows;
-        let task = Box::pin(standby.run(opened));
-        state.spawn(&shared.ready, Owner::Server(generation), task);
+        if let Opens::Leads { term } = how
+            && store.terms().last().is_none_or(|last| last.term < term)
+        {
+            store.promote(term)?;
+        }
+        Ok(store)
     }
 }
 
-/// Sweep the store of `storage`, a leader, as the task of `zoe serve` does.
-/// That task has the timer of tokio, so the simulator cannot run it.
-async fn sweep(runtime: SimRuntime, pool: Pool, storage: Arc<NamedStorage>) {
-    let walked = Arc::new(AtomicU64::new(0));
-    let (_, never) = Stopping::new();
-    loop {
-        Runtime::sleep(&runtime, SWEEP_INTERVAL).await;
-        let (storage, walked) = (Arc::clone(&storage), Arc::clone(&walked));
-        let never = never.clone();
-        let round = move || storage.sweep(&walked, &never);
-        pool.run(&runtime, round).await;
+impl Stores for Server {
+    fn standing(&self, _: usize) -> Result<Option<Standing>, String> {
+        match Store::standing_in(self.vfs.clone(), &self.settings.served()) {
+            Ok(standing) => Ok(Some(standing)),
+            Err(ZoeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(self.failed("read", &error)),
+        }
+    }
+
+    fn cut(&self, _: usize, after: Tid, terms: &[Term]) -> Result<(), String> {
+        {
+            let mut state = self.shared.lock();
+            state.trace(format!(
+                "{} cuts its store after {after:?}",
+                name(self.node)
+            ));
+            state.pair.count("a cut of a store");
+        }
+        Store::cut_in(self.vfs.clone(), &self.settings.served(), after, terms)
+            .map_err(|error| self.failed("take the cut", &error))
+    }
+
+    fn open(&self, _: usize, how: Opens) -> Result<Opened, String> {
+        // A new store has a random identity. The one of a run comes from the
+        // process, so that a seed gives the same bytes.
+        let identity = Identity::from_bytes([self.generation as u8; 16]);
+        let store = with_identity(identity, || self.open_store(how));
+        let store = Arc::new(store.map_err(|error| self.failed("open", &error))?);
+        let weak = Arc::downgrade(&store);
+        let storage =
+            NamedStorage::new(STORAGE_NAME, Path::new(STORE_PATH), store, Queues::DEFAULT)
+                .started_at(self.clock().now())
+                .in_memory();
+        if !matches!(how, Opens::Leads { .. }) {
+            // The metrics give the role.
+            storage.lag();
+        }
+        if !killed() {
+            let mut state = self.shared.lock();
+            let server = &mut state.pair.nodes[self.node];
+            server.store = weak;
+            if how == Opens::Copies {
+                server.renewed = true;
+                state.trace(format!("{} starts a new copy", name(self.node)));
+                state.pair.count("a new copy");
+            }
+        }
+        Ok(Opened::new(storage, None))
+    }
+
+    fn shows(&self, _: usize, shown: Shown) {
+        let mut state = self.shared.lock();
+        let now = state.now;
+        let server = &mut state.pair.nodes[self.node];
+        if server.generation != Some(self.generation)
+            || server
+                .shown
+                .as_ref()
+                .is_some_and(|(last, _)| *last == shown)
+        {
+            return;
+        }
+        let text = format!("{} shows {shown:?}", name(self.node));
+        let stops = matches!(shown, Shown::Stopped(_));
+        // The text of a stop can change while the server stays stopped.
+        let since = match &server.shown {
+            Some((Shown::Stopped(_), since)) if stops => *since,
+            _ => now,
+        };
+        server.shown = Some((shown, since));
+        state.trace(text);
+        if stops && since == now {
+            state.pair.count("a server stops with a word");
+        }
+    }
+}
+
+impl Host for Server {
+    fn serve(
+        &self,
+        storages: &[Arc<NamedStorage>],
+        opened: watch::Receiver<bool>,
+    ) -> Result<Box<dyn Serving>, String> {
+        let storage = &storages[0];
+        let term = storage.store().terms().last().map_or(0, |last| last.term);
+        let alone = storage.store().solo().is_some();
+        let exported = storage.exported();
+        let served = Storages::new(storages.to_vec(), Queues::DEFAULT.client);
+        let served = Arc::new(served.with_pool(Pool::new(SIM_POOL)));
+        let (closer, closing) = Closing::new();
+        let runtime = Arc::new(self.runtime());
+        let swept = sweep::run(sweep::stores(&served), closing.stopping.clone(), runtime);
+        let ports = Ports {
+            storages: Arc::clone(&served),
+            closing,
+        };
+        let gate = gate(Arc::clone(&self.shared), self.node, ports, opened);
+        let mut state = self.shared.lock();
+        state.trace(format!("{} leads in the term {term}", name(self.node)));
+        let owner = Owner::Server(self.generation);
+        state.spawn(&self.shared.ready, owner, Box::pin(swept));
+        state.spawn(&self.shared.ready, owner, Box::pin(gate));
+        // A question of this server gets no answer while its direction of
+        // the link is cut. The peer still says hello.
+        let cut = |node| state.partitioned(net::link(node)).is_some();
+        let heard = cut(self.node) && !cut((self.node + 1) % NODES) && !alone;
+        let server = &mut state.pair.nodes[self.node];
+        server.shown = None;
+        server.lead = Some(Lead {
+            term,
+            ports: None,
+            exported,
+            acked: 0,
+        });
+        if heard && !server.word {
+            state.pair.count("a lead by a hello of the peer");
+        }
+        Ok(Box::new(Clients {
+            shared: Arc::clone(&self.shared),
+            node: self.node,
+            storages: served,
+            closer,
+            runtime: self.runtime(),
+        }))
+    }
+}
+
+/// Open the ZEO port `ports` of the server `node` once `opened` gives true,
+/// unless the port closes first.
+async fn gate(shared: Arc<Shared>, node: usize, ports: Ports, mut opened: watch::Receiver<bool>) {
+    let mut stopping = ports.closing.stopping.clone();
+    tokio::select! {
+        biased;
+        () = stopping.wait() => return,
+        opened = opened.wait_for(|opened| *opened) => if opened.is_err() {
+            return;
+        },
+    }
+    opens(&mut shared.lock(), node, ports);
+}
+
+/// The clients of a server that leads.
+struct Clients {
+    shared: Arc<Shared>,
+    node: usize,
+    storages: Arc<Storages>,
+    closer: Closer,
+    runtime: SimRuntime,
+}
+
+impl Serving for Clients {
+    fn stop(self: Box<Self>) {
+        let lead = self.shared.lock().pair.nodes[self.node].lead.take();
+        // The drop of the port can take the state.
+        drop(lead);
+        let Self {
+            storages,
+            closer,
+            runtime,
+            ..
+        } = *self;
+        closer.close(&storages, &runtime, DEFAULT_SHUTDOWN_TIMEOUT);
     }
 }
