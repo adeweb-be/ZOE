@@ -12,8 +12,7 @@
 //! - **An empty server** waits for its peer, and a server with data does not.
 //! - **Two empty servers** come to one leader.
 //!
-//! In each test, no two servers serve clients at the same time in the same
-//! term.
+//! Each step checks that no two servers serve clients in the same term.
 
 use std::io::ErrorKind;
 use std::sync::Weak;
@@ -320,6 +319,10 @@ impl World {
 
     /// Let the time of the servers that run go one step.
     async fn tick(&self) {
+        if self.serves(0) && self.serves(1) {
+            let term = |store: &Store| last_term(&store.terms());
+            assert_ne!(self.led(0, term), self.led(1, term), "two leaders");
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
         let paused = *self.paused.lock().unwrap();
         for (n, clock) in self.clocks.iter().enumerate() {
@@ -589,10 +592,10 @@ async fn two_empty_servers_come_to_one_leader() {
     world.start(0, MemVfs::new());
     world.start(1, MemVfs::new());
     world
-        .until("one leader and its standby", |w| {
-            assert!(!(w.serves(0) && w.serves(1)), "two leaders");
-            matches!(w.record(), (_, 1, in_sync) if !in_sync.is_empty())
-        })
+        .until(
+            "one leader and its standby",
+            |w| matches!(w.record(), (_, 1, in_sync) if !in_sync.is_empty()),
+        )
         .await;
     let leader = usize::from(world.record().0 == NAMES[1]);
     let tid = world.commit(leader);
