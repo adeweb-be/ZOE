@@ -279,6 +279,7 @@ A leader that cannot end its transactions in the time of a drain keeps the lead,
 - A crash during a cut leaves a store that is not whole. It cannot lead before it followed the new leader once.
 - A promotion of several storages that a crash stops leaves the new term in some of them. The next promotion starts a term above it in all.
 - Two servers that each hold a separate copy of one store, never had a peer and do not reach each other at their first start both lead in term 1. At the first contact, each logs that the peer leads in the same term, and no store loses a commit. A start of the second server with an empty store avoids this.
+- Two right words of a person can give one term to two servers. The leader A stops, B is promoted and stops, then A is promoted: A never heard of the term of B, so it starts the same one. No commit goes without a word. When B is back, it waits, or it stops at the table of section 5, and it keeps its commits. To avoid this, start the server that led last.
 - A person who says `--leader-is-stopped` of a server that runs makes two leaders, and both can have the same term. At the first contact, the one with the lower term stops to lead. With the same term, each logs it, and a person stops one of them. Its store then stops at the table of section 5, and keeps its commits.
 - Two servers that share one Qdrant write the same collections: each server needs its own `--qdrant-prefix`.
 
