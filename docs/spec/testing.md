@@ -18,7 +18,7 @@ The functions of the Dagger module `ci/`, which thin workflows call. `just ci FU
 | `test` | each PR | `just test` on Linux x86-64, with a Qdrant service: the Rust tests; the Python suite on CPython 3.13 and 3.14t, a smoke set on 3.12 and 3.14 (ADR 0006) |
 | `docs` | each PR; each push to `main`, which publishes the site | the links, the book |
 | `release` | each tag `v*` | the static binary and the server image; no workflow builds the wheels |
-| `conformance`, `plone`, `bench`, `crash` | on demand | the workflow `nightly` calls them, and it is disabled |
+| `conformance`, `plone`, `bench`, `crash` | on demand | no workflow calls them |
 | `tsan`, `fuzz`, `loupe-e2e` | on demand | no workflow calls them |
 
 CI has synthetic corpora only. A run on a production copy stays on the private runner of its site and gives numbers, never data.
