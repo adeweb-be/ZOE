@@ -28,7 +28,7 @@ The converters between a `Data.fs` and a store in both directions, the check of 
 
 - The store and a `Data.fs` give their blob files the same names. A shared directory loses the blobs of one of them.
 - What a tool writes stays outside each directory of the store. Call `outside_open_store` before the first write, lock or create. `outside_store` is for a store that is not open: it does not know the bases of a fork.
-- `export_parquet` does not check its path, and it replaces the file there. Each caller calls `outside_open_store` first.
+- `export_parquet` replaces the file at its path. It refuses only a path in a blob directory, which it knows by the layout file. Each caller calls `outside_open_store` first.
 - A caller of `from_datafs` calls `separate_blob_dirs` before it opens the store. The open for writes already creates the store and recovers `tmp/` of its blob directory. The check inside `from_datafs` comes after that.
 
 ## Every conversion

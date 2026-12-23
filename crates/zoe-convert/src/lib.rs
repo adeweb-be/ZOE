@@ -32,7 +32,8 @@
 //! of one class, with the attributes that the caller names, as a Parquet
 //! file. The `zoe` binary and zoe-loupe turn the feature on. The caller
 //! calls [`outside_open_store`] first, which refuses a file in the
-//! directories of the store and of each base below it.
+//! directories of the store and of each base below it. The export itself
+//! refuses a file in a blob directory.
 
 use std::path::PathBuf;
 
@@ -331,6 +332,19 @@ pub enum Error {
         path: PathBuf,
         /// The store directory or the blob directory, with its symbolic
         /// links resolved.
+        folder: PathBuf,
+    },
+
+    /// The file that a caller is about to write is in a blob directory.
+    #[error(
+        "{}: the path is in {}, a blob directory; pick a path outside it",
+        path.display(),
+        folder.display()
+    )]
+    InBlobDir {
+        /// The path, as the caller gave it.
+        path: PathBuf,
+        /// The blob directory, with its symbolic links resolved.
         folder: PathBuf,
     },
 

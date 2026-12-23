@@ -654,3 +654,44 @@ fn the_export_of_a_fork_writes_no_file_in_the_directories_of_its_bases() {
     std::fs::remove_file(&file).unwrap();
     assert!(files_of(&dir) == before, "an export changed a store");
 }
+
+#[test]
+fn the_command_writes_no_file_in_a_blob_directory_in_another_place() {
+    let dir = fresh_dir("blobs-elsewhere");
+    let (store, blobs) = (dir.join("store"), dir.join("blobstorage"));
+    corpus(&store);
+    let blob = {
+        let _spawn = spawn_lock();
+        let options = Options {
+            blob_dir: Some(blobs.clone()),
+            ..Options::default()
+        };
+        commit_blob(&Store::open_with(&store, options).unwrap(), Oid(9))
+    };
+    assert!(blob.starts_with(&blobs), "{blob:?}");
+    let link = dir.join("link");
+    symlink(&blobs, &link).unwrap();
+
+    let before = files_of(&dir);
+    let folder = std::fs::canonicalize(&blobs).unwrap();
+    for file in [
+        blob,
+        blobs.join("items.parquet"),
+        blobs.join("tmp").join("items.parquet"),
+        link.join("items.parquet"),
+    ] {
+        let output = export(&store, &file, &[]);
+        assert_exit(&output, 1, s(&file));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(s(&file)) && stderr.contains(&format!("in {},", s(&folder))),
+            "{file:?}: {stderr}"
+        );
+        assert!(files_of(&dir) == before, "{file:?}: a file changed");
+    }
+
+    // A path beside the blob directory takes the file.
+    let file = dir.join("items.parquet");
+    assert_exit(&export(&store, &file, &[]), 0, "a path beside the blobs");
+    assert_eq!(by_oid(&read(&file).1), vec![(1, T2.0), (2, T2.0)]);
+}
