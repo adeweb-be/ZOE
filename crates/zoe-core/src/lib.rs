@@ -70,7 +70,7 @@ pub use outbox::{
     OutboxLimit, Published, READ_BYTES, READ_LIMIT, Subscribed, TXN_BYTES, TXN_MESSAGES,
 };
 pub use pack::{
-    ClassTotals, MAX_PACK_PAUSE, PackCap, PackReport, PackRevert, PackWaker, PackWindow,
+    ClassTotals, MAX_PACK_PAUSE, OpenPack, PackCap, PackReport, PackRevert, PackWaker, PackWindow,
     WindowCheck, WindowFinding, WindowsClosed,
 };
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};

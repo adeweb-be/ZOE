@@ -17,6 +17,10 @@
 //!   when a person says so.
 //! - **Two empty servers** wait until a person names the leader.
 //! - **Of two standbys**, only the one with the later store takes the lead.
+//! - **A pack** of the leader or of its standby that did not end refuses a
+//!   switchover, and never a promotion after the loss of the leader. An old
+//!   leader that packed more than the new one takes a new copy, so an undo on
+//!   the new leader finds each object on both stores.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -24,19 +28,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zoe_core::testing::assert_same;
-use zoe_core::{Oid, Options, Standby, Store, Tid};
+use zoe_core::testing::{assert_same, commit_all};
+use zoe_core::{Oid, Options, Standby, Store, Tid, undo_id};
 
 mod common;
 
-use common::admin::{get_status, id_of, json_of, request, sample};
+use common::admin::{get_status, id_of, json_of, pack_steps, request, sample};
 use common::ports::free_address;
+use common::records::references;
 use common::streams::stderr;
 use common::{
-    Conn, Server, TIMEOUT, Value, assert_exit, begin, commit, fresh_dir, load, open_store, record,
-    s, spawn_lock, stage, wait_until, zoe,
+    Conn, Server, TIMEOUT, Value, assert_exit, begin, commit, finish, fresh_dir, load, open_store,
+    record, s, spawn_lock, stage, wait_until, zoe,
 };
 
 const LOCAL: &str = "127.0.0.1:0";
@@ -45,6 +50,12 @@ const LABELS: &str = "storage=\"1\"";
 /// The objects that the clients change.
 const OBJECT: u64 = 1;
 const OTHER: u64 = 2;
+
+/// The objects that nothing refers to in the store of `Pair::to_pack`.
+const GARBAGE: std::ops::Range<u64> = 10..70;
+
+/// The options of a server whose pack takes a minute: one record each second.
+const SLOW: [&str; 4] = ["--pack-step", "1", "--pack-pause", "1000"];
 
 /// The time after which a test takes the absence of a reply as final.
 const QUIET: Duration = Duration::from_millis(500);
@@ -71,6 +82,11 @@ impl Node {
     /// Start the server with the peer at `peer`. A leader waits `timeout`
     /// for its standby.
     fn start(&self, peer: SocketAddr, timeout: &str) -> Server {
+        self.start_with(peer, timeout, &[])
+    }
+
+    /// Start the server as `start` does, with the options `more`.
+    fn start_with(&self, peer: SocketAddr, timeout: &str, more: &[&str]) -> Server {
         let (listen, port) = (self.zeo.to_string(), self.replication.to_string());
         let peer = peer.to_string();
         let args = [
@@ -89,7 +105,7 @@ impl Node {
             "--shutdown-timeout",
             "10",
         ];
-        let mut server = Server::start(&args, &[]);
+        let mut server = Server::start(&[&args[..], more].concat(), &[]);
         // A standby does not print the address.
         server.addr = self.zeo;
         server
@@ -132,6 +148,23 @@ impl Pair {
         pair
     }
 
+    /// Return two servers for the tests of the packs. In the first
+    /// transaction of the store of `a`, the root refers to the two objects,
+    /// and nothing refers to `GARBAGE`. The second transaction makes `OTHER`
+    /// garbage. Return its tid too.
+    fn to_pack(dir: &Path) -> (Self, u64) {
+        let pair = Self::empty(dir);
+        let store = open_store(&pair.a.path);
+        let root = references(&[Oid(OBJECT), Oid(OTHER)]);
+        let mut writes = vec![(Oid(0), Tid::ZERO, root)];
+        let others = [OBJECT, OTHER].into_iter().chain(GARBAGE);
+        writes.extend(others.map(|oid| (Oid(oid), Tid::ZERO, record(b"0"))));
+        let first = commit_all(&store, &writes);
+        let root = (Oid(0), first, references(&[Oid(OBJECT)]));
+        let last = commit_all(&store, &[root]);
+        (pair, last.0)
+    }
+
     fn empty(dir: &Path) -> Self {
         Self {
             a: Node::new(dir.join("a")),
@@ -150,7 +183,14 @@ impl Pair {
     /// Start `a` as the leader and `b` as its standby. Return them once the
     /// standby is in sync.
     fn start(&self, timeout: &str) -> (Server, Server) {
-        let (a, b) = (self.start_a(timeout), self.start_b(timeout));
+        self.start_with(timeout, [&[], &[]])
+    }
+
+    /// Start the two servers as `start` does, `a` with the first options of
+    /// `more` and `b` with the second ones.
+    fn start_with(&self, timeout: &str, more: [&[&str]; 2]) -> (Server, Server) {
+        let a = self.a.start_with(self.b.replication, timeout, more[0]);
+        let b = self.b.start_with(self.a.replication, timeout, more[1]);
         assert!(!a.standby && b.standby);
         wait_in_sync(&a);
         (a, b)
@@ -238,6 +278,21 @@ fn change(conn: &mut Conn, oid: u64) -> u64 {
     let (_, serial) = load(conn, oid).unwrap();
     let data = record(serial.to_string().as_bytes());
     commit(conn, 1, &[(oid, serial, data)]).unwrap()
+}
+
+/// Undo the transaction `tid` through `conn`.
+fn undo(conn: &mut Conn, tid: u64) {
+    begin(conn, 1);
+    let id = Value::Binary(undo_id(Tid(tid)));
+    conn.send_async("undoa", vec![id, Value::from(1)]);
+    finish(conn, 1).unwrap();
+}
+
+/// Return the arguments of a pack with garbage collection at the last
+/// transaction.
+fn pack_now() -> Vec<Value> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    vec![Value::F64(now.as_secs_f64()), Value::Boolean(true)]
 }
 
 /// Vote a change of `oid` on `conn`, ask for its finish, and check that no
@@ -592,4 +647,133 @@ fn a_server_without_a_peer_has_no_promotion() {
     let server = Server::start(&["--path", s(&dir), "--admin-listen", LOCAL], &[]);
     let text = assert_refused(&server, "", "no_peer");
     assert!(text.contains("--peer"), "{text}");
+}
+
+#[test]
+fn an_old_leader_that_packed_more_takes_a_new_copy() {
+    // The row `standby` of the old store, and true when its pack ended. A
+    // crash in the pack leaves no row. A switchover leaves the row of a whole
+    // store. A crash inside a new copy leaves the row of a store that is not
+    // whole.
+    let old = [
+        (None, false),
+        (Some(Standby::Complete), false),
+        (Some(Standby::Complete), true),
+        (Some(Standby::Copying), false),
+    ];
+    for (row, ended) in old {
+        let what = format!("the row {row:?}, the end of the pack {ended}");
+        let dir = fresh_dir("pair-packed-more");
+        let (pair, unlinked) = Pair::to_pack(&dir);
+        let (mut a, b) = pair.start_with(NEVER, [&SLOW, &[]]);
+        let mut packer = client(&a);
+        packer.send_call("pack", pack_now());
+        // The steps remove the first root, then `OTHER`.
+        wait_until("the first steps", || pack_steps(a.admin.unwrap()) >= 3);
+
+        // A switchover does not stop the pack, and no client of the leader.
+        let text = assert_refused(&b, "", "leader_stays");
+        assert!(text.contains("a pack runs"), "{what}: {text}");
+        let last = change(&mut client(&a), OBJECT);
+        assert!(pack_steps(a.admin.unwrap()) < GARBAGE.count() as u64);
+        a.kill();
+        drop(packer);
+        wait_no_answer(&b);
+        assert_eq!(promoted(&b, STOPPED), (2, last), "{what}");
+
+        {
+            let store = pair.a.store();
+            assert!(store.load(Oid(OTHER)).is_err(), "{what}");
+            assert_eq!(store.pack_watermark().unwrap(), Tid(unlinked), "{what}");
+            if ended {
+                store.pack(Tid(unlinked)).unwrap();
+            }
+            if let Some(row) = row {
+                let (identity, terms) = (store.identity(), store.terms());
+                store.set_standby(row, identity, &terms).unwrap();
+            }
+        }
+        let a = pair.start_a(NEVER);
+        assert!(a.standby, "{what}");
+        wait_in_sync(&b);
+        // The undo links `OTHER` again.
+        let mut conn = client(&b);
+        undo(&mut conn, unlinked);
+        assert!(load(&mut conn, OTHER).is_ok(), "{what}");
+        drop(conn);
+        check((b, &pair.b), (a, &pair.a), &[1, 2]);
+        for node in [&pair.a, &pair.b] {
+            assert!(node.store().load(Oid(OTHER)).is_ok(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_standby_leads_in_its_pack_after_a_loss_and_never_after_a_switchover() {
+    let dir = fresh_dir("pair-standby-packs");
+    let (pair, _) = Pair::to_pack(&dir);
+    let (mut a, b) = pair.start_with(NEVER, [&[], &SLOW]);
+    let mut conn = client(&a);
+    conn.call("pack", pack_now()).unwrap();
+    // This transaction is after the pack, so an undo of it is possible.
+    let (_, serial) = load(&mut conn, 0).unwrap();
+    let root = references(&[]);
+    let unlinked = commit(&mut conn, 1, &[(0, serial, root)]).unwrap();
+    // The standby confirms this commit after it heard of the pack.
+    let last = change(&mut conn, OBJECT);
+    let text = assert_refused(&b, "", "not_packed");
+    assert!(text.contains("run the command again"), "{text}");
+    // The leader did not end the work of its clients.
+    load(&mut conn, OBJECT).unwrap();
+    a.kill();
+    drop(conn);
+    wait_no_answer(&b);
+    let started = Instant::now();
+    assert_eq!(promoted(&b, STOPPED), (2, last));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "the failover took {took:?}");
+
+    let a = pair.start_a(NEVER);
+    wait_in_sync(&b);
+    let mut conn = client(&b);
+    undo(&mut conn, unlinked);
+    assert!(load(&mut conn, OBJECT).is_ok());
+    drop(conn);
+    stop(b);
+    stop(a);
+    // The new leader did not end its pack, so the next pack of the two
+    // stores removes what it left.
+    let stores = [pair.b.store(), pair.a.store()];
+    for store in &stores {
+        store.pack(store.last_transaction()).unwrap();
+        assert!(store.load(Oid(OBJECT)).is_ok());
+    }
+    assert_same(&stores[0], &stores[1], true, "the two stores");
+}
+
+#[test]
+fn a_switchover_after_a_pack_keeps_each_object_on_both_stores() {
+    let dir = fresh_dir("pair-pack-ends");
+    let (pair, _) = Pair::to_pack(&dir);
+    let (a, b) = pair.start(NEVER);
+    let mut conn = client(&a);
+    conn.call("pack", pack_now()).unwrap();
+    let (_, serial) = load(&mut conn, 0).unwrap();
+    let unlinked = commit(&mut conn, 1, &[(0, serial, references(&[]))]).unwrap();
+    let admin = b.admin.unwrap();
+    wait_until("the pack of the standby", || {
+        sample(admin, "zoe_replication_packed_tid", LABELS) > Some(0.0)
+    });
+    assert_eq!(promoted(&b, ""), (2, unlinked));
+    drop(conn);
+    wait_in_sync(&b);
+    let mut conn = client(&b);
+    undo(&mut conn, unlinked);
+    assert!(load(&mut conn, OBJECT).is_ok());
+    drop(conn);
+    check((b, &pair.b), (a, &pair.a), &[1, 2]);
+    for node in [&pair.a, &pair.b] {
+        assert!(node.store().load(Oid(OBJECT)).is_ok());
+        assert!(node.store().load(Oid(OTHER)).is_err());
+    }
 }

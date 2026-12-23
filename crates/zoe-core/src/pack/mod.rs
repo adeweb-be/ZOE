@@ -71,6 +71,20 @@
 //! So each batch stays one backend write, whole or absent, and a later
 //! pack at the same tid removes what the stopped pack left.
 //!
+//! `Store::pack_as` and `Store::pack_with_steps`, the packs of a server,
+//! also look at their stop each `LOOK` objects or rows that they read: in
+//! the mark, in the scans that select the rows of a batch, and in the marks
+//! of the finishes. No look comes between the start of a backend write and
+//! its end. A stop in the first mark leaves each row that the mark reads:
+//! the pack only closed the windows that are due and folded the log. A later
+//! stop leaves whole batches.
+//!
+//! A pack that wrote its watermark and did not end is open
+//! (`Store::open_pack`): records at or before the watermark can still be
+//! there. A standby packs after its leader, and `Store::missed_pack` tells
+//! which pack it did not end. The server gives the lead away only without
+//! such a pack (ADR 0075, section 5).
+//!
 //! The steps (ADR 0066, section 8). A step is one batch. `Store::pack` and
 //! `Store::pack_until` run in steps of at most `Options::pack_step` rows,
 //! and pause `Options::pack_pause` after each step, with no lock and no
@@ -211,6 +225,10 @@ pub const MAX_PACK_PAUSE: Duration = Duration::from_secs(1);
 /// The time between two looks of a pack at the confirmed tid.
 const CONFIRMED: Duration = Duration::from_millis(10);
 
+/// The number of objects or rows that a pack reads between two looks at its
+/// stop.
+const LOOK: usize = 1024;
+
 /// The number of record keys that one read of the key scan asks for.
 const KEY_CHUNK: usize = 4096;
 
@@ -300,6 +318,11 @@ pub(crate) struct PackState {
     /// The tid of the last pack that ended since the open. A pack that a
     /// crash stopped leaves its watermark and records at or before it.
     ended: AtomicU64,
+    /// The highest tid of a pack that raised the watermark since the open.
+    began: AtomicU64,
+    /// The highest tid of a pack of the leader that this standby must run,
+    /// or `Tid::ZERO`.
+    due: AtomicU64,
     /// The waiter of the pauses between two steps, from the store clock.
     /// The open makes it, and the store keeps it for its life, so a wake
     /// before a pause is not lost, and a wake calls no method of the
@@ -381,6 +404,8 @@ impl PackState {
             written: Mutex::default(),
             caps: Arc::default(),
             ended: AtomicU64::new(0),
+            began: AtomicU64::new(0),
+            due: AtomicU64::new(0),
             pause: PackWaker(waiter),
             #[cfg(feature = "testing")]
             hook: Mutex::default(),
@@ -418,6 +443,9 @@ pub(super) struct Steps<'s, F> {
     pause: Duration,
     /// The stop: true ends the pack or the close with `Closed`.
     stop: F,
+    /// The stop inside the mark and the scans of a pack. It says false for
+    /// a pack that stops between two steps only.
+    ends: &'s dyn Fn() -> bool,
     /// True to collect garbage.
     garbage: bool,
 }
@@ -431,6 +459,7 @@ impl<'s, F: FnMut() -> bool> Steps<'s, F> {
             size: size.max(1),
             pause: pause.min(MAX_PACK_PAUSE),
             stop,
+            ends: &|| false,
             garbage: store.pack_gc,
         }
     }
@@ -530,6 +559,10 @@ impl PackState {
     /// Note that the store holds what a whole pack at `tid` leaves.
     pub(crate) fn end(&self, tid: Tid) {
         self.ended.fetch_max(tid.0, Ordering::AcqRel);
+        let done = |due| (due <= tid.0).then_some(0);
+        let _ = self
+            .due
+            .try_update(Ordering::AcqRel, Ordering::Acquire, done);
     }
 
     /// Return the tid of the last whole pack since the open, or
@@ -537,6 +570,33 @@ impl PackState {
     pub(crate) fn ended(&self) -> Tid {
         Tid(self.ended.load(Ordering::Acquire))
     }
+
+    /// Note that the pack at `tid` raises the watermark.
+    fn begin(&self, tid: Tid) {
+        self.began.fetch_max(tid.0, Ordering::AcqRel);
+    }
+
+    /// Return the tid of the pack that raised the watermark since the open
+    /// and that is not at its end. The pack can still run.
+    pub(crate) fn unended(&self) -> Option<Tid> {
+        let began = Tid(self.began.load(Ordering::Acquire));
+        (began > self.ended()).then_some(began)
+    }
+
+    /// Note that the leader of this standby packed at `tid`.
+    pub(crate) fn owes(&self, tid: Tid) {
+        self.due.fetch_max(tid.0, Ordering::AcqRel);
+    }
+}
+
+/// A pack of a store that is not at its end (`Store::open_pack`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenPack {
+    /// A pack runs.
+    Runs,
+    /// No pack runs. The last one, at this tid, raised the watermark, then
+    /// stopped or failed.
+    Stopped(Tid),
 }
 
 impl PackState {
@@ -594,6 +654,28 @@ impl Store {
             id
         };
         PackCap { caps, id }
+    }
+
+    /// Return the pack that is not at its end since the open, or `None`. A
+    /// dry run and a close of the windows are no packs.
+    ///
+    /// Such a pack can have raised the watermark, and a stream tells of it
+    /// at its end only. So a leader with such a pack must not give its lead
+    /// away: its standby would lead with a lower watermark.
+    pub fn open_pack(&self) -> Option<OpenPack> {
+        if lock(&self.packing.written).is_some() {
+            return Some(OpenPack::Runs);
+        }
+        self.packing.unended().map(OpenPack::Stopped)
+    }
+
+    /// Return the tid of the last pack of the leader when this standby did
+    /// not end that pack since its open, or `None`. An open forgets which
+    /// packs ended, so a standby owes the last pack of its leader again
+    /// after it.
+    pub fn missed_pack(&self) -> Option<Tid> {
+        let due = Tid(self.packing.due.load(Ordering::Acquire));
+        (due > Tid::ZERO).then_some(due)
     }
 
     /// Return the handle that ends the pause between two steps of a pack
@@ -681,19 +763,41 @@ impl Store {
     /// nothing across its end: a later pack at the same tid marks again
     /// and removes what the stopped pack left.
     pub fn pack_until(&self, at: Tid, stop: impl FnMut() -> bool) -> Result<PackReport> {
-        self.pack_as(at, self.pack_gc, stop)
+        let steps = Steps::new(self, self.pack_step, self.pack_pause, stop);
+        self.pack_or_stop(at, steps, || {})
     }
 
-    /// Pack the store at `at` as `pack_until` does, with garbage collection
-    /// when `garbage` says so, whatever `Options::pack_gc` says. A standby
-    /// packs as its leader did (`Store::apply`).
-    pub fn pack_as(
+    /// Pack the store at `at` in steps, as `pack` does, and stop soon after
+    /// `stop` returns true. `step` runs after the pause of each step, before
+    /// `stop`.
+    ///
+    /// The pack calls `stop` after each step, as `pack_until` does, and also
+    /// each time that it read about 1,000 objects or rows. So a stop does not
+    /// wait for the end of the mark. `stop` can run under the commit
+    /// sequencer, so it must be cheap and must not call the store. The pack
+    /// ends with `Closed`. A pack that stops in its mark removed nothing: it
+    /// only closed the windows that are due and folded the log. Else the
+    /// rules of `pack_until` apply.
+    pub fn pack_with_steps(
         &self,
         at: Tid,
-        garbage: bool,
-        stop: impl FnMut() -> bool,
+        stop: impl Fn() -> bool,
+        mut step: impl FnMut(),
     ) -> Result<PackReport> {
-        let mut steps = Steps::new(self, self.pack_step, self.pack_pause, stop);
+        let mut steps = Steps::new(self, self.pack_step, self.pack_pause, || {
+            step();
+            stop()
+        });
+        steps.ends = &stop;
+        self.pack_or_stop(at, steps, || {})
+    }
+
+    /// Pack the store at `at` as `pack_with_steps` does, with garbage
+    /// collection when `garbage` says so, whatever `Options::pack_gc` says.
+    /// A standby packs as its leader did (`Store::apply`).
+    pub fn pack_as(&self, at: Tid, garbage: bool, stop: impl Fn() -> bool) -> Result<PackReport> {
+        let mut steps = Steps::new(self, self.pack_step, self.pack_pause, &stop);
+        steps.ends = &stop;
         steps.garbage = garbage;
         self.pack_or_stop(at, steps, || {})
     }
@@ -753,6 +857,7 @@ impl Store {
         self.backend.fold(last)?;
         let mut pack = Pack::new(self, tid, (tid > watermark).then_some(tid));
         pack.gc = steps.garbage;
+        pack.ends = steps.ends;
         let own = pack.rows().pack_watermark()?;
         (pack.window, pack.header) = self.window_of_pack(tid, own, now)?;
         pack.report.window = pack.window;
@@ -816,7 +921,9 @@ impl Store {
         self.notes.state(Note::Packed {
             tid,
             garbage: steps.garbage,
-            last: self.last_transaction(),
+            // A commit that waits for its confirmation counts too: the pack
+            // kept what it links.
+            last: self.last_committed(),
         });
         self.packing.end(tid);
         self.notes.wake();
@@ -1026,6 +1133,11 @@ struct Pack<'s> {
     sweep: keep::Sweep,
     /// True when the rows hold the table `vectors`, once the plan read it.
     has_vectors: Option<bool>,
+    /// The stop of the pack inside its mark and its scans.
+    ends: &'s dyn Fn() -> bool,
+    /// The objects and rows that the pack read since the last look at
+    /// `ends`.
+    read: usize,
     report: PackReport,
 }
 
@@ -1102,8 +1214,25 @@ impl<'s> Pack<'s> {
             keeping: Keeping::new(store.pack_keep),
             sweep: keep::Sweep::default(),
             has_vectors: None,
+            ends: &|| false,
+            read: 0,
             report: PackReport::default(),
         }
+    }
+
+    /// Count one object or row that the pack reads, and look at the stop
+    /// each `LOOK` of them. Fail with `Closed` when it returns true. No
+    /// backend write of the caller is open.
+    fn look(&mut self) -> Result<()> {
+        self.read += 1;
+        if self.read < LOOK {
+            return Ok(());
+        }
+        self.read = 0;
+        if (self.ends)() {
+            return Err(ZoeError::Closed);
+        }
+        Ok(())
     }
 
     /// Return the backend whose rows the scans read: the overlay of a fork,
@@ -1144,6 +1273,7 @@ impl<'s> Pack<'s> {
                 break;
             };
             for &(oid, tid) in &keys {
+                self.look()?;
                 has_older |= tid <= self.tid;
                 if tid > self.tid
                     && tid <= last
@@ -1169,6 +1299,7 @@ impl<'s> Pack<'s> {
             if !self.reachable.insert(oid) {
                 continue;
             }
+            self.look()?;
             if let Some(record) = self.store.backend.load_before(oid, before)? {
                 self.references(oid, record.tid, &record.data, &mut todo)?;
             }
@@ -1183,6 +1314,7 @@ impl<'s> Pack<'s> {
         for (tid, oids, marks) in self.store.packing.take() {
             self.keeping.note(marks);
             for oid in oids {
+                self.look()?;
                 self.written.insert(oid);
                 if self.gc
                     && let Some(data) = self.store.backend.load_serial(oid, tid)?
@@ -1251,6 +1383,7 @@ impl<'s> Pack<'s> {
                 break;
             }
             for keys in keys.chunk_by(|a, b| a.0 == b.0) {
+                self.look()?;
                 let oid = keys[0].0;
                 let older: Vec<Tid> = keys
                     .iter()
@@ -1351,6 +1484,7 @@ impl<'s> Pack<'s> {
         }
         let stored = self.rows().pack_watermark()?;
         if let Some(watermark) = self.watermark {
+            self.store.packing.begin(self.tid);
             write.put_pack_watermark(watermark.max(stored))?;
         }
         if let Some(header) = self.header {
@@ -1528,6 +1662,7 @@ impl<'s> Pack<'s> {
         let mut empty = Vec::new();
         let mut next = None;
         for row in backend.iter_txns(from, before) {
+            self.look()?;
             let row = row?;
             if row.oid_count == 0 && !self.kept_tids.contains(&row.tid) {
                 if !backend.indexed_tids(row.tid, row.tid, 1)?.is_empty() {
@@ -1626,6 +1761,7 @@ impl<'s> Pack<'s> {
             let page = self.rows().text_rows(from, Unbounded, DELTA_CHUNK)?;
             self.deltas.done = page.len() < DELTA_CHUNK;
             for (key, frame) in &page {
+                self.look()?;
                 self.scan_delta(key, frame)?;
             }
             if let Some((last, _)) = page.into_iter().last() {

@@ -25,6 +25,13 @@
 //!    (`notes`), or the whole state when notes are lost. The part ends
 //!    only when each commit that it gave is confirmed.
 //!
+//! A pack removes rows without a transaction, so the live part tells of each
+//! pack after its end (`Streamed::Packed`), and after a state of the last pack
+//! when the stream did not tell of it. Its place is after the last commit
+//! that the store held then, also one that waits for its confirmation: the
+//! pack kept what that commit links, and the watermark of the state comes
+//! before that commit.
+//!
 //! A standby applies the stream (`apply`).
 //!
 //! The caller lets no pack run while `Stream::is_live` is false: a pack
@@ -291,7 +298,7 @@ pub enum Streamed {
     },
     /// Rows outside a transaction.
     Rows(Rows),
-    /// A pack ended.
+    /// A pack ended, now or before the state of the stream.
     Packed {
         /// The tid of the pack.
         tid: Tid,
@@ -373,6 +380,9 @@ pub struct Stream {
     confirmed: bool,
     /// True to give the start of a catch-up in the live part.
     announces: bool,
+    /// The tid of the last pack that the reader knows from this stream, or
+    /// `Tid::ZERO`.
+    told: Tid,
 }
 
 impl Stream {
@@ -510,6 +520,7 @@ impl Store {
             pending: Pending::default(),
             confirmed: false,
             announces: false,
+            told: Tid::ZERO,
         })
     }
 
@@ -635,7 +646,10 @@ impl Store {
             // it. So the snapshot holds the commits of the notes that are
             // lost here.
             stream.take_notes();
-            whole |= std::mem::take(&mut stream.pending.lost);
+            if std::mem::take(&mut stream.pending.lost) {
+                // The note of a pack can be among them.
+                (whole, stream.told) = (true, Tid::ZERO);
+            }
             self.fold()?;
             let (tables, published) = {
                 let _outbox = self.lock_outbox();
@@ -651,6 +665,7 @@ impl Store {
             if stream.pending.lost {
                 continue;
             }
+            self.pack_after_state(stream, from)?;
             // The commits after the snapshot keep their notes: the live part
             // can come too late for them.
             let after = stream
@@ -665,6 +680,31 @@ impl Store {
             };
             return Ok(State::new(tables, published, sections));
         }
+    }
+
+    /// Tell the reader of `stream` in the live part of the last pack that
+    /// ended, when the stream did not: the state has its watermark, and the
+    /// reader can have missed the pack. A commit that waits for its
+    /// confirmation is after the state, and the pack kept what it links. So
+    /// the reader packs after each commit that the store holds now. A pack
+    /// that did not end tells of itself at its end. A copy, which starts at
+    /// `Tid::ZERO`, holds what a pack left that
+    /// ended before it.
+    fn pack_after_state(&self, stream: &mut Stream, from: Tid) -> Result<()> {
+        let tid = self.backend.pack_watermark()?;
+        if from == Tid::ZERO && self.packing.ended() >= tid {
+            stream.told = tid;
+            return Ok(());
+        }
+        let waits = |&(packed, ..): &(Tid, bool, Tid)| packed >= tid;
+        let told = stream.told >= tid || stream.pending.packed.iter().any(waits);
+        if !told && self.packing.unended() != Some(tid) {
+            // No row tells if that pack collected garbage. The two servers
+            // have the same options.
+            let packed = (tid, self.pack_gc, self.last_committed());
+            stream.pending.packed.push_back(packed);
+        }
+        Ok(())
     }
 
     /// Return the transaction `txn` of the tables with its blob records and
@@ -827,6 +867,7 @@ impl Store {
             && last <= position
         {
             stream.pending.packed.pop_front();
+            stream.told = stream.told.max(tid);
             out.push(ITEM_FIXED, Streamed::Packed { tid, garbage });
         }
         let noted = &mut stream.pending.noted;

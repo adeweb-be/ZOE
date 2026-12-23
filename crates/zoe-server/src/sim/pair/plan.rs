@@ -2,9 +2,10 @@
 //! the steps of each round.
 //!
 //! The first round has the faults of a pair that keeps its leader (`add`),
-//! and the second one changes the leader (`change`). The one round of a run
-//! with an election has the faults of `elect`. A step names a server by its
-//! role at the moment at which the step runs (`Who`).
+//! and the second one changes the leader (`change`), in some seeds beside a
+//! pack. The one round of a run with an election has the faults of `elect`. A
+//! step names a server by its role at the moment at which the step runs
+//! (`Who`).
 //!
 //! A new kind of step is a variant of `Step`. `Driver::perform` runs it, and
 //! `round` or `elected` puts it into the rounds.
@@ -22,11 +23,22 @@ const KINDS: u64 = 12;
 
 /// The kinds of steps that `change` knows. The second round of the seed `n`
 /// has the kind `n % CHANGES`.
-const CHANGES: u64 = 9;
+const CHANGES: u64 = 13;
+
+/// The first kind of `change` with a pack beside the change. The kinds after
+/// it have one too.
+const PACKED: u64 = 9;
+
+/// The kind of `change` in which a client links an object again while the
+/// link is slow. Its packs are short.
+const LINKED: u64 = 12;
 
 /// The kinds of steps that `elect` knows. The run of the seed `n` has the kind
 /// `n % ELECTIONS`.
-const ELECTIONS: u64 = 14;
+const ELECTIONS: u64 = 15;
+
+/// The kind of `elect` with a pack beside the loss of the leader.
+const ELECTED_PACK: u64 = 14;
 
 /// The settings of the two stores of a run. Both servers have the same
 /// ones, as ADR 0075 asks.
@@ -46,17 +58,42 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    /// Return the settings of `seed`.
-    pub(super) fn new(seed: u64, rng: &mut Rng) -> Self {
+    /// Return the settings of `seed`, in a pair with an election when `elects`
+    /// says so.
+    pub(super) fn new(seed: u64, elects: bool, rng: &mut Rng) -> Self {
         // A long catch-up needs more than a store of a run holds with the
         // bound of production.
         let long = seed % KINDS == 2 || rng.chance(0.5);
-        Self {
+        let settings = Self {
             pack_gc: rng.chance(0.6),
             pack_step: 1 + rng.below(4) as usize,
-            pack_pause: rng.between(Duration::from_millis(1), Duration::from_millis(20)),
+            pack_pause: rng.between(ms(1), ms(20)),
             small_log: rng.chance(0.5),
             catch_up: (if long { 2 << 10 } else { 64 << 20 }, 6 << 10),
+        };
+        let packs = if elects {
+            seed % ELECTIONS == ELECTED_PACK
+        } else {
+            seed % CHANGES >= PACKED
+        };
+        if !packs {
+            return settings;
+        }
+        if !elects && seed % CHANGES == LINKED {
+            // The standby removes an object before the next commit reaches it.
+            return Self {
+                pack_gc: true,
+                pack_step: 8,
+                ..settings
+            };
+        }
+        // A person and a leader need more than 100 ms for a command, and it
+        // must come in the pack.
+        Self {
+            pack_gc: true,
+            pack_step: 1 + settings.pack_step,
+            pack_pause: ms(200) + 10 * settings.pack_pause,
+            ..settings
         }
     }
 
@@ -144,6 +181,10 @@ pub(super) enum Stage {
     Away,
     /// A pack runs on it.
     Packs,
+    /// A pack runs on it, and removed an object that a client unlinked and can
+    /// link again by an undo. Only a `Moment` has this stage: `Packs` is the
+    /// one of the server.
+    Removed,
 }
 
 /// A server, by its role when a step runs.
@@ -209,8 +250,13 @@ pub(super) enum Step {
     /// transactions. Without it, the pack is at the last tid.
     Pack { back: Option<Duration> },
     /// Give the command of a person `commands` times at the same moment, to
-    /// the server or, without `who`, to both servers.
-    Promote { who: Option<Who>, commands: usize },
+    /// the server or, without `who`, to both servers. With `at`, the command
+    /// waits for that moment of that server.
+    Promote {
+        who: Option<Who>,
+        commands: usize,
+        at: Option<(Who, Moment)>,
+    },
     /// Hold the server back for `length` at the next `at`: no task and no
     /// thread of it runs, and its connections stay open. With `stands`, its
     /// monotonic clock stands still meanwhile, else it jumps at the end.
@@ -264,14 +310,18 @@ pub(super) fn round(seed: u64, round: usize, commits: usize, rng: &mut Rng) -> V
             add(kind, commits, rng, &mut steps);
         }
     } else {
-        change(seed % CHANGES, commits, rng, &mut steps);
-        if rng.chance(0.4) {
-            let kind = rng.below(CHANGES);
-            change(kind, commits, rng, &mut steps);
-        }
-        if rng.chance(0.5) {
-            let kind = rng.below(KINDS);
-            add(kind, commits, rng, &mut steps);
+        let kind = seed % CHANGES;
+        change(kind, commits, rng, &mut steps);
+        // Another pack hides that one server packed more than the other.
+        if kind < PACKED {
+            if rng.chance(0.4) {
+                let kind = rng.below(CHANGES);
+                change(kind, commits, rng, &mut steps);
+            }
+            if rng.chance(0.5) {
+                let kind = rng.below(KINDS);
+                add(kind, commits, rng, &mut steps);
+            }
         }
     }
     // The sort keeps the order of the steps of one kind.
@@ -283,9 +333,12 @@ pub(super) fn round(seed: u64, round: usize, commits: usize, rng: &mut Rng) -> V
 /// The clients commit about `commits` transactions in it.
 pub(super) fn elected(seed: u64, commits: usize, rng: &mut Rng) -> VecDeque<Planned> {
     let mut steps = Vec::new();
-    elect(seed % ELECTIONS, commits, rng, &mut steps);
-    // A round in which only the Lease fails stays so.
-    if !steps.iter().all(|planned| planned.step.is_lone()) {
+    let kind = seed % ELECTIONS;
+    elect(kind, commits, rng, &mut steps);
+    // A round in which only the Lease fails stays so. Another pack hides that
+    // one server packed more than the other.
+    let lone = steps.iter().all(|planned| planned.step.is_lone());
+    if !lone && kind != ELECTED_PACK {
         if rng.chance(0.4) {
             let kind = rng.below(ELECTIONS);
             elect(kind, commits, rng, &mut steps);
@@ -313,6 +366,26 @@ fn stop(rng: &mut Rng, who: Who, stage: Option<Stage>, most: u64, down: Duration
         people: None,
     }
 }
+
+/// Return the loss of the leader once its pack removed an object that a client
+/// can link again by an undo. A loss of the power can lose the removals too,
+/// so the process is killed.
+fn stop_in_pack(down: Duration, people: Option<People>) -> Step {
+    Step::Stop {
+        who: Who::Leader,
+        power: false,
+        of: None,
+        at: REMOVED,
+        down,
+        people,
+    }
+}
+
+/// The moment at which a pack removed an object that a client unlinked.
+const REMOVED: Moment = Moment {
+    stage: Some(Stage::Removed),
+    steps: 0,
+};
 
 /// Return a cut of the link, or only of the connections that `from` opens.
 fn cut(length: Duration, silent: bool, from: Option<Who>) -> Step {
@@ -416,7 +489,12 @@ fn change(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
     let mut plan = |after, step| steps.push(Planned { after, step });
     let leader = Who::Leader;
     let standby = Who::Standby;
-    let promote = |who, commands| Step::Promote { who, commands };
+    let promote = |who, commands| Step::Promote {
+        who,
+        commands,
+        at: None,
+    };
+    let pack = Step::Pack { back: None };
     let fails = |rng: &mut Rng, down, after, both| Step::Stop {
         who: leader,
         power: rng.chance(0.5),
@@ -531,6 +609,50 @@ fn change(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
             plan(after, cut(length, rng.chance(0.3), Some(leader)));
             let down = rng.between(ms(50), ms(2_000));
             plan(after, stop(rng, leader, Some(Stage::Leads), 100, down));
+        }
+        // The leader is lost in its pack, and returns when the other server
+        // leads. That one packed less, so it takes an undo that links an object
+        // which the old leader lacks.
+        9 => {
+            plan(after + 4, pack);
+            let down = rng.between(ms(8_000), ms(20_000));
+            let people = People {
+                after: rng.between(ms(0), ms(3_000)),
+                both: false,
+            };
+            plan(after + 4, stop_in_pack(down, Some(people)));
+        }
+        // A person promotes the standby while a pack runs, on the leader or on
+        // the standby.
+        10 | 11 => {
+            plan(after + 4, pack);
+            let packs = Moment {
+                stage: Some(Stage::Packs),
+                steps: rng.below(8),
+            };
+            let of = if kind == 10 { leader } else { standby };
+            let promote = Step::Promote {
+                who: Some(standby),
+                commands: 1,
+                at: Some((of, packs)),
+            };
+            plan(after + 4, promote);
+        }
+        // A commit links an object again during a pack, and waits for its
+        // confirmation on a slow link. The link ends for a moment, so the
+        // standby hears of the pack in a catch-up. Then it leads.
+        LINKED => {
+            let delay = rng.between(ms(300), ms(600));
+            plan(after, Step::SlowLink { delay });
+            plan(after + 4, pack);
+            let cut = Step::Cut {
+                length: rng.between(ms(200), ms(1_000)),
+                silent: false,
+                from: None,
+                at: Some(REMOVED),
+            };
+            plan(after + 4, cut);
+            plan(later + 2, promote(Some(standby), 1));
         }
         // The standby does not reach the leader, which still reaches it.
         _ => {
@@ -653,9 +775,10 @@ fn elect(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
             plan(after + 6, fails);
         }
         // The writes of the Lease land late and out of their order, while the
-        // standby goes and comes back, and the leader fails.
+        // standby goes and comes back, and the leader fails. A write lands late
+        // when its way is longer than `REQUEST_TIMEOUT`.
         10 => {
-            let way = rng.between(ms(1_000), ms(6_000));
+            let way = rng.between(ms(3_000), ms(6_000));
             plan(after, Step::SlowLease { way, length: long });
             let away = rng.between(ms(5_000), ms(14_000));
             plan(after, stop(rng, standby, Some(Stage::Live), 50, away));
@@ -687,6 +810,13 @@ fn elect(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
                 pause(rng, standby, Stage::Takes, 25, length)
             };
             plan(after, fails);
+        }
+        // The leader is lost in its pack, and returns when the other server
+        // took the Lease and leads. That one packed less.
+        ELECTED_PACK => {
+            plan(after + 4, Step::Pack { back: None });
+            let down = rng.between(ms(12_000), ms(25_000));
+            plan(after + 4, stop_in_pack(down, None));
         }
         // The wall clocks jump while the leader fails or pauses.
         _ => {
@@ -775,6 +905,44 @@ mod tests {
                 _ => false,
             });
             assert!(changes, "{seed}: {steps:?}");
+        }
+    }
+
+    /// Each seed of these kinds has one pack, and no other step can hide what
+    /// it does.
+    #[test]
+    fn some_seeds_have_a_pack_beside_a_change_of_the_leader() {
+        let at = |seed, elects: bool| {
+            let mut rng = Rng::new(seed);
+            let settings = Settings::new(seed, elects, &mut rng);
+            let steps = if elects {
+                elected(seed, 36, &mut rng)
+            } else {
+                round(seed, 1, 24, &mut rng)
+            };
+            let packs = |planned: &&Planned| matches!(planned.step, Step::Pack { .. });
+            assert_eq!(steps.iter().filter(packs).count(), 1, "{seed}: {steps:?}");
+            assert!(settings.pack_gc, "{seed}: {settings:?}");
+            let moments = steps.iter().filter_map(|planned| match planned.step {
+                Step::Stop { at, .. } => at.stage,
+                Step::Cut { at, .. } => at?.stage,
+                Step::Promote { at, .. } => at?.1.stage,
+                _ => None,
+            });
+            moments.collect::<Vec<_>>()
+        };
+        for (kind, stage) in [
+            (PACKED, Stage::Removed),
+            (10, Stage::Packs),
+            (11, Stage::Packs),
+            (LINKED, Stage::Removed),
+        ] {
+            for seed in [kind, kind + CHANGES, kind + 2 * CHANGES] {
+                assert_eq!(at(seed, false), [stage], "{seed}");
+            }
+        }
+        for seed in [ELECTED_PACK, ELECTED_PACK + ELECTIONS] {
+            assert_eq!(at(seed, true), [Stage::Removed], "{seed}");
         }
     }
 

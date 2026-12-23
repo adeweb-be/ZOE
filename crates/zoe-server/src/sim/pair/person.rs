@@ -96,6 +96,19 @@ impl Person {
                 let (code, text) = (refused.code, refused.text);
                 state.trace(format!("{name} is not promoted: {code}: {text}"));
                 state.pair.count("a refused promotion");
+                match code {
+                    "leader_stays" if text.contains("pack") => {
+                        state
+                            .pair
+                            .count("a promotion refused in a pack of the leader");
+                    }
+                    "not_packed" => {
+                        state
+                            .pair
+                            .count("a promotion refused in a pack of the standby");
+                    }
+                    _ => {}
+                }
                 // A server that stops can have the new term on its disk, and
                 // one that leads can open its port just after this.
                 let server = &mut state.pair.nodes[self.node];

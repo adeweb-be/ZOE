@@ -1191,9 +1191,9 @@ impl Session {
     /// counts the steps.
     ///
     /// When the server stops, or a drain of the storage closes the
-    /// connection, the pack stops between two steps and fails with
-    /// `StorageError`. The stop wakes the pause of the step, so the pack
-    /// ends at once. It does not stop during the mark. The store
+    /// connection, the pack stops between two steps or in its mark, and
+    /// fails with `StorageError`. The stop wakes the pause of the step, so
+    /// the pack ends soon after it (`Store::pack_with_steps`). The store
     /// keeps what the pack did not remove, and the next pack marks again
     /// and removes it.
     fn pack(&self, args: Args<'_>) -> Result<Value, Fault> {
@@ -1205,12 +1205,11 @@ impl Session {
         let tid = tid.min(invalidations.published());
         let stopping = &self.stopping;
         let steps = &self.storage.metrics.pack_steps;
-        // The stop runs after each step of the pack: it counts the step.
+        let step = || {
+            steps.fetch_add(1, Ordering::Relaxed);
+        };
         self.store
-            .pack_until(tid, || {
-                steps.fetch_add(1, Ordering::Relaxed);
-                stopping.is_set()
-            })
+            .pack_with_steps(tid, || stopping.is_set(), step)
             .map_err(|error| match error {
                 ZoeError::Closed => self.pack_stopped(),
                 error => Fault::of_pack(&error),

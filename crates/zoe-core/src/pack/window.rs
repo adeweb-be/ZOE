@@ -375,7 +375,14 @@ impl Store {
     /// header that does not read is `Format`. A fork gives the windows of
     /// its overlay.
     pub fn pack_windows(&self) -> Result<Vec<PackWindow>> {
-        Ok(self.walk_windows(false)?.windows)
+        self.pack_windows_until(|| false)
+    }
+
+    /// Return the windows of the store, as `pack_windows` does, or fail with
+    /// `Closed` soon after `stop` returns true. The walk reads each row of
+    /// each window, and calls `stop` each 1,000 rows.
+    pub fn pack_windows_until(&self, stop: impl Fn() -> bool) -> Result<Vec<PackWindow>> {
+        Ok(self.walk_windows(false, &stop)?.windows)
     }
 
     /// Tell whether the store holds a row of a retention window: a header,
@@ -393,14 +400,14 @@ impl Store {
     /// does not read is a finding with its pack tid, and its window is
     /// damaged (ADR 0066, section 3).
     pub fn verify_windows(&self) -> Result<WindowCheck> {
-        self.walk_windows(true)
+        self.walk_windows(true, &|| false)
     }
 
     /// Walk every row of the windows. With `deep`, decode each frame and
     /// each frame inside it, and give a finding for each one that fails, a
     /// header included. Without it, a header that does not read fails the
-    /// walk.
-    fn walk_windows(&self, deep: bool) -> Result<WindowCheck> {
+    /// walk. The walk fails with `Closed` when `stop` returns true.
+    fn walk_windows(&self, deep: bool, stop: &dyn Fn() -> bool) -> Result<WindowCheck> {
         let rows = self.own_rows();
         let frames = rows.frames();
         let mut windows: BTreeMap<Tid, PackWindow> = BTreeMap::new();
@@ -409,6 +416,9 @@ impl Store {
         loop {
             let from = after.as_deref().map_or(Unbounded, Excluded);
             let chunk = rows.window_rows(from, Unbounded, BATCH)?;
+            if stop() {
+                return Err(ZoeError::Closed);
+            }
             for (key, bytes) in &chunk {
                 if key.first() == Some(&0) {
                     let pack = key

@@ -17,6 +17,9 @@
 //!   transaction used;
 //! - a leader holds each commit that it acknowledged in its lead.
 //!
+//! The transactions of a `client::Linker` have no label, because a pack can
+//! remove their rows. `lacks` checks what they leave.
+//!
 //! No two servers acknowledge commits in one term. With an election, no
 //! person gives up a commit, so the history has each acknowledged commit.
 //!
@@ -32,7 +35,7 @@ use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Oid, Standby, Store, Tid, ZoeError};
 
 use super::super::read_blob;
-use super::client::{BLOBS, CONSUMER, DURABLE, EPHEMERAL, LARGE, SEQUENCE, TOPIC};
+use super::client::{self, BLOBS, CONSUMER, DURABLE, EPHEMERAL, LARGE, SEQUENCE, TOPIC};
 use super::name;
 use crate::sim::common::OIDS;
 
@@ -104,8 +107,14 @@ impl Seen {
     /// Note the commit `label`, which the server and the term of `by`
     /// acknowledged with `tid`.
     pub(super) fn acknowledge(&mut self, label: &str, tid: u64, by: Leads) {
-        self.leads(by);
         self.acked.insert(label.to_owned(), Acked { tid, by });
+        self.saw(tid, by);
+    }
+
+    /// Note that a client saw the server and the term of `by` acknowledge a
+    /// commit with `tid`.
+    pub(super) fn saw(&mut self, tid: u64, by: Leads) {
+        self.leads(by);
         if self.counts(by) {
             let newest = self.newest.entry(by.1).or_default();
             *newest = tid.max(*newest);
@@ -437,7 +446,8 @@ impl Snapshot {
         for transaction in store.iterator(None, None)? {
             let transaction = transaction?;
             let label = String::from_utf8_lossy(&transaction.description).into_owned();
-            // The transactions before the clients have no label.
+            // The transactions before the clients and those of a linker have
+            // no label.
             if !label.is_empty() {
                 rows.push((transaction.tid.0, label));
             }
@@ -475,6 +485,33 @@ pub(super) fn compare(leader: &Store, standby: &Store) -> Result<Vec<String>, Zo
     let mut found = differences(&contents(leader)?, &contents(standby)?);
     found.retain(|row| row.of != "outbox" || !read.contains(&row.key));
     Ok(found.iter().map(|row| format!("{row:?}")).collect())
+}
+
+/// Return each object that `store` does not hold and that its root reaches,
+/// with the object that names it. The root of the run names oids that no
+/// transaction wrote, so an object that only the root names can be missing.
+pub(super) fn lacks(store: &Store) -> Result<Vec<String>, ZoeError> {
+    const ROOT: u64 = 0;
+    let mut found = Vec::new();
+    let mut known = BTreeSet::from([ROOT]);
+    let mut next = vec![(ROOT, ROOT)];
+    while let Some((oid, by)) = next.pop() {
+        let data = match store.load(Oid(oid)) {
+            Ok((data, _)) => data,
+            Err(ZoeError::NotFound { .. }) if by == ROOT && oid != ROOT => continue,
+            Err(ZoeError::NotFound { .. }) => {
+                found.push(format!("the object {oid}, which {by} names"));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for named in client::named(&data) {
+            if known.insert(named) {
+                next.push((named, oid));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Return the findings on `store`, whose files are on `disk`. The root of
@@ -619,6 +656,26 @@ mod tests {
         assert_eq!(held(&seen, (1, 2)), (30, 30));
         assert_eq!(held(&seen, (0, 3)), (30, 30));
         assert_eq!(seen.known(2, (0, 3)), 0);
+    }
+
+    #[test]
+    fn a_store_lacks_an_object_that_its_root_reaches() {
+        let options = zoe_core::Options::default();
+        let store = Store::open_full(MemVfs::new(), zoe_core::SystemClock, options).unwrap();
+        let commit = |records: &[(u64, Vec<u8>)]| {
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            for (oid, data) in records {
+                txn.store(Oid(*oid), Tid::ZERO, data).unwrap();
+            }
+            txn.vote().unwrap();
+            txn.finish().unwrap();
+        };
+        // No transaction writes the object 3, which only the root names.
+        let names = |oids: &[u64]| client::names(oids.iter().copied());
+        commit(&[(0, names(&[1, 2, 3])), (1, names(&[])), (2, names(&[4]))]);
+        assert_eq!(lacks(&store).unwrap(), ["the object 4, which 2 names"]);
+        commit(&[(4, names(&[2]))]);
+        assert_eq!(lacks(&store).unwrap(), Vec::<String>::new());
     }
 
     #[test]

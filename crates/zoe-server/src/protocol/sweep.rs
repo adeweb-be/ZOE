@@ -24,8 +24,9 @@
 //! leaves the watermark as it is: `zoe_pack_steps_total` shows it.
 //!
 //! After the stop, the runner starts no round, and a round reads nothing
-//! more after its sweep steps or its close: a walk reads every row of
-//! every window, and the stop does not wait for it.
+//! more after its sweep steps or its close. A walk reads every row of every
+//! window, and the stop ends it too: a standby that takes the lead waits for
+//! the end of its round.
 //!
 //! Between two rounds, the task keeps only weak references to the stores.
 //! A round holds the store of its steps. The task is not a task of the
@@ -112,8 +113,8 @@ impl NamedStorage {
 /// Run one round of the sweep on the store `name`: the sweep steps, the
 /// close of the retention windows that are due, then the reads of the
 /// metrics. `walked` holds the steps of the packs of the clients before
-/// the last walk of the windows. The stop ends the round after the sweep
-/// steps or after the close.
+/// the last walk of the windows. The stop ends the round after a sweep
+/// step, after a step of the close or in the walk.
 pub(super) fn round(
     name: &str,
     store: &Store,
@@ -130,7 +131,7 @@ pub(super) fn round(
         return;
     }
     measure(name, store, metrics);
-    measure_windows(name, store, metrics, walked, closed);
+    measure_windows(name, store, metrics, walked, closed, stopping);
 }
 
 /// Run sweep steps on `store` while each reaches `SWEEP_LIMIT`, until the
@@ -182,8 +183,15 @@ fn close(name: &str, store: &Store, stopping: &Stopping) -> bool {
 ///
 /// A pack counts a step after the write of the step. The walk reads the
 /// count before it reads the rows, so a step that the walk does not see
-/// makes the next round walk again.
-fn measure_windows(name: &str, store: &Store, metrics: &Metrics, walked: &AtomicU64, closed: bool) {
+/// makes the next round walk again. The stop ends the walk.
+fn measure_windows(
+    name: &str,
+    store: &Store,
+    metrics: &Metrics,
+    walked: &AtomicU64,
+    closed: bool,
+    stopping: &Stopping,
+) {
     let Ok(watermark) = store.pack_watermark() else {
         return;
     };
@@ -194,12 +202,13 @@ fn measure_windows(name: &str, store: &Store, metrics: &Metrics, walked: &Atomic
     {
         return;
     }
-    match store.pack_windows() {
+    match store.pack_windows_until(|| stopping.is_set()) {
         Ok(windows) => {
             let bytes = windows.iter().map(|window| window.bytes).sum();
             metrics.set_pack_window_bytes(watermark, bytes);
             walked.store(steps, Ordering::Relaxed);
         }
+        Err(ZoeError::Closed) => {}
         Err(error) => {
             tracing::warn!(storage = name, error = %error, "the retention windows do not read");
         }
@@ -265,24 +274,44 @@ mod tests {
         assert_eq!(report.window, Some(store.last_transaction()));
         let metrics = Metrics::default();
         let walked = AtomicU64::new(0);
-        measure_windows("1", &store, &metrics, &walked, false);
+        measure_windows("1", &store, &metrics, &walked, false, &stopping);
         let bytes = metrics.pack_window_bytes();
         assert!(bytes > 0);
 
         // Before its close time, the window stays.
         clock.advance(Duration::from_secs(86_399));
         assert!(!close("1", &store, &stopping));
-        measure_windows("1", &store, &metrics, &walked, false);
+        measure_windows("1", &store, &metrics, &walked, false, &stopping);
         assert_eq!(metrics.pack_window_bytes(), bytes);
         assert_eq!(store.pack_windows().unwrap().len(), 1);
 
         // At its close time, the sweep removes it.
         clock.advance(Duration::from_secs(1));
         assert!(close("1", &store, &stopping));
-        measure_windows("1", &store, &metrics, &walked, true);
+        measure_windows("1", &store, &metrics, &walked, true, &stopping);
         assert_eq!(metrics.pack_window_bytes(), 0);
         assert!(store.pack_windows().unwrap().is_empty());
         assert!(store.pack_revert().is_err());
+    }
+
+    /// A standby that takes the lead waits for the end of its round.
+    #[test]
+    fn a_stop_ends_the_walk_of_the_windows() {
+        let options = Options {
+            pack_retention: 1,
+            ..Options::default()
+        };
+        let store = Store::open_full(MemVfs::new(), ManualClock::new(), options).unwrap();
+        let root = zoe_core::testing::commit_root(&store);
+        store.pack(root).unwrap();
+        let (signal, stopping) = Stopping::new();
+        let (metrics, walked) = (Metrics::default(), AtomicU64::new(0));
+        signal.send_replace(true);
+        measure_windows("1", &store, &metrics, &walked, false, &stopping);
+        assert_eq!(metrics.pack_window_seen(), None);
+        let (_signal, stopping) = Stopping::new();
+        measure_windows("1", &store, &metrics, &walked, false, &stopping);
+        assert_eq!(metrics.pack_window_seen(), Some(root));
     }
 
     /// A stop during the close of the windows ends the close between two

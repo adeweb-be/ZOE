@@ -94,7 +94,7 @@ Lines to look for:
 | `the store led before its peer` | an old leader came back, and removed the commits after `cut_after`, which no client saw |
 | `the read port is open`, `the read port is closed` | the clients that only read come and go: the port closes when a standby takes what it missed (see [Reads from both servers](server.md#reads-from-both-servers)) |
 | `the peer leads too, in the same term` | two servers lead one store. Stop one of them (see [Change the leader](server.md#change-the-leader)) |
-| `the leader packed what the standby misses: a new copy replaces the store` | the standby was away during a pack, and copies the whole store again |
+| `the store cannot go on after a pack of the leader or of its own: a new copy replaces the store` | the standby was away during a pack, or an old leader packed more than the new one. It copies the whole store again |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.
 

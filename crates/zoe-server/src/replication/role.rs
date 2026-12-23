@@ -38,6 +38,14 @@
 //! only when its store ends at the tid of the answer. After a lost answer,
 //! both servers are standbys, and the next promotion ends that.
 //!
+//! **A pack refuses a switchover.** The new leader must not have a lower pack
+//! watermark than the old one: the old one would take a new copy
+//! (`terms::next_step`). Each side looks at its own store. The leader keeps
+//! the lead while one of its packs did not end (`leading::open_pack`), and
+//! the standby does not ask while it did not end the pack of its leader
+//! (`Store::missed_pack`). A promotion after the loss of the leader waits for
+//! no pack: a new copy costs less than a site that is down.
+//!
 //! **With an election** (`elected`), the Lease gives the word of the person.
 //! A server then leads only after a write of the Lease, and a person promotes
 //! nothing.
@@ -63,7 +71,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use zoe_core::{Identity, Standby as Row, Standing, Store, Tid};
 
 use super::leader::Leader;
-use super::leading::{Kept, Leading, Solo, Word};
+use super::leading::{Kept, Leading, Solo, Word, open_pack};
 use super::message::{Follows, Hello, Welcome};
 use super::port::{Doing, LEADS, OPENS, Port, STANDBY, STOPPING, WAITING, standing};
 use super::reader::{self, Reader};
@@ -799,7 +807,35 @@ impl Role {
         }
     }
 
+    /// Refuse a switchover while the store of a storage did not end the pack
+    /// of its leader. The server would lead with a lower pack watermark, and
+    /// its old leader would take a new copy. The standby cannot know if the
+    /// pack of the leader ended, so the text names both cases.
+    async fn packed(&self) -> Result<(), Refused> {
+        let port = Arc::clone(&self.port);
+        let count = self.settings.names.len();
+        // The end of a share of a store can close it, so a thread looks.
+        let missed =
+            self.on_host(move |_| Ok((0..count).find_map(|n| Some((n, port.missed_pack(n)?)))));
+        match missed.await {
+            Ok(None) => Ok(()),
+            Ok(Some((n, tid))) => refused(
+                "not_packed",
+                format!(
+                    "the standby did not end the pack of its leader at {} for the storage {}: run \
+                     the command again after it. When the pack of the leader stopped before its \
+                     end, pack the storage again first",
+                    tid.repr(),
+                    self.settings.names[n]
+                ),
+            ),
+            Err(text) => refused("busy", text),
+        }
+    }
+
     /// Return the term in which a server that follows can lead for `order`.
+    /// A switchover, with the word of the leader, waits for no pack: it is
+    /// refused. A promotion after the loss of the leader looks at no pack.
     async fn follower_can_lead(&self, order: &Order, seats: &[Arc<Seat>]) -> Result<u64, Refused> {
         let live = seats.iter().all(|seat| seat.stage() == Stage::Live);
         // A stream of a host that is gone can stay live for a moment. So with
@@ -807,6 +843,7 @@ impl Role {
         if !live || order.leader_is_stopped {
             return self.can_lead(order, &self.own().await?, seats).await;
         }
+        self.packed().await?;
         for seat in seats {
             seat.asks_lead();
         }
@@ -1285,9 +1322,15 @@ impl Role {
     ) -> bool {
         tracing::warn!("the standby asks for the lead: the server ends the work of its clients");
         let drained = (storages.iter()).find(|storage| !storage.maintenance().serves());
+        let packs = storages.iter().find_map(|storage| {
+            let why = open_pack(storage.store())?;
+            Some(format!("storage {}: {why}", storage.name()))
+        });
         let given = if let Some(storage) = drained {
             let name = storage.name();
             let text = format!("the storage {name} is in maintenance mode: resume it first");
+            Err(Kept::Leads(text))
+        } else if let Some(text) = packs {
             Err(Kept::Leads(text))
         } else if leading.solo() != Solo::No || !leading.in_sync() {
             Err(Kept::Leads("the standby is not in sync".to_owned()))
