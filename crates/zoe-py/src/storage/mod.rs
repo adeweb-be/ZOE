@@ -2872,6 +2872,10 @@ impl Storage {
                     warning = lock(notes).end(Some(&txn));
                 }
                 let finished = txn.finish_after()?;
+                // The drop of the publication publishes the commit, so a
+                // panic of a later step does not block the later commits.
+                let publication =
+                    Publication::after(&self.published, finished.previous, finished.tid);
                 // The plain file that `storeBlob` sealed becomes the plain
                 // copy of the blob at the tid of the commit.
                 if let Some(plain) = &plain {
@@ -2879,8 +2883,6 @@ impl Storage {
                         plain.keep_committed(oid, finished.tid, &held);
                     }
                 }
-                let publication =
-                    Publication::after(&self.published, finished.previous, finished.tid);
                 let raised =
                     packed.map_or(Ok(()), |store| store.restore_pack_watermark(finished.tid));
                 Ok::<_, ZoeError>((publication, raised))

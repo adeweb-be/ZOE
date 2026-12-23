@@ -60,7 +60,8 @@ In `crates/zoe-core/src/`:
 
 - A batch is one write and one sync for all its members. Only a batch of deferred restores has no sync. A member returns only after its batch is durable or failed, so a skin sends no reply and no invalidation before that.
 - While its member is in the queue, a finish calls no code but the lock manager. It gets its waiter and reads the clock before. A panic there leaves a queued member whose transaction released its locks.
-- The leader releases no lock of a member and ends no commit in flight. Only the drop of `Lead` ends them, after a panic of the leader.
+- The leader releases no lock of a member and ends no commit in flight. Only the drop of `Lead` ends them, after a panic of the leader. That drop also halts the store: the batch can be durable, and no skin can publish it.
+- `finish_after` returns each commit that its batch made, also when a later step panics. Put a new step after the commit into `Txn::commit`, never into `finish_after`.
 - The blob files of a member are durable in their place before the write, so a blob record never lacks its file.
 
 ### The lock hand-off

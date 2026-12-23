@@ -183,7 +183,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - After the first error, no call stages and no upload creates a file.
 - The transaction keeps its locks between its two votes: each new end between them must drop the core transaction.
 - Give the `LockCancel` of the session to each core transaction and to each `IntentLocks`. Without it, the vote of a gone client keeps its locks until the lock timeout.
-- When `Txn::finish_after` returns, the commit is durable. Publish it on each path, also when a later step fails: each later commit waits for its publication.
+- When `Txn::finish_after` returns, the commit is durable. Publish it on each path, also when a later step fails or panics: each later commit waits for its publication. `Transaction::committed` holds it until then, and the drop publishes what is left there.
 - Only the thread of the transaction checks the transaction timeout, between two calls (`run_lane`). A timer elsewhere can cut a `tpc_finish`. The time starts at the first vote that keeps its locks, also one that lists conflicts.
 - The intent locks belong to the thread of the transaction. So `lock_intent` runs in the lane. A `tpc_begin` that fails releases them, and `intent_hold` bounds them without a `tpc_begin`.
 
@@ -259,7 +259,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - With `--idle-timeout 0`, clients that read nothing keep the places of the downloads, and the next downloads wait.
 - 64 connections that send nothing hold the probes for up to 2 seconds. An admin call holds its place until its reply.
 - After its timeout, a drain closes the connections, then waits without a bound for the calls that run in them.
-- A panic inside `finish_after`, after its batch is durable, gives no tid. The hub then publishes no later commit of that store until a restart.
+- A clock that panics while a finish waits in the queue of group commit leaves its member there. A later batch commits it without a tid for the skin, and the hub publishes no later commit of that store until a restart. The system clock does not panic.
 - A stop during the mark of a pack can pass `--shutdown-timeout`. The store then does not close cleanly, but loses nothing.
 - Without a socket, or when its send queue does not read, `linger` ends after 500 ms. A later byte can then reset the connection.
 - A client of a shared blob directory has the trust of the server: it can put a link in the place of its file after the check.

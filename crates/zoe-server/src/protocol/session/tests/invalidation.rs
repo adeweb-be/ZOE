@@ -26,6 +26,35 @@ fn the_other_sessions_get_the_invalidation_and_the_committer_its_reply() {
 }
 
 #[test]
+fn a_connection_that_ends_between_its_commit_and_its_reply_publishes_the_commit() {
+    let storage = storage("publish-dropped", Queues::DEFAULT);
+    let (mut writer, _own) = connected(&storage);
+    let (_reader, mut others) = connected(&storage);
+    let first = commit(&mut writer, 1, 1, 0, b"old").unwrap();
+
+    let mut txn = storage.store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(Oid(1), Tid(first), b"new").unwrap();
+    txn.vote().unwrap();
+    let finished = txn.finish_after().unwrap();
+    let (mut dropped, _frames) = connected(&storage);
+    dropped.txn.committed = Some((finished, None));
+    assert_eq!(storage.invalidations.published(), Tid(first));
+    drop(dropped);
+    assert_eq!(storage.invalidations.published(), finished.tid);
+
+    // A later commit does not wait.
+    let later = commit(&mut writer, 2, 2, 0, b"x").unwrap();
+    assert_eq!(
+        messages(&mut others),
+        [
+            invalidation(first, &[1]),
+            invalidation(finished.tid.0, &[1]),
+            invalidation(later, &[2]),
+        ]
+    );
+}
+
+#[test]
 fn a_load_reply_goes_out_before_the_invalidation_of_a_later_commit() {
     let storage = storage("load-order", Queues::DEFAULT);
     let (mut writer, _own) = connected(&storage);
