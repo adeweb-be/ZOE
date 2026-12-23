@@ -47,7 +47,7 @@ pub(crate) const LEASE_DURATION: Duration = Duration::from_secs(5);
 const RENEW_EVERY: Duration = Duration::from_secs(2);
 
 /// The time between two reads of a server that does not lead.
-const READ_EVERY: Duration = Duration::from_secs(1);
+pub(crate) const READ_EVERY: Duration = Duration::from_secs(1);
 
 /// The time before the next request after a failure.
 const RETRY: Duration = Duration::from_secs(1);

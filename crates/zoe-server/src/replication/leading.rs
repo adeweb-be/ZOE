@@ -236,6 +236,25 @@ impl State {
         let alone = |(name, &end): (&String, &u64)| link.holds(name, end);
         link.whole && link.confirmed >= visible && self.alone.iter().all(alone)
     }
+
+    /// Return the time from which something waits for the connected standby,
+    /// as of the last look.
+    fn waiting(&self) -> Option<Duration> {
+        let link = self.link.as_ref()?;
+        let written = link.sent.front().and_then(|sent| sent.at);
+        // A large blob takes its time. Each part counts from the last.
+        let unsent = self.unsent.map(|since| since.max(link.wrote));
+        written.into_iter().chain(unsent).min()
+    }
+
+    /// Forget the connection of the standby. What waits for it keeps its
+    /// time: a commit waits for the timeout at most, also when the
+    /// connection ends in that time.
+    fn unlink(&mut self) {
+        self.out = self.out.or(self.waiting());
+        self.unsent = None;
+        self.link = None;
+    }
 }
 
 /// The confirmations of the standby of one storage. It holds no store.
@@ -362,6 +381,7 @@ impl Confirmations {
     pub(super) fn join(self: &Arc<Self>, last: Tid) -> Standby {
         let id = {
             let mut state = self.lock();
+            state.unlink();
             state.links += 1;
             state.link = Some(Link {
                 id: state.links,
@@ -411,18 +431,13 @@ impl Confirmations {
             };
             return Some((now.saturating_sub(out), why));
         }
-        let link = state.link.as_ref()?;
-        let written = link.sent.front().and_then(|sent| sent.at);
-        let (given, wrote) = (link.given, link.wrote);
-        let unsent = if store.last_committed() > given || !state.held.is_empty() {
-            let since = *state.unsent.get_or_insert(now);
-            // A large blob takes its time. Each part counts from the last.
-            Some(since.max(wrote))
+        let given = state.link.as_ref()?.given;
+        if store.last_committed() > given || !state.held.is_empty() {
+            state.unsent.get_or_insert(now);
         } else {
             state.unsent = None;
-            None
-        };
-        let since = written.into_iter().chain(unsent).min()?;
+        }
+        let since = state.waiting()?;
         Some((now.saturating_sub(since), "the standby does not confirm"))
     }
 
@@ -658,7 +673,7 @@ impl Standby {
     pub(super) fn leave(&self) {
         let mut state = self.storage.lock();
         if state.link.as_ref().is_some_and(|link| link.id == self.id) {
-            state.link = None;
+            state.unlink();
             self.storage.look(&mut state);
         }
     }
@@ -1390,6 +1405,43 @@ mod tests {
         // The end of the connection of the standby does.
         drop(wire);
         assert!(!leading.in_sync());
+    }
+
+    #[tokio::test]
+    async fn a_commit_waits_for_the_timeout_at_most_when_the_connection_ends_in_it() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let mut wire = Wire::whole(side, Tid::ZERO);
+        leading.step().await.unwrap();
+        let first = side.commit();
+        wire.commit(first);
+        clock.advance(TIMEOUT - 2 * LOOK);
+        drop(wire);
+        assert_eq!(leading.waited(), TIMEOUT - 2 * LOOK);
+        // A connection that brings no state does not start the wait again.
+        let mut wire = Wire::join(side, Tid::ZERO);
+        clock.advance(LOOK);
+        leading.step().await.unwrap();
+        assert_eq!((side.published(), leading.solo()), (Tid::ZERO, Solo::No));
+        clock.advance(LOOK);
+        leading.step().await.unwrap();
+        assert_eq!((side.published(), leading.solo()), (first, Solo::Alone));
+
+        // Nothing waits when this connection ends, so the whole time is left.
+        wire.state(first);
+        wire.confirm();
+        leading.step().await.unwrap();
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::No);
+        clock.advance(TIMEOUT);
+        assert_eq!(leading.waited(), Duration::ZERO);
+        drop(wire);
+        assert_eq!(leading.waited(), Duration::ZERO);
+        clock.advance(TIMEOUT - LOOK);
+        assert!(leading.late().is_none());
+        clock.advance(LOOK);
+        assert!(leading.late().is_some());
     }
 
     #[tokio::test]
