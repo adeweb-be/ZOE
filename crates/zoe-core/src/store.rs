@@ -1094,7 +1094,8 @@ impl Store {
     /// The fork tid F is the newest tid of the base at or before `at`, or
     /// its last tid without `at`. A base that holds transactions and none
     /// at or before `at` fails with `Fork`, and so does a base packed
-    /// after F. `base_blob_dir` is the blob directory of the base when it
+    /// after F, and a base that is a standby and not whole (ADR 0075).
+    /// `base_blob_dir` is the blob directory of the base when it
     /// is not `blobs` in the folder of the base.
     ///
     /// A `fork` in a directory of the base fails with `Fork`, before the
@@ -1147,6 +1148,13 @@ impl Store {
         let (opened, next_oid) = Self::open_base(&base, base_blob_dir.clone(), given)?;
         let directories = opened.directories(Some(base.clone()), base_blob_dir.clone());
         outside_bases(fork, &directories)?;
+        if opened.pair_rows()?.standby == Some(Standby::Copying) {
+            return Err(ZoeError::Fork(format!(
+                "the base {} is a standby that is not whole: it does not hold each write of its \
+                 leader yet",
+                base.display()
+            )));
+        }
         let last = opened.last_tid();
         let (tid, proof) = crate::fork::fork_point(&**opened, at.unwrap_or(last))?;
         // A pack after the fork tid can have removed the transactions at or
