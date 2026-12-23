@@ -343,6 +343,7 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 | `error` | When |
 | --- | --- |
 | `no_peer` | the server has no `--peer`, so it leads always |
+| `election` | the server has `--election`: the Lease decides, and no person |
 | `leads` | the server leads already |
 | `not_whole` | the copy or the catch-up of a store did not end |
 | `not_in_sync` | the leader answers, and a storage does not follow it: the message says why |
@@ -372,7 +373,7 @@ The reader sends an array: the kind, then the values.
 | Message of the reader | Values |
 | --- | --- |
 | `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil, as from a standby with an empty store; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup; `asks`, true for a server that wants the state of the store and no stream. Without the key, it is false |
-| `confirm` | the number of the last message that the reader made durable. A standby sends the first one when its store holds the whole state. It confirms each commit up to that message: the leader of a pair then publishes them. A number that the server did not send closes the connection. The server ignores the `confirm` of another reader |
+| `confirm` | the number of the last message that the reader made durable. A standby sends the first one when its store holds the whole state. It confirms each commit up to that message: the leader of a pair then publishes them. It confirms a `beat` too, when each message before it is durable: so an idle leader knows that its standby follows. A number that the server did not send closes the connection. The server ignores the `confirm` of another reader |
 | `lead` | none. A standby in sync asks for the lead. The server answers with `yours` or `stays`. From another reader, it closes the connection |
 
 Each message of the server is the array `[number, [kind, values...]]`. The numbers start at 1 and go up by one.

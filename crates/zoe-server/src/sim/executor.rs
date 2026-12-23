@@ -8,6 +8,12 @@
 //! another thread that takes the same mutex, that thread blocks for real
 //! and never gives the baton back. `Turns` says which threads may run
 //! then.
+//!
+//! **A pause of a server of a pair.** No task and no thread of its process
+//! gets a turn until the pause ends. Its timers fire meanwhile, and the
+//! network brings bytes to its connections, as a kernel does for a process
+//! that is stopped. A pause starts between two steps only: what a task or a
+//! thread does between two waits stays one piece.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
@@ -161,6 +167,7 @@ impl Executor {
                     let threads = processes.entry(thread.generation).or_default();
                     threads.push((*id, thread));
                 }
+                processes.retain(|generation, _| !state.pair.is_paused(*generation));
                 for threads in processes.values() {
                     let of_one = one_writer(threads, now, permits);
                     runnable.now.extend(of_one.now);
@@ -175,7 +182,14 @@ impl Executor {
     /// Return one task or one thread that can run, chosen by the seed, or
     /// `None` when nothing can run now.
     pub(super) fn pick(&self) -> Option<Picked> {
-        let tasks = self.shared.ready.list();
+        let mut tasks = self.shared.ready.list();
+        {
+            let state = self.shared.lock();
+            tasks.retain(|id| match self.tasks.get(id) {
+                Some((Owner::Server(generation), _)) => !state.pair.is_paused(*generation),
+                _ => true,
+            });
+        }
         let threads = self.runnable().now;
         let count = tasks.len() + threads.len();
         if count == 0 {

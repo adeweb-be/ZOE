@@ -73,6 +73,7 @@ use zoe_core::{Options, Store, ZoeError};
 
 use crate::admin::{self, Health};
 use crate::conflicts::ConflictLog;
+use crate::election::Elects;
 use crate::protocol::scrub::Scrubber;
 use crate::protocol::{self, NamedStorage, ResolutionLog, Stopping, Storages};
 use crate::replication::{Decided, Doing, Leader, Opened, Port, Role, RoleSettings};
@@ -139,6 +140,9 @@ pub enum Error {
     /// The server has a peer, and an option or a store that a pair of
     /// servers refuses.
     Peer(String),
+    /// The server cannot take part in the election: its pod or its service
+    /// account does not give what the election needs.
+    Election(String),
     /// The role of a server with a peer did not start: a store does not
     /// open, or the stores do not fit together.
     Role(String),
@@ -184,6 +188,7 @@ impl fmt::Display for Error {
                  a record holds pickles in plain bytes"
             ),
             Self::Peer(message) => write!(f, "--peer: {message}"),
+            Self::Election(message) => write!(f, "--election: {message}"),
             Self::Role(message) => f.write_str(message),
             Self::Embedding(name, error) => write!(f, "storage {name}: {error}"),
             Self::Qdrant(name, error) => write!(f, "storage {name}: {error}"),
@@ -420,6 +425,7 @@ impl Server {
         if let Some(tls) = options.peer.as_ref().and_then(|peer| peer.tls.as_ref()) {
             zoe_client::Tls::load(tls).map_err(|error| Error::Peer(format!("TLS: {error}")))?;
         }
+        let election = options.election()?;
         // Listen first: a server that cannot listen changes nothing on
         // disk, except a stale socket file that goes. A start that fails
         // later drops the socket file, which removes it.
@@ -592,7 +598,7 @@ impl Server {
                     health: Arc::clone(&health),
                     addresses: Mutex::new(addresses),
                 };
-                server.takes_role(&runtime, &options, host, port, stopping)?;
+                server.takes_role(&runtime, &options, host, port, stopping, election)?;
             }
         }
         server.runtime = Some(runtime);
@@ -608,6 +614,7 @@ impl Server {
         host: Pair,
         port: Arc<Port>,
         stopping: Stopping,
+        election: Option<Elects>,
     ) -> Result<(), Error> {
         let peer = options.peer.as_ref().expect("the server has a peer");
         let settings = RoleSettings {
@@ -617,7 +624,7 @@ impl Server {
             drain: options.shutdown_timeout,
         };
         let health = Arc::clone(&host.health);
-        let (role, promotions) = Role::new(
+        let (mut role, promotions) = Role::new(
             settings,
             crate::replication::dial(peer.address.clone(), peer.tls.clone()),
             Arc::new(host),
@@ -625,6 +632,9 @@ impl Server {
             Arc::new(Tokio),
             stopping,
         );
+        if let Some(election) = election {
+            role.elects(election);
+        }
         health.promotions(promotions);
         let mut decided = role.decided();
         let (ended, end) = mpsc::channel();

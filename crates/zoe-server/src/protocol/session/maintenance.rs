@@ -124,7 +124,8 @@ struct State {
     mode: Mode,
     /// The number of the last drain. It only goes forward.
     drains: u64,
-    /// The server gives its lead away: only the server ends the mode.
+    /// The server gives its lead away, or closes its clients: only the server
+    /// ends the mode.
     gives: bool,
     /// An operator asked for the mode.
     wanted: bool,
@@ -246,9 +247,10 @@ impl Maintenance {
         self.start(state, now, timeout)
     }
 
-    /// Start a drain as `enter` does, for a server that gives its lead away
-    /// (ADR 0075, section 6). A transaction after the row `standby` would be
-    /// in no other store. So no resume ends the mode, until `keep`.
+    /// Start a drain as `enter` does, for a server that gives its lead away,
+    /// or that closes its clients (ADR 0075, section 6). A transaction after
+    /// the row `standby` would be in no other store. So no resume ends the
+    /// mode, until `keep`.
     pub(crate) fn give(&self, now: Duration, timeout: Duration) -> Drain {
         let mut state = self.lock();
         state.gives = true;
@@ -299,7 +301,7 @@ impl Maintenance {
     }
 
     /// Serve again after `give`, also when that drain runs: the server keeps
-    /// its lead (ADR 0075, section 6). The drain then ends without a report.
+    /// its lead, or closed the ports. The drain then ends without a report.
     /// A mode that an operator asked for stays.
     pub(crate) fn keep(&self) {
         let mut state = self.lock();

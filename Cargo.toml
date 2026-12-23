@@ -29,8 +29,9 @@ blake3 = "1.8"
 bytes = { version = "1.12", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = { version = "0.3.34", default-features = false, features = ["alloc"] }
-# HTTP/1.1 for the MCP listener of `zoe serve`, under the streamable HTTP
-# server of rmcp. Only zoe-mcp uses them.
+# HTTP/1.1 for the MCP listener of `zoe serve` in zoe-mcp, under the
+# streamable HTTP server of rmcp, and for the client of the API of
+# Kubernetes in zoe-server.
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.12", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }

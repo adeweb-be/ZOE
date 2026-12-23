@@ -254,9 +254,12 @@ pub(crate) fn fire(state: &mut State, timer: Timer) -> Result<Vec<Waker>, Timer>
             }
             Vec::new()
         }
-        Timer::Restart | Timer::Flush { .. } | Timer::Start { .. } | Timer::Promote { .. } => {
-            return Err(timer);
-        }
+        Timer::Restart
+        | Timer::Flush { .. }
+        | Timer::Start { .. }
+        | Timer::Promote { .. }
+        | Timer::GoesOn { .. }
+        | Timer::Lease(_) => return Err(timer),
     };
     Ok(woken)
 }
@@ -747,7 +750,7 @@ pub(crate) async fn connect_link(
         "{name} connects to its peer {to}: connection {conn}"
     ));
     let (near, far) = ends(shared, conn);
-    let now = state.now;
+    let now = state.clock_of(generation);
     let peer = (name, LinkStream(far));
     let task = server::accept_link(shared, conn, generation, now, peer, port);
     state.spawn(&shared.ready, Owner::Server(generation), task);

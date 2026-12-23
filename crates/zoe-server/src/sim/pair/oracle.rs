@@ -17,6 +17,9 @@
 //!   transaction used;
 //! - a leader holds each commit that it acknowledged in its lead.
 //!
+//! No two servers acknowledge commits in one term. With an election, no
+//! person gives up a commit, so the history has each acknowledged commit.
+//!
 //! **A commit that a person gave up.** A leader that acknowledges alone has
 //! the row `solo`. When a person says that such a server is stopped, and
 //! promotes the other one, the commits of the first one can be missing from
@@ -77,9 +80,14 @@ pub(super) struct Seen {
     kept: BTreeSet<String>,
     /// The tries whose finish got no reply.
     pub(super) unknown: BTreeSet<String>,
-    /// The newest tid that a client saw acknowledged, since the last time
-    /// that a person gave up commits.
-    pub(super) newest: u64,
+    /// The pair has an election.
+    pub(super) elects: bool,
+    /// The newest tid that a client saw acknowledged in each term, since the
+    /// last time that a person gave up commits.
+    pub(super) newest: BTreeMap<u64, u64>,
+    /// The newest serial of each oid that a client saw in each term, since
+    /// then.
+    serials: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// The values that the sequence gave.
     values: BTreeSet<u64>,
     /// The position of the consumer at its first subscribe, and the last
@@ -99,8 +107,41 @@ impl Seen {
         self.leads(by);
         self.acked.insert(label.to_owned(), Acked { tid, by });
         if self.counts(by) {
-            self.newest = self.newest.max(tid);
+            let newest = self.newest.entry(by.1).or_default();
+            *newest = tid.max(*newest);
         }
+    }
+
+    /// Note that a client saw the serial `serial` of `oid` on the server of
+    /// `by`.
+    pub(super) fn reads(&mut self, oid: u64, serial: u64, by: Leads) {
+        if self.counts(by) {
+            let serials = self.serials.entry(oid).or_default();
+            let newest = serials.entry(by.1).or_default();
+            *newest = serial.max(*newest);
+        }
+    }
+
+    /// Return the newest tid of `newest`, which has one for each term, that
+    /// the server of `by` must hold.
+    ///
+    /// A person promotes a server only after the other one stopped, so each
+    /// term counts. With an election, a leader that lost its lead can serve
+    /// clients until it closes them. It lacks the commits of a later term. But
+    /// each server holds what a client saw in the terms before its own.
+    pub(super) fn floor(&self, newest: &BTreeMap<u64, u64>, by: Leads) -> u64 {
+        let last = if self.elects { by.1 } else { u64::MAX };
+        newest
+            .range(..=last)
+            .map(|(_, &tid)| tid)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Return the newest serial of `oid` that the server of `by` must hold.
+    pub(super) fn known(&self, oid: u64, by: Leads) -> u64 {
+        let serials = self.serials.get(&oid);
+        serials.map_or(0, |serials| self.floor(serials, by))
     }
 
     /// Note that the server of `by` leads in its term. A term has one
@@ -122,7 +163,8 @@ impl Seen {
     /// clients saw before counts no more.
     pub(super) fn give_up(&mut self, node: usize, term: u64) {
         self.given_up.push((node, term));
-        self.newest = 0;
+        self.newest.clear();
+        self.serials.clear();
         self.values.clear();
     }
 
@@ -554,12 +596,29 @@ mod tests {
         assert_eq!(seen.check(&history).len(), 1);
         seen.keeps(&vec![(10, "a".to_owned()), (20, "b".to_owned())]);
         assert_eq!(seen.check(&history), Vec::<String>::new());
-        assert_eq!(seen.newest, 0);
+        let newest = |seen: &Seen| seen.floor(&seen.newest, (1, 2));
+        assert_eq!(newest(&seen), 0);
         // A late reply of the old leader does not count.
         seen.acknowledge("c", 30, (0, 1));
-        assert_eq!(seen.newest, 0);
+        assert_eq!(newest(&seen), 0);
         seen.acknowledge("d", 15, (1, 2));
-        assert_eq!(seen.newest, 15);
+        assert_eq!(newest(&seen), 15);
+    }
+
+    #[test]
+    fn a_server_holds_what_a_client_saw_up_to_its_term() {
+        let (mut seen, _) = seen();
+        seen.acknowledge("c", 30, (1, 2));
+        seen.reads(1, 20, (0, 1));
+        seen.reads(1, 30, (1, 2));
+        let held = |seen: &Seen, by| (seen.floor(&seen.newest, by), seen.known(1, by));
+        // Without an election, no server serves clients after another one.
+        assert_eq!(held(&seen, (0, 1)), (30, 30));
+        seen.elects = true;
+        assert_eq!(held(&seen, (0, 1)), (20, 20));
+        assert_eq!(held(&seen, (1, 2)), (30, 30));
+        assert_eq!(held(&seen, (0, 3)), (30, 30));
+        assert_eq!(seen.known(2, (0, 3)), 0);
     }
 
     #[test]

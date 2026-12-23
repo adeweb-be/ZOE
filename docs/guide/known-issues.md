@@ -51,6 +51,7 @@ When the host of the server loses its power, a stock ZEO client waits about 15 m
 - While the leader acknowledges alone, a loss of its host loses the commits that the standby does not hold (see [A commit waits for the standby](server.md#a-commit-waits-for-the-standby)).
 - `zoe admin promote --leader-is-stopped` believes the person. When the other server still runs and nobody reaches it, both servers take commits. At the first contact, one of them stops, and its later commits do not come over.
 - When the connection breaks in the middle of a switchover, both servers can be standbys. Run `zoe admin promote` again on one of them.
+- On Kubernetes, a leader whose store takes no more commits, for example because its disk is full, keeps the Lease: no failover comes by itself. Its log has the line `the fold of the write-ahead log failed: the store halts`, or its clients get an error for each commit. [Move the leader](deploy-kubernetes.md#move-the-leader).
 - A store whose copy, catch-up or return stopped in its middle cannot lead before it followed its leader to the end.
 - A server that was away when its leader wrote vectors for old texts embeds these texts again after its promotion.
 
@@ -63,8 +64,8 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 The store and the server:
 
 - a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
-- a failover without a person: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`, on Kubernetes too, and it serves no reads and no backup;
-- a second replica, a Helm chart, and a backup job in the manifests for Kubernetes;
+- a failover without a person on a host: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`. On Kubernetes, [the Lease](deploy-kubernetes.md#who-leads) decides;
+- reads and a backup from the standby of a pair, a Helm chart, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;
 - a converter from RelStorage;

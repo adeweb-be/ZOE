@@ -5,7 +5,8 @@
 //! clients share one network. The servers run the production code: the
 //! sessions of the ZEO port, and `replication::Role`, which asks the peer,
 //! follows it or leads (`node`). The clients run `zoe-client`. A person
-//! promotes a server (`person`).
+//! promotes a server (`person`), or the servers elect their leader with a
+//! Lease (`lease`).
 //!
 //! A run has two rounds. In each one, the clients commit, and the steps of
 //! the seed (`plan`) stop servers, cut the link, make things slow, move
@@ -27,9 +28,21 @@
 //! the other server lacks. A server may stop so only after a person said
 //! that it is stopped.
 //!
-//! **What comes next.** A new event is a `plan::Step`, and `Driver::perform`
-//! runs it. A rule on what a store may hold is a check of `oracle`, and a
-//! rule on the leaders is one of `opens`.
+//! **The election** (`Pair::elected`). The run has one round, with steps of
+//! its own: a server pauses, the API server is gone for one server or for
+//! both, or slow, and a person deletes the Lease. No person promotes a server
+//! or moves a directory away, so a pair that does not get even alone fails
+//! the run. It is even once the Lease names the leader and its standby. The
+//! rules on the leaders are others than with a person:
+//!
+//! - a leader that lost its lead can serve clients beside the new one, but
+//!   not for longer than `REPLACED`, and it acknowledges nothing that the new
+//!   one lacks;
+//! - a pair in which only the Lease fails keeps its leader and its clients.
+//!
+//! **A new event** is a `plan::Step`, and `Driver::perform` runs it. A rule on
+//! what a store may hold is a check of `oracle`, and a rule on the leaders is
+//! one of `opens`.
 //!
 //! **Turns.** The core holds mutexes of the system while it waits for a sync
 //! or for the fold, so the threads of each process take turns
@@ -41,6 +54,7 @@
 //! state of both servers and the end of its trace.
 
 mod client;
+mod lease;
 mod node;
 mod oracle;
 mod person;
@@ -66,6 +80,8 @@ use super::world::{Owner, Resume, Shared, State, Task, Timer, Wait, Why};
 use crate::protocol::{Storages, metrics::Exported};
 use crate::replication::{Port, Promotions, Shown};
 use client::{Actor, Consumer, MOST_TRIES, OWN, Writer};
+use lease::Cluster;
+pub(crate) use lease::Mail;
 use node::Server;
 use oracle::{History, Leads, Seen, Snapshot};
 use person::Person;
@@ -84,6 +100,9 @@ const SECOND: usize = 1;
 const ROUNDS: usize = 2;
 const WRITERS: usize = 3;
 const TRANSACTIONS: usize = 8;
+
+/// The transactions of a writer in the round of a run with an election.
+const ELECTED_TRANSACTIONS: usize = 12;
 
 /// The records that the store of the first server holds at the start, and
 /// the size of each. The first copy takes several writes.
@@ -117,6 +136,11 @@ const NOBODY: Duration = Duration::from_secs(20);
 /// word stays so.
 const STOPPED: Duration = Duration::from_secs(15);
 
+/// The longest time for which a leader that another one replaced serves
+/// clients. A leader with neither its standby nor the Lease closes them after
+/// the timeout of the confirmations, once a commit waits.
+const REPLACED: Duration = Duration::from_secs(30);
+
 /// The longest simulated time of a run.
 const MOST_TIME: Duration = Duration::from_secs(7_200);
 
@@ -139,6 +163,8 @@ enum Does {
     Stopped,
     Follows,
     Leads,
+    /// It leads, and closed the ports of its clients.
+    Closed,
 }
 
 /// The ZEO port of a server that leads.
@@ -166,6 +192,12 @@ struct Node {
     port: Option<Arc<Port>>,
     promotions: Option<Promotions>,
     lead: Option<Lead>,
+    /// The term of a server that leads and closed its clients, and the
+    /// newest commit of it that a client saw acknowledged.
+    closed: Option<(u64, u64)>,
+    /// The time from which the server serves clients after another one took
+    /// the lead.
+    old: Option<Duration>,
     /// What the process shows to a person while it does not lead, and the
     /// time from which it does.
     shown: Option<(Shown, Duration)>,
@@ -201,6 +233,8 @@ impl Default for Node {
             port: None,
             promotions: None,
             lead: None,
+            closed: None,
+            old: None,
             shown: None,
             words: 0,
             told: false,
@@ -224,6 +258,7 @@ impl Node {
             Some((Shown::Standby, _)) => Does::Follows,
             Some((Shown::Waiting(_), _)) => Does::Waits,
             Some((Shown::Stopped(_), _)) => Does::Stopped,
+            Some((Shown::Closed(_), _)) => Does::Closed,
         }
     }
 
@@ -248,6 +283,34 @@ impl Node {
     }
 }
 
+/// A server process of a run.
+struct Process {
+    node: usize,
+    pause: Option<Pause>,
+    /// The time for which its monotonic clock stood still in its pauses.
+    behind: Duration,
+}
+
+/// A pause that holds a process back now.
+#[derive(Clone, Copy)]
+struct Pause {
+    from: Duration,
+    /// The monotonic clock of the process stands still, as the one of a
+    /// virtual machine can. Else it jumps at the end of the pause.
+    stands: bool,
+}
+
+impl Pause {
+    /// Return the time for which the clock stood still until `now`.
+    fn stood(self, now: Duration) -> Duration {
+        if self.stands {
+            now.saturating_sub(self.from)
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
 /// The part of the state of a run that a pair needs. A run without a pair
 /// has no nodes.
 #[derive(Default)]
@@ -257,8 +320,10 @@ pub(crate) struct World {
     leader: usize,
     /// The server and the term that each client connected to last.
     served: BTreeMap<usize, Leads>,
-    /// The server of each generation, from the generation 1 on.
-    processes: Vec<usize>,
+    /// The process of each generation, from the generation 1 on.
+    processes: Vec<Process>,
+    /// The Lease, when the pair has an election.
+    lease: Option<Cluster>,
     /// The longest one-way delay of the link, when it is slow.
     pub(crate) link_delay: Option<Duration>,
     /// The latest wall-clock time that a server read, since the epoch.
@@ -287,10 +352,48 @@ impl World {
         (node < self.nodes.len()).then_some(node)
     }
 
+    /// Return the index of the process `generation`.
+    fn index(generation: u32) -> Option<usize> {
+        usize::try_from(generation).ok()?.checked_sub(1)
+    }
+
+    fn process(&self, generation: u32) -> Option<&Process> {
+        self.processes.get(Self::index(generation)?)
+    }
+
     /// Return the server of the process `generation`.
     pub(crate) fn of(&self, generation: u32) -> Option<usize> {
-        let index = usize::try_from(generation).ok()?.checked_sub(1)?;
-        self.processes.get(index).copied()
+        self.process(generation).map(|process| process.node)
+    }
+
+    /// Tell if a pause holds the process `generation` back.
+    pub(crate) fn is_paused(&self, generation: u32) -> bool {
+        let process = self.process(generation);
+        process.is_some_and(|process| process.pause.is_some())
+    }
+
+    /// Tell if a pause holds the process of the server `node` back.
+    fn is_held(&self, node: usize) -> bool {
+        let generation = self.nodes[node].generation;
+        generation.is_some_and(|generation| self.is_paused(generation))
+    }
+
+    /// Return the time by which the monotonic clock of the process
+    /// `generation` is behind at `now`.
+    pub(crate) fn behind(&self, generation: u32, now: Duration) -> Duration {
+        self.process(generation).map_or(Duration::ZERO, |process| {
+            let stood = process.pause.map(|pause| pause.stood(now));
+            process.behind + stood.unwrap_or_default()
+        })
+    }
+
+    /// End the pause of the process `generation`. Return the time for which
+    /// its clock stood still, or `None` when no pause holds it.
+    pub(crate) fn goes_on(&mut self, generation: u32, now: Duration) -> Option<Duration> {
+        let process = self.processes.get_mut(Self::index(generation)?)?;
+        let stood = process.pause.take()?.stood(now);
+        process.behind += stood;
+        Some(stood)
     }
 
     /// Connect `client` to the ZEO port of the server `node`, when it is
@@ -326,12 +429,18 @@ impl World {
     /// Return the wall-clock time that the server `node` reads at `now`,
     /// since the epoch.
     pub(crate) fn wall(&mut self, node: usize, now: Duration) -> Duration {
+        let wall = self.reads(node, now);
+        self.latest = self.latest.max(wall);
+        wall
+    }
+
+    /// Return the time of the wall clock of the server `node` at `now`, for a
+    /// use outside its store.
+    fn reads(&self, node: usize, now: Duration) -> Duration {
         let off = self.nodes[node].clock_off;
         let by = Duration::from_millis(off.unsigned_abs());
         let right = self.right(now);
-        let wall = if off < 0 { right - by } else { right + by };
-        self.latest = self.latest.max(wall);
-        wall
+        if off < 0 { right - by } else { right + by }
     }
 
     /// Count an event of the kind `what`.
@@ -360,23 +469,50 @@ impl World {
         }
     }
 
-    /// Note that a client saw the server and the term of `by` acknowledge
-    /// the commit `label` with `tid`.
-    fn acknowledge(&mut self, label: &str, tid: u64, by: Leads) {
+    /// Note that a client saw at `now` that the server and the term of `by`
+    /// acknowledged the commit `label` with `tid`.
+    fn acknowledge(&mut self, label: &str, tid: u64, by: Leads, now: Duration) {
         self.seen.acknowledge(label, tid, by);
         let (node, term) = by;
-        let lead = self.nodes[node].lead.as_mut();
-        if let Some(lead) = lead.filter(|lead| lead.term == term) {
-            lead.acked = lead.acked.max(tid);
+        let server = &mut self.nodes[node];
+        let lead = server
+            .lead
+            .as_mut()
+            .map(|lead| (lead.term, &mut lead.acked));
+        // A reply can come after the close.
+        let closed = server.closed.as_mut().map(|(term, acked)| (*term, acked));
+        if let Some((_, acked)) = lead.or(closed).filter(|(of, _)| *of == term) {
+            *acked = tid.max(*acked);
         }
+        let lease = self.lease.as_ref();
+        if lease.is_some_and(|cluster| cluster.is_gone_for_all(now)) {
+            self.count("a commit without the API server");
+        }
+    }
+
+    /// Return the time from which the server `node` serves clients after
+    /// another one took the lead, or `None` when it does not. The count starts
+    /// again after a pause.
+    fn is_old(&mut self, node: usize, now: Duration) -> Option<Duration> {
+        let last = self.last_term();
+        let held = self.is_held(node);
+        let server = &mut self.nodes[node];
+        let old =
+            !held && server.lead.as_ref().is_some_and(|lead| lead.term < last) && server.serves();
+        server.old = old.then(|| server.old.unwrap_or(now));
+        server.old
     }
 }
 
 /// Open the ZEO port `ports` of the server `node`, which leads.
 ///
-/// At no moment do two servers serve clients. A server that a person
-/// promoted without its leader can lack the commits that this leader
+/// Without an election, two servers serve clients at no moment. A server that
+/// a person promoted without its leader can lack the commits that this leader
 /// acknowledged alone. So the clients forget what they saw then.
+///
+/// With an election, the old leader can serve clients for some more seconds
+/// (`World::is_old`), and it can open its port again just before it finds the
+/// new leader.
 fn opens(state: &mut State, node: usize, ports: Ports) {
     let now = state.now;
     let other = (node + 1) % NODES;
@@ -387,12 +523,21 @@ fn opens(state: &mut State, node: usize, ports: Ports) {
     };
     let term = lead.term;
     lead.ports = Some(ports);
-    pair.leader = node;
+    let elects = pair.lease.is_some();
+    if term >= last || !elects {
+        pair.leader = node;
+    }
     let server = &mut pair.nodes[node];
     server.followed = server.followed.max(term);
     let word = term > last && std::mem::take(&mut server.words) > 0;
     let mut faults = Vec::new();
-    if pair.nodes[other].serves() {
+    if elects {
+        if term > last && last > 0 {
+            pair.count("a standby takes the lead alone");
+            // The promotion can end a pack of the standby in its middle.
+            pair.cut_pack = true;
+        }
+    } else if pair.nodes[other].serves() {
         faults.push(format!(
             "at {} ms, {} serves clients in the term {term} while {} serves them too",
             now.as_millis(),
@@ -400,7 +545,7 @@ fn opens(state: &mut State, node: usize, ports: Ports) {
             name(other)
         ));
     }
-    if term < last {
+    if term < last && !elects {
         faults.push(format!(
             "at {} ms, {} serves clients in the term {term}, after the term {last}",
             now.as_millis(),
@@ -412,7 +557,6 @@ fn opens(state: &mut State, node: usize, ports: Ports) {
         pair.nodes[other].told = true;
         if pair.nodes[other].alone {
             pair.seen.give_up(other, term);
-            state.known.clear();
         }
     }
     state.trace(format!(
@@ -461,15 +605,27 @@ impl PairReport {
 #[derive(Clone, Copy, Debug)]
 pub struct Pair {
     seed: u64,
+    elects: bool,
     keeps_choices: bool,
 }
 
 impl Pair {
-    /// Return the run of `seed`. The seed decides each event of it.
+    /// Return the run of `seed`, in which people promote the servers. The
+    /// seed decides each event of it.
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
+            elects: false,
             keeps_choices: false,
+        }
+    }
+
+    /// Return the run of `seed` in which the servers elect their leader with
+    /// a Lease, and no person promotes one.
+    pub fn elected(seed: u64) -> Self {
+        Self {
+            elects: true,
+            ..Self::new(seed)
         }
     }
 
@@ -483,7 +639,7 @@ impl Pair {
     /// Run the pair. The call panics when the run does not end, with the
     /// state of both servers.
     pub fn run(self) -> PairReport {
-        let mut driver = Driver::new(self.seed);
+        let mut driver = Driver::new(self.seed, self.elects);
         if self.keeps_choices {
             let choices = Arc::default();
             driver.rng.keep(&choices);
@@ -554,6 +710,64 @@ enum What {
         silent: bool,
         from: Option<usize>,
     },
+    /// Hold the server `node` back for a time.
+    Pause {
+        node: usize,
+        length: Duration,
+        stands: bool,
+    },
+}
+
+/// Hold the server `node` back for `length`. Its monotonic clock can stand
+/// still meanwhile. Its connections stay open.
+fn pause(state: &mut State, node: usize, length: Duration, stands: bool) {
+    let now = state.now;
+    let pair = &mut state.pair;
+    let Some(generation) = pair.nodes[node].generation else {
+        return;
+    };
+    let index = World::index(generation).expect("a process of the pair");
+    let process = &mut pair.processes[index];
+    if process.pause.is_some() {
+        return;
+    }
+    process.pause = Some(Pause { from: now, stands });
+    pair.count(if pair.nodes[node].lead.is_some() {
+        "a pause of a leader"
+    } else {
+        "a pause of a standby"
+    });
+    let clock = if stands {
+        pair.count("a clock that stands still");
+        ", and its clock stands still"
+    } else {
+        ""
+    };
+    state.trace(format!(
+        "{} pauses for {} ms{clock}",
+        name(node),
+        length.as_millis()
+    ));
+    state.after(length, Timer::GoesOn { generation });
+}
+
+/// Delete the Lease, when the clients have a leader that the other server
+/// follows. Without the Lease, a server that led before the last term could
+/// lead again with its old state: the guide of the deployment tells people
+/// not to delete it. A server that follows the last term cannot.
+fn delete_lease(state: &mut State) {
+    let pair = &mut state.pair;
+    let last = pair.last_term();
+    let (leader, standby) = (pair.who(Who::Leader), pair.who(Who::Standby));
+    let leads = pair.nodes[leader].lead.as_ref();
+    let safe = leads.is_some_and(|lead| lead.term == last)
+        && pair.nodes[leader].serves()
+        && pair.nodes[standby].followed >= last;
+    if let Some(cluster) = pair.lease.as_mut().filter(|_| safe) {
+        cluster.delete();
+        pair.count("a deleted Lease");
+        state.trace("a person deletes the Lease");
+    }
 }
 
 /// Cut the link between the servers, or only the connections that the
@@ -575,6 +789,8 @@ fn cut(state: &mut State, length: Duration, silent: bool, from: Option<usize>) {
 /// The driver of a run.
 struct Driver {
     seed: u64,
+    /// The servers elect their leader, and no person promotes one.
+    elects: bool,
     shared: Arc<Shared>,
     executor: Executor,
     settings: Arc<Settings>,
@@ -585,6 +801,10 @@ struct Driver {
     armed: Vec<Armed>,
     /// The commits that clients saw acknowledged before the round.
     before: usize,
+    /// Only the Lease fails in the round. So the leader of the first step
+    /// stays.
+    lone: bool,
+    stays: Option<Leads>,
     /// The last known stage of each server.
     stages: [Option<Stage>; NODES],
     /// The time from which both servers run and none leads.
@@ -601,7 +821,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, elects: bool) -> Self {
         let mut rng = Rng::new(seed);
         // The network, the schedule and the plan have numbers of their own.
         let network = rng.next_u64();
@@ -616,10 +836,13 @@ impl Driver {
             let mut state = shared.lock();
             state.live.clear();
             state.pair.nodes = (0..NODES).map(|_| Node::default()).collect();
+            state.pair.lease = elects.then(Cluster::default);
+            state.pair.seen.elects = elects;
             state.trace(format!("the settings are {settings:?}"));
         }
         Self {
             seed,
+            elects,
             executor: Executor::new(&shared, yields, Turns::OneWriter),
             shared,
             settings,
@@ -628,6 +851,8 @@ impl Driver {
             plan: VecDeque::new(),
             armed: Vec::new(),
             before: 0,
+            lone: false,
+            stays: None,
             stages: [None; NODES],
             nobody: None,
             turn: SECOND,
@@ -643,18 +868,52 @@ impl Driver {
         self.fill();
         self.start(FIRST);
         self.start(SECOND);
-        for round in 0..ROUNDS {
+        let rounds = if self.elects { 1 } else { ROUNDS };
+        for round in 0..rounds {
             self.before = self.shared.lock().pair.seen.acked.len();
-            self.plan = plan::round(self.seed, round, WRITERS * TRANSACTIONS, &mut self.rng);
+            let commits = WRITERS * self.transactions();
+            self.plan = if self.elects {
+                plan::elected(self.seed, commits, &mut self.rng)
+            } else {
+                plan::round(self.seed, round, commits, &mut self.rng)
+            };
+            self.lone = self.elects && self.plan.iter().all(|planned| planned.step.is_lone());
             self.start_clients();
             while self.shared.lock().pair.running > 0 {
                 self.drive();
             }
             self.calm();
             self.settle();
+            self.stayed();
             self.compare(round);
         }
         self.finish()
+    }
+
+    /// Return the transactions of a writer in a round.
+    fn transactions(&self) -> usize {
+        if self.elects {
+            ELECTED_TRANSACTIONS
+        } else {
+            TRANSACTIONS
+        }
+    }
+
+    /// Check that a leader kept its lead and its clients in a round in which
+    /// only the Lease failed.
+    fn stayed(&mut self) {
+        let Some((node, term)) = self.stays.take() else {
+            return;
+        };
+        let state = self.shared.lock();
+        let pair = &state.pair;
+        let closes = pair.events.contains_key("a leader closes its clients");
+        if (pair.leader, pair.last_term()) != (node, term) || closes {
+            self.faults.push(format!(
+                "only the Lease failed, and {} did not keep its clients in the term {term}",
+                name(node)
+            ));
+        }
     }
 
     /// Put the root and some old records into the store of the first server.
@@ -688,7 +947,11 @@ impl Driver {
     /// Start the server `node` on its disk.
     fn start(&mut self, node: usize) {
         let mut state = self.shared.lock();
-        state.pair.processes.push(node);
+        state.pair.processes.push(Process {
+            node,
+            pause: None,
+            behind: Duration::ZERO,
+        });
         let generation = u32::try_from(state.pair.processes.len()).expect("few processes");
         state.live.insert(generation);
         state.pair.nodes[node].generation = Some(generation);
@@ -728,10 +991,14 @@ impl Driver {
             state.pair.count(&format!("{} {how}", name(node)));
         }
         state.live.remove(&generation);
+        // A process that ends has no pause.
+        let now = state.now;
+        let _ = state.pair.goes_on(generation, now);
         let server = &mut state.pair.nodes[node];
         let store = std::mem::take(&mut server.store);
-        let lead = server.lead.take();
-        let acked = lead.as_ref().map_or(0, |lead| lead.acked);
+        let (lead, closed) = (server.lead.take(), server.closed.take());
+        let closed = closed.map_or(0, |(_, acked)| acked);
+        let acked = lead.as_ref().map_or(closed, |lead| lead.acked);
         let process = (server.port.take(), server.promotions.take(), lead);
         server.shown = None;
         // The system of a killed process closes its connections. A host
@@ -768,12 +1035,16 @@ impl Driver {
             let mut state = self.shared.lock();
             state.pair.writing = WRITERS;
             // A lost frame breaks its connection.
-            state.faults.loss = if self.rng.chance(0.5) { 0.002 } else { 0.0 };
+            let loses = self.rng.chance(0.5) && !self.lone;
+            state.faults.loss = if loses { 0.002 } else { 0.0 };
+            if let Some(cluster) = &mut state.pair.lease {
+                cluster.loss = if self.rng.chance(0.5) { 0.05 } else { 0.0 };
+            }
         }
         for _ in 0..WRITERS {
             let writer = Writer {
                 actor: self.actor(),
-                transactions: TRANSACTIONS,
+                transactions: self.transactions(),
             };
             self.spawn(writer.actor.id, Box::pin(writer.run()));
         }
@@ -826,7 +1097,8 @@ impl Driver {
 
     /// Note which term the standby follows. When no server leads for
     /// `NOBODY`, let a person promote one of them, or two people both at the
-    /// same moment.
+    /// same moment. With an election, nobody helps, and an old leader must
+    /// close its clients.
     fn tend(&mut self) {
         let mut state = self.shared.lock();
         let state = &mut *state;
@@ -850,6 +1122,21 @@ impl Driver {
                 server.followed = term;
                 (server.told, server.words) = (false, 0);
             }
+        }
+        if self.elects {
+            for node in 0..NODES {
+                let since = state.pair.is_old(node, now);
+                if since.is_some_and(|since| now - since > REPLACED) {
+                    state.pair.nodes[node].old = Some(now);
+                    self.faults.push(format!(
+                        "at {} ms, {} serves clients for {} s after another server took the lead",
+                        now.as_millis(),
+                        name(node),
+                        REPLACED.as_secs()
+                    ));
+                }
+            }
+            return;
         }
         let nodes = &state.pair.nodes;
         let leads = nodes.iter().any(|server| server.lead.is_some());
@@ -916,6 +1203,14 @@ impl Driver {
             Ok(wakers) => wakers.into_iter().for_each(|waker| waker.wake()),
             Err(Timer::Start { node }) => self.start(node),
             Err(Timer::Promote { node }) => self.person(node),
+            Err(Timer::GoesOn { generation }) => {
+                let mut state = self.shared.lock();
+                if state.goes_on(generation) {
+                    let name = state.server_name(generation);
+                    state.trace(format!("the pause of {name} ends"));
+                }
+            }
+            Err(Timer::Lease(mail)) => lease::arrives(&mut self.shared.lock(), *mail),
             Err(_) => unreachable!("the timer of a run without a pair"),
         }
     }
@@ -971,7 +1266,12 @@ impl Driver {
                 due
             });
             let Some(due) = due else { continue };
-            match self.armed.remove(due).what {
+            let armed = self.armed.remove(due);
+            if armed.at.stage == Some(Stage::Takes) {
+                let pair = &mut self.shared.lock().pair;
+                pair.count("a fault just after the Lease names a new leader");
+            }
+            match armed.what {
                 What::Stop {
                     node,
                     power,
@@ -988,6 +1288,11 @@ impl Driver {
                     silent,
                     from,
                 } => cut(&mut self.shared.lock(), length, silent, from),
+                What::Pause {
+                    node,
+                    length,
+                    stands,
+                } => pause(&mut self.shared.lock(), node, length, stands),
             }
         }
     }
@@ -1013,6 +1318,9 @@ impl Driver {
     fn perform(&mut self, step: Step) {
         let mut state = self.shared.lock();
         state.trace(format!("step {step:?}"));
+        if self.lone && self.stays.is_none() {
+            self.stays = Some((state.pair.leader, state.pair.last_term()));
+        }
         match step {
             Step::Stop {
                 who,
@@ -1082,11 +1390,49 @@ impl Driver {
                     state.pair.count("two commands at once");
                 }
             }
+            Step::Pause {
+                who,
+                at,
+                length,
+                stands,
+            } => {
+                let node = state.pair.who(who);
+                self.armed.push(Armed {
+                    node,
+                    at,
+                    what: What::Pause {
+                        node,
+                        length,
+                        stands,
+                    },
+                });
+            }
+            Step::NoLease { who, length } => {
+                let one = who.map(|who| state.pair.who(who));
+                let until = state.now + length;
+                if let Some(cluster) = &mut state.pair.lease {
+                    for node in (0..NODES).filter(|&node| one.is_none_or(|one| one == node)) {
+                        cluster.takes_away(node, until);
+                    }
+                    state.pair.count(match one {
+                        None => "no API server",
+                        Some(_) => "no API server for one server",
+                    });
+                }
+            }
+            Step::SlowLease { way, length } => {
+                let until = state.now + length;
+                if let Some(cluster) = &mut state.pair.lease {
+                    cluster.slows(way, until);
+                    state.pair.count("a slow API server");
+                }
+            }
+            Step::DeleteLease => delete_lease(&mut state),
         }
     }
 
     /// End what disturbs the pair. A server that is down still starts at its
-    /// time.
+    /// time, and a pause ends at its time.
     fn calm(&mut self) {
         self.plan.clear();
         self.armed.clear();
@@ -1097,6 +1443,9 @@ impl Driver {
         }
         state.faults.loss = 0.0;
         state.pair.link_delay = None;
+        if let Some(cluster) = &mut state.pair.lease {
+            cluster.calm();
+        }
         for node in &mut state.pair.nodes {
             node.clock_off = 0;
             node.sync = SYNC;
@@ -1130,6 +1479,10 @@ impl Driver {
                         return;
                     }
                 }
+                // A standby takes the `beat` of each second on a thread, and
+                // with an election it looks at its own store there too. Such
+                // a call says nothing. A call that does not end fails the run.
+                Err(_) if self.calls() && now - start <= SETTLE => {}
                 Err(reason) => {
                     since = None;
                     if now - start > SETTLE {
@@ -1138,6 +1491,12 @@ impl Driver {
                 }
             }
         }
+    }
+
+    /// Tell if a call runs on a thread of a server.
+    fn calls(&self) -> bool {
+        let state = self.shared.lock();
+        state.threads.values().any(|thread| thread.name.is_none())
     }
 
     /// Let a person move away the directory of a server that stopped with a
@@ -1191,7 +1550,15 @@ impl Driver {
             }
             let nodes = &state.pair.nodes;
             let leader = nodes.iter().position(Node::serves);
-            leader.ok_or("no server serves clients")?
+            let leader = leader.ok_or("no server serves clients")?;
+            if let Some(node) = (0..NODES).find(|&node| state.pair.is_held(node)) {
+                return Err(format!("{} pauses", name(node)));
+            }
+            if let Some(cluster) = &state.pair.lease {
+                let term = nodes[leader].lead.as_ref().map_or(0, |lead| lead.term);
+                cluster.names(leader, term)?;
+            }
+            leader
         };
         let mut last = Vec::new();
         for node in 0..NODES {
@@ -1244,8 +1611,12 @@ impl Driver {
             .lead
             .as_ref()
             .is_some_and(|lead| !lead.exported.maintenance.serves());
+        let lease = state.pair.lease.as_ref();
+        let named = lease.is_some_and(|cluster| cluster.leader() == Some(node));
         let known = match does {
             Does::Starts => return None,
+            Does::Closed => Some(Stage::Closed),
+            Does::Waits | Does::Follows if named => Some(Stage::Takes),
             Does::Waits => Some(Stage::Waits),
             Does::Stopped => Some(Stage::Stopped),
             Does::Leads if gives => Some(Stage::Gives),
@@ -1347,7 +1718,8 @@ impl Driver {
     fn compare(&mut self, round: usize) {
         let (newest, leader) = {
             let state = self.shared.lock();
-            (state.pair.seen.newest, state.pair.leader)
+            let newest = state.pair.seen.newest.values().max();
+            (newest.copied().unwrap_or(0), state.pair.leader)
         };
         let mut stores = Vec::new();
         for node in [leader, (leader + 1) % NODES] {
@@ -1445,6 +1817,9 @@ impl Driver {
             self.steps,
             self.shared.now().as_millis()
         );
+        if let Some(cluster) = &self.shared.lock().pair.lease {
+            text += &format!("{}\n", cluster.text());
+        }
         for node in 0..NODES {
             let state = self.shared.lock();
             let server = &state.pair.nodes[node];
@@ -1458,6 +1833,9 @@ impl Driver {
                 self.stages[node],
                 server.shown
             );
+            if state.pair.is_held(node) {
+                text += ", in a pause";
+            }
             drop(state);
             match generation {
                 None => text += ", down",
@@ -1483,15 +1861,85 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     use zoe_core::vfs::Vfs;
 
+    use super::super::world::sleep_of;
     use super::*;
+
+    /// One second.
+    const ONE: Duration = Duration::from_secs(1);
+
+    /// The driver of a run in which the server `n0` runs as the process 1. No
+    /// task of the server exists yet.
+    fn driver() -> Driver {
+        let driver = Driver::new(1, true);
+        let mut state = driver.shared.lock();
+        state.pair.processes.push(Process {
+            node: 0,
+            pause: None,
+            behind: Duration::ZERO,
+        });
+        state.pair.nodes[0].generation = Some(1);
+        drop(state);
+        driver
+    }
+
+    #[test]
+    fn a_pause_holds_one_server_back() {
+        let mut driver = driver();
+        let shared = Arc::clone(&driver.shared);
+        pause(&mut shared.lock(), 0, ONE, false);
+        let done = || Box::pin(std::future::ready(()));
+        for owner in [Owner::Server(1), Owner::Client(3)] {
+            shared.lock().spawn(&shared.ready, owner, done());
+        }
+        driver.executor.adopt();
+        // The task of the client has the number 2.
+        assert_eq!(driver.executor.pick(), Some(Picked::Task(2)));
+        driver.executor.poll(2);
+        assert_eq!(driver.executor.pick(), None);
+        // The end of the pause is the only timer.
+        assert!(driver.executor.advance());
+        assert_eq!(shared.now(), ONE);
+        let timer = shared.lock().due().expect("the end of the pause");
+        driver.fire(timer);
+        assert_eq!(driver.executor.pick(), Some(Picked::Task(1)));
+    }
+
+    #[test]
+    fn a_clock_jumps_or_stands_still_in_a_pause() {
+        for stands in [false, true] {
+            let driver = driver();
+            let shared = Arc::clone(&driver.shared);
+            let mut slept = pin!(sleep_of(&shared, Some(1), 3 * ONE));
+            let mut right = pin!(sleep_of(&shared, None, 3 * ONE));
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut ready = |now: Duration| {
+                shared.lock().now = now;
+                let slept = slept.as_mut().poll(&mut cx) == Poll::Ready(());
+                (slept, right.as_mut().poll(&mut cx) == Poll::Ready(()))
+            };
+            assert_eq!(ready(ONE), (false, false));
+            pause(&mut shared.lock(), 0, 10 * ONE, stands);
+            let passed = |now: Duration| if stands { now - 10 * ONE } else { now };
+            shared.lock().now = 11 * ONE;
+            assert_eq!(shared.lock().clock_of(1), passed(11 * ONE));
+            assert!(shared.lock().goes_on(1));
+            assert!(!shared.lock().goes_on(1), "the pause ended");
+            assert_eq!(shared.lock().clock_of(1), passed(11 * ONE));
+            assert_eq!(ready(12 * ONE), (!stands, true));
+            shared.lock().now = 13 * ONE;
+            assert_eq!(shared.lock().clock_of(1), passed(13 * ONE));
+        }
+    }
 
     /// Return each file of the disk of the first server of `seed` before the
     /// run, and the number of the operations that a power loss can lose.
     fn filled(seed: u64) -> (BTreeMap<String, Vec<u8>>, usize) {
-        let driver = Driver::new(seed);
+        let driver = Driver::new(seed, false);
         driver.fill();
         let disk = &driver.disks[FIRST].files;
         let mut waiting = 0;

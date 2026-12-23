@@ -10,9 +10,11 @@
 //! **The apply.** One future reads the parts into a queue of at most `QUEUE`
 //! bytes, and another one applies all that waits at once, on a thread. So
 //! the transactions that wait share one sync. Then the standby confirms the
-//! last message that its store holds. It confirms nothing before the end of
-//! the state: its store does not hold each write before. The parts that
-//! came before a lost connection still go in.
+//! last message that its store holds. A `beat` goes through the queue too, so
+//! its confirmation tells an idle leader that the standby still follows. The
+//! standby confirms nothing before the end of the state: its store does not
+//! hold each write before. The parts that came before a lost connection
+//! still go in.
 //!
 //! **After an apply**, the hub of the storage publishes the last tid, as
 //! after a commit. So the catalog mirrors, the text indexes and the vector
@@ -129,7 +131,7 @@ pub(crate) trait Stores: Send + Sync + 'static {
     fn shows(&self, n: usize, shown: Shown);
 }
 
-/// What a server does with a store while it does not lead.
+/// What a server does with a store while it serves no client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Shown {
     /// The store follows the peer.
@@ -138,6 +140,9 @@ pub(crate) enum Shown {
     Waiting(String),
     /// The store cannot follow the peer without a person, for this reason.
     Stopped(String),
+    /// The server leads with the open store, and serves no client, for this
+    /// reason.
+    Closed(String),
 }
 
 /// How far the stream of a standby is.
@@ -708,10 +713,8 @@ impl Standby {
                 |queued: &mut Queued| matches!(queued.part, Part::Yours(_) | Part::Stays(_));
             let words: Vec<_> = parts.extract_if(.., words).collect();
             // The store syncs a blob file with its transaction only.
-            let last = parts.iter().rev();
-            let number = last
-                .clone()
-                .find(|queued| matches!(queued.part, Part::Streamed(_)))
+            let number = (parts.iter().rev())
+                .find(|queued| !matches!(queued.part, Part::Blob { .. }))
                 .map(|queued| queued.number);
             let work = move |storage: &NamedStorage| {
                 let asked = take(storage, &mut apply, parts);
@@ -836,7 +839,6 @@ async fn read(
         seat.heard(runtime.now());
         if let Part::Beat(last) = part {
             lag.leader(last);
-            continue;
         }
         let (transactions, bytes) = weight(&part);
         let permits = u32::try_from(bytes.clamp(1, QUEUE)).unwrap_or(u32::MAX);

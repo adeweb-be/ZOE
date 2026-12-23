@@ -84,13 +84,15 @@ impl Clock for SimClock {
     }
 }
 
-/// The clock of a server of a pair: the simulated clock, with a wall-clock
-/// time that can be wrong (`pair::World::wall`).
+/// The clock of a server process of a pair: the simulated clock, with a
+/// wall-clock time that can be wrong (`pair::World::wall`), and a monotonic
+/// time that can stand still in a pause.
 #[derive(Clone)]
 pub(crate) struct NodeClock {
     pub(crate) clock: SimClock,
     /// The number of the server.
     pub(crate) node: usize,
+    pub(crate) generation: u32,
 }
 
 impl Clock for NodeClock {
@@ -101,7 +103,10 @@ impl Clock for NodeClock {
     }
 
     fn monotonic(&self) -> Duration {
-        self.clock.monotonic()
+        match self.clock.monotonic() {
+            Duration::MAX => Duration::MAX,
+            _ => self.clock.0.lock().clock_of(self.generation),
+        }
     }
 
     fn waiter(&self) -> Arc<dyn Waiter> {

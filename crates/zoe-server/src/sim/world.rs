@@ -115,6 +115,10 @@ pub(crate) enum Timer {
     Start { node: usize },
     /// A person promotes the server of this number of a pair.
     Promote { node: usize },
+    /// The server process goes on after a pause.
+    GoesOn { generation: u32 },
+    /// A request for the Lease of a pair, or its answer, arrives.
+    Lease(Box<pair::Mail>),
 }
 
 /// The driver side of a thread.
@@ -390,6 +394,37 @@ impl State {
         true
     }
 
+    /// Return the time by which the clock of `process` is behind the
+    /// simulated time. Only a pause of a server of a pair stops a clock.
+    fn behind(&self, process: Option<u32>) -> Duration {
+        process.map_or(Duration::ZERO, |generation| {
+            self.pair.behind(generation, self.now)
+        })
+    }
+
+    /// Return the time now on the monotonic clock of the server process
+    /// `generation`.
+    pub(crate) fn clock_of(&self, generation: u32) -> Duration {
+        self.now.saturating_sub(self.behind(Some(generation)))
+    }
+
+    /// Let the server process `generation` of a pair go on after a pause. A
+    /// thread that waits until a time of a clock that stood still waits
+    /// longer. Return false when no pause holds the process.
+    pub(crate) fn goes_on(&mut self, generation: u32) -> bool {
+        let Some(stood) = self.pair.goes_on(generation, self.now) else {
+            return false;
+        };
+        for thread in self.threads.values_mut() {
+            if let Wait::Parked { deadline, .. } = &mut thread.wait
+                && thread.generation == generation
+            {
+                *deadline = deadline.saturating_add(stood);
+            }
+        }
+        true
+    }
+
     /// Return the name of the server process `generation` in the trace.
     pub(crate) fn server_name(&self, generation: u32) -> String {
         match self.pair.of(generation) {
@@ -576,11 +611,16 @@ impl Wake for TaskWaker {
     }
 }
 
-/// A future that ends at a time of the simulated clock.
+/// A future that ends at a time of the simulated clock, or of the clock of a
+/// server process.
 pub(crate) struct Sleep {
     shared: Arc<Shared>,
+    /// The server process whose clock counts.
+    process: Option<u32>,
+    /// The end, on that clock.
     until: Duration,
-    armed: bool,
+    /// The simulated time of the timer.
+    armed: Option<Duration>,
 }
 
 impl Future for Sleep {
@@ -588,15 +628,17 @@ impl Future for Sleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut state = self.shared.lock();
+        let at = self.until.saturating_add(state.behind(self.process));
         // The time does not go on while a process ends. So a sleep on one of
         // its threads ends after one wait, which lets the others run.
-        if state.now >= self.until || (self.armed && killed()) {
+        if state.now >= at || (self.armed.is_some() && killed()) {
             return Poll::Ready(());
         }
-        if !self.armed {
-            state.at(self.until, Timer::Wake(cx.waker().clone()));
+        // A clock that stood still moves the end.
+        if self.armed != Some(at) {
+            state.at(at, Timer::Wake(cx.waker().clone()));
             drop(state);
-            self.armed = true;
+            self.armed = Some(at);
         }
         Poll::Pending
     }
@@ -604,11 +646,21 @@ impl Future for Sleep {
 
 /// Sleep for `delay` of simulated time.
 pub(crate) fn sleep(shared: &Arc<Shared>, delay: Duration) -> Sleep {
-    let until = shared.now().saturating_add(delay);
+    sleep_of(shared, None, delay)
+}
+
+/// Sleep for `delay` on the clock of the server process `process`, or of
+/// simulated time without one.
+pub(crate) fn sleep_of(shared: &Arc<Shared>, process: Option<u32>, delay: Duration) -> Sleep {
+    let now = {
+        let state = shared.lock();
+        state.now.saturating_sub(state.behind(process))
+    };
     Sleep {
         shared: Arc::clone(shared),
-        until,
-        armed: false,
+        process,
+        until: now.saturating_add(delay),
+        armed: None,
     }
 }
 

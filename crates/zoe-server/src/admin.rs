@@ -61,6 +61,7 @@
 //! the probes. A call holds its place until its reply.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -111,6 +112,9 @@ pub(crate) struct Health {
     /// lead, by the number of the storage, with its name. Empty on a server
     /// that leads or has no peer.
     away: RwLock<BTreeMap<usize, (String, Shown)>>,
+    /// True from the first time that a server with a peer leads. Its stores
+    /// are open then, and only its clients wait.
+    led: AtomicBool,
     /// The way to promote a server with a peer.
     promotions: OnceLock<Promotions>,
     /// The stop signal of the server. `true` from the stop on.
@@ -152,6 +156,7 @@ impl Health {
             stores: RwLock::default(),
             metrics: RwLock::default(),
             away: RwLock::default(),
+            led: AtomicBool::new(false),
             promotions: OnceLock::new(),
             stopping,
             feeds: RwLock::default(),
@@ -211,9 +216,9 @@ impl Health {
     }
 
     /// Record what a server that does not lead does with the storage number
-    /// `n`. A store that is not a standby is closed, and has no metrics.
+    /// `n`. A store that is closed has no metrics.
     pub(crate) fn shows(&self, n: usize, name: &str, shown: Shown) {
-        if shown != Shown::Standby {
+        if matches!(shown, Shown::Waiting(_) | Shown::Stopped(_)) {
             write(&self.metrics).remove(&n);
         }
         write(&self.away).insert(n, (name.to_owned(), shown));
@@ -222,6 +227,7 @@ impl Health {
     /// Record that the server takes the lead. `opened` comes once its ports
     /// are open.
     pub(crate) fn leads(&self) {
+        self.led.store(true, Ordering::Relaxed);
         write(&self.stores).clear();
         write(&self.away).clear();
     }
@@ -236,7 +242,7 @@ impl Health {
                 "standby",
                 "the server is a standby: ask its leader".to_owned(),
             ),
-            Shown::Waiting(why) | Shown::Stopped(why) => {
+            Shown::Waiting(why) | Shown::Stopped(why) | Shown::Closed(why) => {
                 ("waiting", format!("the server serves no client: {why}"))
             }
         };
@@ -270,8 +276,16 @@ impl Health {
             Shown::Standby => format!("{name}: standby\n"),
             Shown::Waiting(why) => format!("{name}: waiting: {why}\n"),
             Shown::Stopped(why) => format!("{name}: stopped: {why}\n"),
+            Shown::Closed(why) => format!("{name}: closed: {why}\n"),
         };
         (!away.is_empty()).then(|| away.values().map(line).collect())
+    }
+
+    /// Tell if the server is a standby that can take the lead now.
+    fn can_take_over(&self) -> bool {
+        let promotions = self.promotions.get();
+        let follows = |(_, shown): &(String, Shown)| *shown == Shown::Standby;
+        read(&self.away).values().all(follows) && promotions.is_some_and(Promotions::can_take_over)
     }
 
     /// The reply to `/healthz`.
@@ -281,13 +295,21 @@ impl Health {
         }
         let stores = read(&self.stores);
         if stores.is_empty() {
-            return Reply::text(Status::Unavailable, "starting\n".to_owned());
+            // A server that leads can wait for its standby for a long time.
+            // A probe must not end it.
+            let status = if self.led.load(Ordering::Relaxed) {
+                Status::Ok
+            } else {
+                Status::Unavailable
+            };
+            return Reply::text(status, "starting\n".to_owned());
         }
         Reply::text(Status::Ok, lines(&stores, |_| "open"))
     }
 
-    /// The reply to `/readyz`.
-    fn ready(&self) -> Reply {
+    /// The reply to `/readyz`. With `standby_is_ready`, a standby that can
+    /// take the lead now is ready too.
+    fn ready(&self, standby_is_ready: bool) -> Reply {
         let (away, stores) = (self.away(), read(&self.stores).clone());
         if away.is_none() && stores.is_empty() {
             return Reply::text(Status::Unavailable, "starting\n".to_owned());
@@ -296,7 +318,12 @@ impl Health {
             return Reply::text(Status::Unavailable, "stopping\n".to_owned());
         }
         if let Some(body) = away {
-            return Reply::text(Status::Unavailable, body);
+            let status = if standby_is_ready && self.can_take_over() {
+                Status::Ok
+            } else {
+                Status::Unavailable
+            };
+            return Reply::text(status, body);
         }
         // Read each phase once, so the body and the status agree.
         let states: Vec<&'static str> = stores
@@ -885,7 +912,8 @@ async fn drain(
 fn resume(storages: &[&Exported]) -> Result<Vec<Json>, Reply> {
     let busy = |name: &str| {
         let message = format!(
-            "the storage {name} drains, or the server gives its lead away: resume it after that"
+            "the storage {name} drains, or the server gives its lead away or closes its clients: \
+             resume it after that"
         );
         feed::refusal(Status::Conflict, "conflict", &message, Json::Null)
     };
@@ -1214,9 +1242,11 @@ fn respond(health: &Health, head: &[u8]) -> Reply {
     let Some((method, target)) = request_line(head) else {
         return Reply::text(Status::BadRequest, "bad request\n");
     };
+    let query = target.split_once('?').map_or("", |(_, query)| query);
     let reply = match path_of(target) {
         "/healthz" => health.live(),
-        "/readyz" => health.ready(),
+        // A name that the probe does not know changes nothing.
+        "/readyz" => health.ready(query.split('&').any(|part| part == "standby=ok")),
         "/metrics" => health.metrics(),
         // Each new probe of the admin port goes here. A call of ADR 0062,
         // section 12, goes to `call`.
@@ -1456,13 +1486,27 @@ mod tests {
         health.leads();
         assert_eq!(get(&health, "/readyz").body, "starting\n");
         assert_eq!(health.refusal_of_a_role(), None);
+        // Its stores are open, so a probe does not end it meanwhile.
+        assert_eq!(
+            get(&health, "/healthz"),
+            Reply::text(Status::Ok, "starting\n")
+        );
         health.opened(vec![StoreHealth {
             name: "a".to_owned(),
             no_stale_locks: true,
         }]);
         assert_eq!(get(&health, "/readyz").body, "a: ready\n");
+        health.shows(0, "a", Shown::Closed("no Lease".to_owned()));
+        let closed = "a: closed: no Lease\n";
+        assert_eq!(get(&health, "/healthz"), Reply::text(Status::Ok, closed));
+        assert_eq!(
+            get(&health, "/readyz"),
+            Reply::text(Status::Unavailable, closed)
+        );
         health.shows(0, "a", Shown::Standby);
         assert_eq!(get(&health, "/healthz").body, "a: standby\n");
+        // Nothing says that this standby can take the lead.
+        assert_eq!(code(&get(&health, "/readyz?standby=ok")), 503);
         stop.send(true).unwrap();
         assert_eq!(get(&health, "/readyz").body, "stopping\n");
     }

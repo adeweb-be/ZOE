@@ -1,5 +1,6 @@
-//! Acceptance test: a pair of servers that change their roles under the
-//! deterministic simulator (ADR 0075, sections 2 to 7).
+//! Acceptance tests: a pair of servers that change their roles under the
+//! deterministic simulator (ADR 0075, sections 2 to 7), first with a person
+//! who promotes a server, then with an election.
 //!
 //! Each seed runs two servers, each with its own disk and its own clock, on
 //! one simulated network. Clients commit records, large records, blobs,
@@ -35,6 +36,22 @@
 //!
 //! A pair that does not get live again fails the run, with the state of both
 //! servers.
+//!
+//! **With an election**, the servers have a Lease in the place of the person
+//! (ADR 0075, section 6). The seed also holds a server back for a time, with a
+//! clock that jumps or that stands still, takes the API server of the Lease
+//! away from one server or from both, makes it slow, so that a write lands
+//! late, and deletes the Lease. The rules above hold, with these changes:
+//!
+//! - the leader at the end holds each acknowledged commit, with no exception.
+//!   No seed takes the disk of a leader that ran alone;
+//! - a leader that another server replaced can serve clients for some seconds.
+//!   So a client can read an old state from it, but no server gives an older
+//!   state than one that a client saw in its term or before;
+//! - a pair in which only the Lease fails keeps its leader and its clients;
+//! - once the faults end, one server leads, and the Lease names it and the
+//!   other one, which is in sync. No person helps: a server that stops with a
+//!   word fails the run.
 //!
 //! `ZOE_SIM_SEEDS` sets the number of seeds (50 by default). `ZOE_SIM_SEED`
 //! runs one seed. A failing seed prints `ZOE_SIM_SEED=<seed>` and
@@ -89,16 +106,43 @@ const EVENTS: [&str; 27] = [
     "a directory that a person moved away",
 ];
 
-/// Run the pair with `seed`, and name the seed first, so that a failure
-/// inside the run shows it.
-fn run(seed: u64) -> PairReport {
+/// What happens at least once in `SEEDS` seeds with an election.
+const ELECTION_EVENTS: [&str; 23] = [
+    "n0 stops in Leads",
+    "n1 stops in Leads",
+    "n1 stops in Live",
+    "n0 stops in Closed",
+    "n0 is killed",
+    "n0 loses its power",
+    "a pause of a leader",
+    "a pause of a standby",
+    "a clock that stands still",
+    "a jump of a clock",
+    "a cut",
+    "a pack",
+    "no API server",
+    "no API server for one server",
+    "a slow API server",
+    "a deleted Lease",
+    "a commit without the API server",
+    "a write of the Lease without an answer",
+    "a write of the Lease that lands late",
+    "a standby takes the lead alone",
+    "a leader closes its clients",
+    "a leader takes clients again",
+    "a fault just after the Lease names a new leader",
+];
+
+/// Run the pair of `seed` that `pair` gives, and name the seed first, so that
+/// a failure inside the run shows it.
+fn run(pair: fn(u64) -> Pair, seed: u64) -> PairReport {
     println!("ZOE_SIM_SEED={seed}");
-    Pair::new(seed).run()
+    pair(seed).run()
 }
 
-/// Run the pair with `seed`, and check the rules.
-fn checked(seed: u64) -> PairReport {
-    let report = run(seed);
+/// Run the pair of `seed`, and check the rules.
+fn checked(pair: fn(u64) -> Pair, seed: u64) -> PairReport {
+    let report = run(pair, seed);
     let end = report.trace.len().saturating_sub(40);
     assert!(
         report.faults.is_empty(),
@@ -113,13 +157,14 @@ fn checked(seed: u64) -> PairReport {
     report
 }
 
-#[test]
-fn the_standby_is_a_prefix_of_its_leader_and_equal_once_the_faults_end() {
+/// Run each seed, and check that each one of `expected` happens in `SEEDS`
+/// seeds.
+fn check_the_seeds(pair: fn(u64) -> Pair, expected: &[&str]) {
     let seeds = simulated::seeds(SEEDS);
     let mut events = BTreeMap::new();
     let mut failed = Vec::new();
     for &seed in &seeds {
-        match std::panic::catch_unwind(|| checked(seed)) {
+        match std::panic::catch_unwind(|| checked(pair, seed)) {
             Ok(report) => {
                 for (event, count) in report.events {
                     *events.entry(event).or_insert(0) += count;
@@ -136,19 +181,29 @@ fn the_standby_is_a_prefix_of_its_leader_and_equal_once_the_faults_end() {
     assert!(failed.is_empty(), "the seeds {failed:?} fail");
     println!("{} seeds: {events:?}", seeds.len());
     if seeds.len() as u64 >= SEEDS {
-        for event in EVENTS {
+        for &event in expected {
             assert!(events.contains_key(event), "no {event:?} in {events:?}");
         }
     }
 }
 
 #[test]
-fn a_seed_gives_the_same_trace_again() {
+fn the_standby_is_a_prefix_of_its_leader_and_equal_once_the_faults_end() {
+    check_the_seeds(Pair::new, &EVENTS);
+}
+
+#[test]
+fn a_pair_with_an_election_comes_back_without_a_person() {
+    check_the_seeds(Pair::elected, &ELECTION_EVENTS);
+}
+
+/// Run some seeds twice, and compare the traces.
+fn check_the_traces(pair: fn(u64) -> Pair) {
     let mut traces = Vec::new();
     for seed in simulated::seeds(TWICE).into_iter().take(TWICE as usize) {
         let kept = || {
             println!("ZOE_SIM_SEED={seed}");
-            Pair::new(seed).keep_choices().run()
+            pair(seed).keep_choices().run()
         };
         let (first, second) = (kept(), kept());
         let differ = first
@@ -177,4 +232,14 @@ fn a_seed_gives_the_same_trace_again() {
     traces.dedup();
     let one = std::env::var("ZOE_SIM_SEED").is_ok();
     assert!(one || traces.len() > 1, "each seed gives the same run");
+}
+
+#[test]
+fn a_seed_gives_the_same_trace_again() {
+    check_the_traces(Pair::new);
+}
+
+#[test]
+fn a_seed_with_an_election_gives_the_same_trace_again() {
+    check_the_traces(Pair::elected);
 }
