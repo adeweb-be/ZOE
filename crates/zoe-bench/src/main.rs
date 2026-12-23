@@ -12,12 +12,17 @@
 //! - `zoe-bench pack` builds a store in the process, runs readers and
 //!   writers while a full pack and a pack in steps run, and prints the
 //!   latencies of the reads and the commits as JSON.
+//! - `zoe-bench pair` starts `zoe serve` alone and as a pair, runs one
+//!   write load on each and prints the cost of a confirmed commit as JSON.
+//! - `zoe-bench catch-up` starts a pair and prints the time until a standby
+//!   that was away is in sync again as JSON.
 //! - `zoe-bench vectors agree|lag|asof` runs a scenario of the retrieval
 //!   benchmark against `zoe serve` and prints its entry of `scenarios` of
 //!   the family `vectors` as JSON.
 //!
 //! The exit code is 0 on success, 1 on a failure and 2 on a usage error.
 
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -35,6 +40,9 @@ use zoe_bench::conflicts::Ranking;
 use zoe_bench::hot::{self, HotSettings, Object};
 use zoe_bench::load::{self, LoadSettings, SaturateSettings, Workload};
 use zoe_bench::pack::PackSettings;
+use zoe_bench::pair::catch_up::{self, CatchUpSettings};
+use zoe_bench::pair::servers::Places;
+use zoe_bench::pair::{self, PairSettings};
 use zoe_bench::vectors::agree::{AgreeSettings, Prefilter};
 use zoe_bench::vectors::asof::AsofSettings;
 use zoe_bench::vectors::lag::LagSettings;
@@ -75,6 +83,13 @@ enum Command {
     /// full pack and a pack in steps run on copies of it, and report the
     /// latencies of the reads and the commits (F26).
     Pack(PackArgs),
+    /// Run one write load on a server alone, on a leader whose standby is
+    /// away and on a leader with its standby, and report the latency of a
+    /// commit, the commits per second and the ratios (B4).
+    Pair(PairArgs),
+    /// Report the time until a standby is in sync again: after one missed
+    /// transaction, after many, and without its store.
+    CatchUp(CatchUpArgs),
     /// Run a scenario of the retrieval benchmark of the vectors against
     /// zoe serve: agree, lag or asof.
     Vectors {
@@ -215,6 +230,102 @@ struct PackArgs {
     /// The seed of the readers.
     #[arg(long, default_value = "0")]
     seed: u64,
+}
+
+/// Where `pair` and `catch-up` find the binary, and where they write.
+#[derive(Debug, Args)]
+struct PlacesArgs {
+    /// The `zoe` binary.
+    #[arg(long, env = "ZOE_BINARY", value_name = "FILE")]
+    zoe: PathBuf,
+    /// A new or empty directory for the stores of the run. The run removes
+    /// what it writes there, except when it fails.
+    #[arg(long, value_name = "DIR")]
+    dir: PathBuf,
+    /// A new or empty directory for the store of the standby, such as one
+    /// on a second disk. Without it, the store is in --dir.
+    #[arg(long, value_name = "DIR")]
+    standby_dir: Option<PathBuf>,
+    /// The --replication-timeout of the servers with a peer, in seconds:
+    /// the default of zoe serve.
+    #[arg(
+        long,
+        default_value = "5",
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..=3_600)
+    )]
+    replication_timeout: u64,
+    /// The longest wait for a server to reach a state, in seconds.
+    #[arg(long, default_value = "600", value_name = "SECONDS", value_parser = step_seconds)]
+    ready_timeout: f64,
+}
+
+impl PlacesArgs {
+    fn places(self) -> Places {
+        Places {
+            binary: self.zoe,
+            dir: self.dir,
+            standby_dir: self.standby_dir,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct PairArgs {
+    #[command(flatten)]
+    places: PlacesArgs,
+    /// The numbers of clients, separated by commas: one row each.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1,4,16,50",
+        value_name = "N",
+        value_parser = positive
+    )]
+    clients: Vec<usize>,
+    /// The records of each transaction.
+    #[arg(long, default_value = "1", value_name = "S", value_parser = positive)]
+    txn_size: usize,
+    /// The size of the value in each record, in bytes.
+    #[arg(long, default_value = "1000", value_name = "BYTES", value_parser = positive)]
+    record_size: usize,
+    /// The size of the blob of each transaction in the row blob, in bytes.
+    /// 0 leaves the row out.
+    #[arg(long, default_value = "100000", value_name = "BYTES")]
+    blob_size: usize,
+    /// The clients of the row blob.
+    #[arg(long, default_value = "4", value_name = "N", value_parser = positive)]
+    blob_clients: usize,
+    /// The rounds of each row. A round measures each setup once. An even
+    /// number gives each setup the same place in the order.
+    #[arg(long, default_value = "4", value_name = "N", value_parser = positive)]
+    rounds: usize,
+    /// The time at the start of each measure that does not count, in
+    /// seconds.
+    #[arg(long, default_value = "1", value_name = "SECONDS", value_parser = seconds_or_zero)]
+    warmup_seconds: f64,
+    /// The time of each measure after the warm-up, in seconds.
+    #[arg(long, default_value = "5", value_name = "SECONDS", value_parser = step_seconds)]
+    seconds: f64,
+}
+
+#[derive(Debug, Args)]
+struct CatchUpArgs {
+    #[command(flatten)]
+    places: PlacesArgs,
+    /// The rows of the namespace that the leader holds. The leader sends
+    /// them again at each return of its standby.
+    #[arg(long, default_value = "100000", value_name = "N")]
+    rows: usize,
+    /// The transactions that the standby misses in the case catch-up.
+    #[arg(long, default_value = "10000", value_name = "N", value_parser = positive)]
+    transactions: usize,
+    /// The size of the value in each record and of each row, in bytes.
+    #[arg(long, default_value = "1000", value_name = "BYTES", value_parser = positive)]
+    record_size: usize,
+    /// The rounds. A round measures each case once.
+    #[arg(long, default_value = "3", value_name = "N", value_parser = positive)]
+    rounds: usize,
 }
 
 #[derive(Debug, Args)]
@@ -522,6 +633,35 @@ fn main() -> ExitCode {
         }
         Command::Catalog(args) => catalog_command(args),
         Command::Vectors { scenario } => vectors_command(scenario),
+        Command::Pair(args) => {
+            let settings = PairSettings {
+                clients: args.clients,
+                txn_size: args.txn_size,
+                record_size: args.record_size,
+                blob_size: args.blob_size,
+                blob_clients: args.blob_clients,
+                rounds: args.rounds,
+                warmup_seconds: args.warmup_seconds,
+                seconds: args.seconds,
+                replication_timeout: args.places.replication_timeout,
+                ready_timeout: args.places.ready_timeout,
+            };
+            run("pair", pair::pair(&args.places.places(), settings))
+        }
+        Command::CatchUp(args) => {
+            let settings = CatchUpSettings {
+                rows: args.rows,
+                transactions: args.transactions,
+                record_size: args.record_size,
+                rounds: args.rounds,
+                replication_timeout: args.places.replication_timeout,
+                ready_timeout: args.places.ready_timeout,
+            };
+            run(
+                "catch-up",
+                catch_up::catch_up(&args.places.places(), settings),
+            )
+        }
         Command::Pack(args) => {
             let settings = PackSettings {
                 dir: args.dir,
@@ -743,9 +883,9 @@ fn address(command: &str, option: &str, text: &str) -> Option<SocketAddr> {
 }
 
 /// Run `future` on a tokio runtime, and print its report on stdout.
-fn run<R: Serialize>(
+fn run<R: Serialize, E: Display>(
     command: &str,
-    future: impl Future<Output = Result<R, zoe_bench::Error>>,
+    future: impl Future<Output = Result<R, E>>,
 ) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -827,6 +967,33 @@ mod tests {
             panic!("not saturate");
         };
         assert_eq!(saturate.write_ratio, 0.5);
+    }
+
+    #[test]
+    fn the_defaults_and_the_usage_errors_of_pair_and_catch_up() {
+        let base = ["--zoe", "zoe", "--dir", "work"];
+        let with = |command: &str, args: &[&str]| {
+            let args = [&["zoe-bench", command], &base[..], args].concat();
+            Cli::try_parse_from(args).map(|cli| cli.command)
+        };
+        let Ok(Command::Pair(pair)) = with("pair", &[]) else {
+            panic!("not pair");
+        };
+        assert_eq!(pair.clients, [1, 4, 16, 50]);
+        assert_eq!((pair.rounds, pair.places.replication_timeout), (4, 5));
+        let Ok(Command::CatchUp(catch_up)) = with("catch-up", &["--standby-dir", "other"]) else {
+            panic!("not catch-up");
+        };
+        assert_eq!((catch_up.rows, catch_up.transactions), (100_000, 10_000));
+        assert_eq!(catch_up.places.standby_dir, Some(PathBuf::from("other")));
+        for (option, value) in [
+            ("--clients", "1,0"),
+            ("--rounds", "0"),
+            ("--seconds", "0"),
+            ("--replication-timeout", "0"),
+        ] {
+            assert!(with("pair", &[option, value]).is_err(), "{option} {value}");
+        }
     }
 
     #[test]

@@ -50,7 +50,7 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 | B1 | `zodbshootout` against `FileStorage`, ZEO 6 and RelStorage; the native gate (ADR 0039) | `just bench run`; `just bench native` |
 | B2 | `zoe-bench`: contention, and the loads per second at a p99 ceiling | `just bench load`, `just bench saturate` |
 | B3 | `criterion` microbenchmarks of the core: load, vote, finish, group commit, locks, merges, frame decode | not built, no phase |
-| B4 | one write load on NVMe, on a cloud disk, and with the confirmation of a Tier 2 standby, to size the Kubernetes storage classes | not built, no phase; Tier 2 is phase 5 |
+| B4 | what a standby costs: one write load on a server alone, on a leader whose standby is away and on a leader with its standby; the time until a standby is in sync again. A run on each kind of disk sizes the Kubernetes storage classes | `just bench pair`, `just bench catch-up`; no recorded run |
 | B5 | what a Plone user gets: pages, saves, conflicts | `just bench plone` |
 | B6 | the conflicts of a replayed transaction log | `just bench replay` |
 | B7 | the native client against `ZEO.ClientStorage`, without ZODB | `just bench client` |
