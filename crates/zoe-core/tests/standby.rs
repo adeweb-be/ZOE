@@ -763,6 +763,44 @@ fn every_crash_image_of_a_new_copy_opens_as_the_old_standby_or_an_empty_one() {
     assert!(replaced.contains(&true) && replaced.contains(&false));
 }
 
+/// The blob files of the replaced store go also when the server stops during
+/// their removal, and a loss of power after the copy brings none back.
+#[test]
+fn no_crash_in_a_new_copy_leaves_a_blob_file_of_the_old_store() {
+    let blobs = |vfs: &MemVfs| -> Vec<String> {
+        let names = vfs.names().into_iter();
+        names.filter(|name| name.ends_with(".blob")).collect()
+    };
+    let (leader, _) = leader();
+    write_everything(&leader);
+    let vfs = copied(&leader);
+    write_everything(&leader);
+    leader.pack(leader.last_transaction()).unwrap();
+    let expected = blobs(&copied(&leader));
+    assert!(!expected.is_empty());
+    assert!(blobs(&vfs).iter().any(|name| !expected.contains(name)));
+
+    let renew = |vfs: MemVfs| Store::renew_standby_in(vfs, SystemClock, standby_options());
+    drop(renew(vfs.clone()).unwrap());
+    let mut left = 0;
+    for image in &images(&vfs) {
+        let files = image.vfs();
+        let mut standby = open_standby(files.clone());
+        if standby.standby() == Some(Standby::Complete) {
+            drop(standby);
+            standby = renew(files.clone()).unwrap();
+        } else {
+            left += usize::from(!blobs(&image.vfs()).is_empty());
+        }
+        Link::open(&leader, &standby).drain(&leader, &standby);
+        drop(standby);
+        assert_eq!(blobs(&files), expected, "{image:?}");
+        let lost = files.durable_copy();
+        assert_eq!(blobs(&lost), expected, "{image:?}, then a loss of power");
+    }
+    assert!(left > 0, "no crash during the removal");
+}
+
 /// The replacement deletes a store, so it takes a standby only.
 #[test]
 fn only_a_standby_starts_a_new_copy() {
