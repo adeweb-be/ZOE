@@ -497,6 +497,18 @@ impl Drop for Logged {
     }
 }
 
+/// Remove each segment of the log of the closed store in `dir`, and sync
+/// `wal/`. The tables of the store hold each commit of the log.
+pub(crate) fn remove_segments(dir: &dyn Dir) -> Result<()> {
+    for name in dir.list_files(wal::DIR)? {
+        if wal::parse_name(&name).is_some() {
+            dir.remove(&format!("{}/{name}", wal::DIR))?;
+        }
+    }
+    dir.sync_dir_at(wal::DIR)?;
+    Ok(())
+}
+
 /// Read the log of the store in `dir` for a read-only open, through
 /// positional reads of `std::fs`, after the folded tid `folded` (ADR 0056,
 /// section 14). A missing `wal/` is an empty log. Return true when the log

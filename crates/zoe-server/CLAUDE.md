@@ -17,7 +17,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -191,6 +191,15 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The replication port of a leader stops after the tasks of the clients (`pair_tasks`). Else the last commits get no confirmation.
 - The ports for the clients open through `Gate`. A new port for clients needs it too.
 
+### The standby
+
+- A standby writes only what the stream gives, and its packs. A new background writer of `zoe serve` must not start on it: `Builder::storage` and the start of `Server` choose.
+- `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
+- Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
+- Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
+- The ports for clients bind after the role is known. A standby that opens its ZEO port gives old data as current.
+- A store that a failed apply halted opens again before the next stream. A halted store follows nothing.
+
 ### TLS and the read-only clients
 
 - Read the files of TLS before the server binds a port or opens a store: a failed start creates no store.
@@ -267,7 +276,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The lane of a method in `METHODS`, and the `dispatch` with its arm: of `Transaction` for the lane `Transaction`, else of `Session`.
 - `INTERFACES`, and the `__iro__` of `zoe.Storage`.
 - The keys of `Status::items`, and those of ZEO 6's server, in its order.
-- A metric: `metrics::render` or `catalog::render`, and the table of `docs/reference/metrics.md`.
+- A metric: `metrics::render`, `catalog::render` or `replication::render`, and the table of `docs/reference/metrics.md`.
 - A call of the admin port: `admin::call`, `cli/admin.rs`, and "The admin calls" of `docs/reference/protocol.md`.
 - An extension: `SERVED`, and "Extensions" of `docs/reference/protocol.md`.
 - The messages, the items, the refusals and the bounds of the stream: `replication/message.rs`, `replication/leader.rs`, and "The replication port" of `docs/reference/protocol.md`.

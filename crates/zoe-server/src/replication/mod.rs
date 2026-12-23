@@ -3,17 +3,23 @@
 //!
 //! `leader` serves the port, and `leading` holds the wait of a leader for
 //! its standby. `message` holds the messages of the stream. `reader` reads a
-//! stream, and `backup` writes it into a dump, for `zoe backup --server`.
+//! stream. `backup` writes it into a dump, for `zoe backup --server`, and
+//! `standby` into the store of a server that follows its peer. `lag` holds
+//! the metrics of the replication.
 
 mod backup;
+mod lag;
 mod leader;
 mod leading;
 mod message;
 mod reader;
+mod standby;
 
 pub(crate) use backup::{Settings, backup};
+pub(crate) use lag::{Lag, render};
 pub(crate) use leader::{Leader, STREAMS, serve};
 pub(crate) use leading::{Confirmations, Leading};
+pub(crate) use standby::{Opened, Standby, dial};
 
 /// The other server of a pair.
 #[derive(Clone, Debug)]

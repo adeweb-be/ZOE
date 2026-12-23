@@ -129,6 +129,7 @@ use zoe_vectors::index::Observation;
 use super::invalidation::Invalidations;
 use super::session::maintenance::Maintenance;
 use super::status::Stats;
+use crate::replication::Lag;
 
 /// The content type of the Prometheus text format.
 pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -293,6 +294,8 @@ pub(crate) struct Metrics {
     /// The time from the write of a commit to the standby to its
     /// confirmation.
     pub(crate) replication_confirm: Histogram,
+    /// What a standby knows of its leader. Empty for another storage.
+    pub(crate) standby: OnceLock<Lag>,
     /// The locks held longer than `lock-warn`.
     pub(crate) long_locks: AtomicU64,
     /// The transactions open longer than `transaction-warn`.
@@ -586,6 +589,7 @@ impl Default for Metrics {
             replication_streams: AtomicU64::new(0),
             replication_in_sync: OnceLock::new(),
             replication_confirm: Histogram::new(SECONDS),
+            standby: OnceLock::new(),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
             scrub_frames: AtomicU64::new(0),
@@ -1349,14 +1353,14 @@ pub(crate) fn escape(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::SystemTime;
 
     use zoe_core::{Observer, Tid};
 
     use super::*;
 
-    fn exported(name: &str) -> Exported {
+    pub(crate) fn exported(name: &str) -> Exported {
         Exported {
             name: name.to_owned(),
             stats: Arc::new(Stats::new(SystemTime::UNIX_EPOCH)),

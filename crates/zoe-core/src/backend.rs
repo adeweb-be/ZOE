@@ -1259,6 +1259,19 @@ pub trait WriteTxn {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
+    /// Stage `write`, a write of the vectors, in this write. It finds the
+    /// deltas of the tables and of this write, never those of the backlog
+    /// of the log. The default fails: the backend keeps no vector.
+    fn put_vectors(&mut self, _write: &VectorWrite<'_>) -> Result<()> {
+        Err(ZoeError::Backend("no vectors in this backend".into()))
+    }
+
+    /// Stage `write`, a write of the derivations, in this write, as
+    /// `put_vectors` does for the vectors. The default fails.
+    fn put_derivations(&mut self, _write: &DerivationWrite<'_>) -> Result<()> {
+        Err(ZoeError::Backend("no derivations in this backend".into()))
+    }
+
     /// Stage the removal of the delta `key`, a key of `text_deltas`, of
     /// its key in `text_txn`, and of its rows in `vectors` (ADR 0071,
     /// section 8). Pack uses this. A missing row or index key is

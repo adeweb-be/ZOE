@@ -103,6 +103,14 @@ pub(crate) fn providers(consumers: &[Consumer], catalog: u64, model: &str) -> BT
         .collect()
 }
 
+/// The provider whose vectors the store holds for `catalog` and `model`,
+/// as the rows of the follower among `consumers` name it. `None` when no
+/// row names one, or when the rows name more than one.
+pub fn provider(consumers: &[Consumer], catalog: u64, model: &str) -> Option<u32> {
+    let mut providers = providers(consumers, catalog, model).into_iter();
+    providers.next().filter(|_| providers.next().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

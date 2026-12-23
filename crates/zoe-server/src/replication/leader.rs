@@ -549,7 +549,9 @@ fn start(
     }
     let woken = Arc::clone(woken);
     let mut stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
-    if !hello.standby {
+    if hello.standby {
+        stream.announce();
+    } else {
         stream.confirmed_only();
     }
     Ok((welcome, Some(stream)))

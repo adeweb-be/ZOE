@@ -24,7 +24,7 @@ On an address that is not loopback, the port checks no `Host`, because it does n
 | Path | 200 when | 503 when |
 | --- | --- | --- |
 | `/healthz` | every store is open | the stores still open |
-| `/readyz` | every store is open and ready | the stores still open; the server stops; a storage drains or is drained; the lock table of a store held entries at the open |
+| `/readyz` | every store is open and ready | the stores still open; the server stops; a storage drains or is drained; the lock table of a store held entries at the open; the server is [a standby](server.md#a-standby) |
 | `/metrics` | every store is open | the stores still open |
 
 The body of `/healthz` has one line for each storage, such as `1: open`, or the line `starting`. During a stop, `/healthz` still answers 200. The body of `/readyz` has one line for each storage, such as `1: ready`, or the line `starting` or `stopping`. A storage in [maintenance mode](server.md#maintenance-mode) answers `NAME: draining`, then `NAME: drained`. A store whose lock table held entries at the open answers `NAME: not ready: the lock table held entries at the open`; see [Troubleshooting](troubleshooting.md#readyz-answers-not-ready).
@@ -50,6 +50,17 @@ Use `/healthz` for a liveness probe and `/readyz` for a readiness probe. An open
 
 [Admin port, metrics and logs](../reference/metrics.md) lists every metric and the buckets of the histograms.
 
+### The lag of a standby
+
+A server with `--peer` gives these metrics (see [A standby](server.md#a-standby)):
+
+| Metric | Watch for |
+| --- | --- |
+| `zoe_replication_role` | a pair with no server at 1, or with two |
+| `zoe_replication_last_message_seconds` | a time more than a few seconds ago: the standby lost its leader, which sends a message once a second |
+| `zoe_replication_leader_tid`, `zoe_replication_applied_tid` | two tids that stay different: the standby does not hold the last commits. Prometheus keeps about 16 digits of a tid, so compare whether they differ for long, not by how much |
+| `zoe_replication_lag_tids`, `zoe_replication_waiting_bytes` | a number that grows: the disk of the standby is slower than the commits |
+
 ## The Grafana dashboard
 
 [`deploy/grafana/zoe.json`](https://github.com/adeweb-be/ZOE/blob/main/deploy/grafana/zoe.json) is a dashboard of these metrics. Import it in Grafana, and choose a Prometheus data source that scrapes the admin port. It plots, for each storage: the commit latency, the vote latency, the fsync batch size, the lock wait, the conflicts, the invalidation queue depth, the commits and loads per second, the load latency and the connected clients.
@@ -72,6 +83,9 @@ Lines to look for:
 | `the shutdown timeout ends: closing the connections that remain` | a stop reached `--shutdown-timeout` |
 | `the server acknowledges the commits alone` | the leader of a pair waited `--replication-timeout` for its standby. The line gives the storage and the reason (see [A leader and its standby](server.md#a-leader-and-its-standby)) |
 | `the standby is in sync: each commit waits for its confirmation` | the standby of a leader holds each commit again |
+| `the standby holds the store of its leader, and follows its commits` | the copy or the catch-up of [a standby](server.md#a-standby) ended |
+| `the standby does not follow its leader, and tries again` | the line gives the reason, such as a refused connection or another store at the address of the peer. The line comes once for each reason |
+| `the leader packed what the standby misses: a new copy replaces the store` | the standby was away during a pack, and copies the whole store again |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.
 

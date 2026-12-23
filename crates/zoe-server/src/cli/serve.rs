@@ -13,7 +13,8 @@
 //! The command writes the line `listening <address>` to stdout once it
 //! accepts connections, so a port of 0 gives a free port. With
 //! `--admin-listen`, it writes the line `admin <address>` before it, and
-//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`.
+//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`. A
+//! standby writes the line `standby <peer>` in the place of `listening`.
 //! The logs go to stderr. SIGTERM or SIGINT stops the server: the command
 //! closes the connections and the stores, and exits with 0.
 //! `--shutdown-timeout` bounds its wait for the calls and the connections.
@@ -1594,7 +1595,8 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
 /// `admin <address>` when the server has an admin port, the line
 /// `mcp <address>` when it has an MCP listener, the line
 /// `replication <address>` when it has a replication port, then the line
-/// `listening <address>`, to `out`. Handle both signals from before the
+/// `listening <address>`, to `out`. A standby writes the line `admin` and
+/// the line `standby <peer>` only. Handle both signals from before the
 /// start: a signal during the start stops the server when the start ends.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> {
@@ -1748,8 +1750,13 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(replication) = server.replication_addr() {
         writeln!(out, "replication {replication}")?;
     }
+    let peer = server.follows().map(str::to_owned);
     server.serve_until_signal(|addr| {
-        writeln!(out, "listening {addr}")?;
+        match peer {
+            // A standby does not listen for clients.
+            Some(peer) => writeln!(out, "standby {peer}")?,
+            None => writeln!(out, "listening {addr}")?,
+        }
         out.flush()
     })?;
     Ok(())

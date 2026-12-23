@@ -664,6 +664,7 @@ impl ServeOptions {
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
         options.await_standby = self.peer.is_some();
+        options.open_standby = self.peer.is_some();
         options
     }
 

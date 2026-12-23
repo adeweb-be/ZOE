@@ -20,7 +20,7 @@ In `crates/zoe-core/src/`:
 - `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store. `pair.rs`: the identity and the rows of a pair of servers.
 - `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `fork/`: the backend of a fork.
 - `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers.
-- `stream/`: the stream of a store: its transactions, the state as of one tid, then each new commit. `state.rs` reads the state, `notes.rs` holds the notes of the writes for the streams. `wal/stream.rs` reads whole commits from the unfolded table.
+- `stream/`: the stream of a store: its transactions, the state as of one tid, then each new commit. `state.rs` reads the state, `notes.rs` holds the notes of the writes for the streams. `wal/stream.rs` reads whole commits from the unfolded table. `apply.rs` writes the stream of a leader into the store of a standby.
 - `crypt/`: the keys, the seals and the sealed dump. `scrub/`: the scrub.
 - `clock.rs`, `vfs/`: the time, the threads and the files, real and simulated. `worker/`: a thread that follows the commits, for the other crates.
 - `testing.rs`: the hooks that rewrite stored bytes, with the feature `testing`.
@@ -278,6 +278,16 @@ In `crates/zoe-core/src/`:
 - The notes have bounds. A stream that lost notes of the state gives the whole state again: never drop such a note without that sign. A stream that lost notes of vectors or derivations leaves those rows out, because their writers make them again.
 - A stream does not hold back a pack. Its caller lets no pack run while `Stream::is_live` is false.
 - A stream gives content, never a stored frame: its reader can hold another key.
+- A stream gives `Packed` after each commit that ended before the pack did. Such a commit can link an object that the pack then kept, and a standby that packs without it loses the object.
+
+### The apply of a standby
+
+- A store with the row `standby` 2 is whole: it holds each write of each transaction up to its last tid. A transaction from the tables of the leader comes without its namespace writes, messages and marks, so it never goes into a store with that row before the end of the state. Write the two in one backend write, or write the row 1 first (`Store::apply`).
+- The write of the end of the state sets the row to 2 itself. Never set it in a write of its own.
+- The apply writes no transaction in part, and places each blob file before the write of its record.
+- `Apply::is_live` lets the leader acknowledge what an apply got. It is true only when a sync covers each part, a blob file without its transaction left out.
+- Only `Store::renew_standby` replaces a store, and only one with the row `standby`. The log goes before the tables: an empty store would read its entries again.
+- A new kind of row goes into `Out::row`, into `Out::remove_replaced` when it is state, and into `testing::contents`, which compares two stores without the stream.
 
 ### Marks and kept revisions
 

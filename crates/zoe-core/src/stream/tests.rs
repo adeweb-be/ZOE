@@ -455,6 +455,84 @@ fn a_live_stream_tells_of_a_pack() {
     assert_eq!(parts, [packed]);
 }
 
+/// A commit during a pack can link an object that nothing linked at the tid
+/// of the pack. So a standby packs after this commit.
+#[test]
+fn a_stream_tells_of_a_pack_after_the_commits_that_ran_during_it() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    let last = commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    drain(&store, &mut stream, &mut model);
+    let mut during = 0;
+    store
+        .pack_in_batches(last, 1, || {
+            if during < 3 {
+                during += 1;
+                commit(&store, |txn| {
+                    txn.store(Oid(during), Tid::ZERO, &[0; STEP]).unwrap();
+                });
+            }
+        })
+        .unwrap();
+    assert!(during > 0);
+    let parts = drain(&store, &mut stream, &mut model);
+    let packed = Streamed::Packed {
+        tid: last,
+        garbage: true,
+    };
+    let commits = parts
+        .iter()
+        .filter(|part| matches!(part, Streamed::Commit(_)));
+    assert_eq!(commits.count() as u64, during);
+    assert_eq!(parts.last(), Some(&packed), "{parts:?}");
+    assert_eq!(parts.iter().filter(|part| **part == packed).count(), 1);
+}
+
+#[test]
+fn a_stream_announces_the_transactions_that_are_not_whole() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    stream.announce();
+    write_everything(&store);
+    let start = |part: &Streamed| {
+        matches!(part, Streamed::Rows(rows)
+            if rows.of == RowsOf::Watermark && rows.items.is_empty())
+    };
+    let parts = drain(&store, &mut stream, &mut model);
+    assert!(!parts.iter().any(start), "a stream starts with a catch-up");
+    // The large pickle goes into the tables, and the other ones into the log.
+    let mut parts = Vec::new();
+    for data in [&b"small"[..], &[7; LARGE], b"small again"] {
+        store.fold().unwrap();
+        commit_with_row(&store, Oid(1), data, "registry", b"k");
+        parts.extend(drain(&store, &mut stream, &mut model));
+    }
+    // Each transaction before the start and after the end of the state has
+    // its row of the namespace.
+    let mut announced = false;
+    let mut starts = 0;
+    for part in &parts {
+        match part {
+            Streamed::Commit(commit) => {
+                let row = |item: &Item| matches!(item, Item::Durable(row) if row.key == b"k");
+                assert_ne!(commit.items.iter().any(row), announced, "{parts:?}");
+            }
+            part if start(part) => {
+                assert!(!announced);
+                announced = true;
+                starts += 1;
+            }
+            Streamed::Rows(rows) if rows.of == RowsOf::Watermark => announced = false,
+            _ => {}
+        }
+    }
+    assert_eq!((starts, announced), (1, false), "{parts:?}");
+    check(&store, &model);
+}
+
 #[test]
 fn a_stream_that_loses_notes_gives_the_whole_state_again() {
     let store = store();

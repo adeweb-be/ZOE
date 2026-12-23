@@ -25,6 +25,8 @@
 //!    (`notes`), or the whole state when notes are lost. The part ends
 //!    only when each commit that it gave is confirmed.
 //!
+//! A standby applies the stream (`apply`).
+//!
 //! The caller lets no pack run while `Stream::is_live` is false: a pack
 //! removes records that the stream did not give yet. The live part needs
 //! no such care.
@@ -32,6 +34,7 @@
 //! The stream gives content, never a stored frame, so a reader can hold
 //! another key. It gives no removal of a pack or of a sweep.
 
+mod apply;
 mod notes;
 mod state;
 
@@ -48,6 +51,7 @@ use crate::store::Store;
 use crate::text::TextDelta;
 use crate::types::{Oid, Tid};
 
+pub use apply::{Apply, Packs};
 pub(crate) use notes::{Derived, Note, Notes, Touched};
 use notes::{Reader, Wake};
 use state::{Section, State};
@@ -247,7 +251,8 @@ pub enum RowsOf {
     Vectors,
     /// The derivations.
     Derivations,
-    /// The pack watermark. This row ends a state.
+    /// The pack watermark. This row ends a state. Rows without an item
+    /// start a catch-up in the live part (`Stream::announce`).
     Watermark,
 }
 
@@ -342,7 +347,9 @@ struct Pending {
     consumers: bool,
     /// True when notes are lost. The whole state then follows.
     lost: bool,
-    packed: VecDeque<(Tid, bool)>,
+    /// The packs that ended: the tid, true for a pack that collected
+    /// garbage, and the last tid of the store at the end of the pack.
+    packed: VecDeque<(Tid, bool, Tid)>,
     /// The derived rows of the last commit that came from the tables.
     own: VecDeque<Derived>,
     /// The derived rows that the notes name.
@@ -359,6 +366,8 @@ pub struct Stream {
     pending: Pending,
     /// True to give only what a standby confirmed.
     confirmed: bool,
+    /// True to give the start of a catch-up in the live part.
+    announces: bool,
 }
 
 impl Stream {
@@ -380,6 +389,15 @@ impl Stream {
     pub fn confirmed_only(&mut self) {
         self.confirmed = true;
         self.reader.wait_confirmed(true);
+    }
+
+    /// Give rows `Watermark` without an item each time that the live part
+    /// goes back to the tables, before the transactions that come from
+    /// there. These transactions are not whole before the end of the state
+    /// that follows them, and a standby must know it before it confirms
+    /// them.
+    pub fn announce(&mut self) {
+        self.announces = true;
     }
 
     /// Tell if the stream gives a state now. It then holds a snapshot of
@@ -406,7 +424,9 @@ impl Stream {
                     self.pending.touched.insert(tid, touched);
                 }
                 Note::Consumers => self.pending.consumers = true,
-                Note::Packed { tid, garbage } => self.pending.packed.push_back((tid, garbage)),
+                Note::Packed { tid, garbage, last } => {
+                    self.pending.packed.push_back((tid, garbage, last));
+                }
             }
         }
     }
@@ -479,6 +499,7 @@ impl Store {
             part: Part::Tables(Box::new(Tables::new(after, true))),
             pending: Pending::default(),
             confirmed: false,
+            announces: false,
         })
     }
 
@@ -760,6 +781,16 @@ impl Store {
             if self.waits_to_fold(stream) {
                 return Ok(());
             }
+            if stream.announces {
+                let start = Rows {
+                    of: RowsOf::Watermark,
+                    name: None,
+                    replace: false,
+                    tid: stream.position,
+                    items: Vec::new(),
+                };
+                out.push(ITEM_FIXED, Streamed::Rows(start));
+            }
             stream.part = Part::Tables(Box::new(Tables::new(stream.position, false)));
             return Ok(());
         };
@@ -777,8 +808,11 @@ impl Store {
             );
         }
         let position = stream.position;
-        while let Some(&(tid, garbage)) = stream.pending.packed.front()
-            && tid <= position
+        // A commit during the pack can link an object that nothing linked at
+        // its tid, and the pack then keeps the object. A reader that packs
+        // needs each of these commits first.
+        while let Some(&(tid, garbage, last)) = stream.pending.packed.front()
+            && last <= position
         {
             stream.pending.packed.pop_front();
             out.push(ITEM_FIXED, Streamed::Packed { tid, garbage });
