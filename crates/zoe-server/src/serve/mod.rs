@@ -44,10 +44,14 @@
 //! [`ServeOptions::mcp_principal`], each session gets only the content
 //! tools, as that principal.
 //!
+//! With [`ServeOptions::read_listen`], the server also has a port for clients
+//! that only read. On a standby, it shows the commits that the leader
+//! published. Its connections go on when the server takes the lead.
+//!
 //! `options` holds the settings of a server, `listener` the ZEO port: its
 //! socket, the accept loop and the count of the connections, `mcp` the MCP
-//! listener, and `replication` the replication port. `clients` runs what a
-//! server has for its clients. `pair` gives the stores and the clients of a
+//! listener, `replication` the replication port, and `readers` the read port.
+//! `clients` runs what a server has for its clients. `pair` gives the stores and the clients of a
 //! server with a peer to its role.
 
 mod clients;
@@ -57,6 +61,7 @@ mod mask;
 mod mcp;
 mod options;
 mod pair;
+mod readers;
 mod replication;
 
 use std::fmt;
@@ -80,13 +85,14 @@ use crate::runtime::Tokio;
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
 use clients::{Clients, Ports};
-use listener::{Listener, Tasks, bind_tcp};
+use listener::{Listener, Reserved, Tasks, bind_tcp};
 pub(crate) use mask::block_stop_signals;
 pub use options::{
     Address, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE, DEFAULT_REPLICATION_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT, ServeOptions, StorageOptions,
 };
 use pair::{Addresses, Pair};
+use readers::{ReadPort, Readers};
 /// The principal of the sessions of the MCP listener.
 pub use zoe_mcp::Principal;
 
@@ -116,6 +122,8 @@ pub enum Error {
     McpListen(SocketAddr, io::Error),
     /// The server cannot listen on the address of the replication port.
     ReplicationListen(SocketAddr, io::Error),
+    /// The server cannot listen on the address of the read port.
+    ReadListen(SocketAddr, io::Error),
     /// The address of the MCP listener is not a loopback address, and the
     /// server has no TLS with a client CA.
     McpNeedsClientCa(SocketAddr),
@@ -163,6 +171,9 @@ impl fmt::Display for Error {
                     f,
                     "cannot listen on the replication address {addr}: {error}"
                 )
+            }
+            Self::ReadListen(addr, error) => {
+                write!(f, "cannot listen on the read address {addr}: {error}")
             }
             Self::McpNeedsClientCa(addr) => write!(
                 f,
@@ -212,6 +223,10 @@ pub struct Server {
     mcp: Option<SocketAddr>,
     /// The address of the replication port, when the server has one.
     replication: Option<SocketAddr>,
+    /// The address of the read port, when the server has one.
+    read: Option<SocketAddr>,
+    /// The clients of the read port.
+    readers: Option<Arc<Readers>>,
     /// The sender of the stop to the admin port and to the role.
     stop_signal: watch::Sender<bool>,
     /// The sender of the stop to the replication port. The port of a server
@@ -283,6 +298,8 @@ struct Builder {
     /// of each storage.
     embedders: Vec<Option<Arc<zoe_vectors::Embedder>>>,
     externals: Vec<Option<zoe_vectors::index::Externals>>,
+    /// The clients of the read port.
+    readers: Option<Arc<Readers>>,
 }
 
 impl Builder {
@@ -320,6 +337,7 @@ impl Builder {
             )
             .catalog(catalog)
             .embedder(embedder)
+            .reads_at(self.readers.as_ref().map(|readers| readers.gate(n)))
     }
 
     /// Return the storage number `n` as one of a standby, with the walks of
@@ -423,11 +441,15 @@ impl Server {
         // Listen first: a server that cannot listen changes nothing on
         // disk, except a stale socket file that goes. A start that fails
         // later drops the socket file, which removes it.
-        let (bound, replication) = {
+        let (bound, replication, read) = {
             let _enter = runtime.enter();
             let bound = Bound::new(&options)?;
             let port = bind_port(options.replication_listen, Error::ReplicationListen)?;
-            (bound, port)
+            // The port opens after the stores.
+            let read = options
+                .read_listen
+                .map(|addr| Reserved::new(addr).map_err(|error| Error::ReadListen(addr, error)));
+            (bound, port, read.transpose()?)
         };
         let (stop_signal, stopping) = Stopping::new();
         // The admin port answers from now on, 503 until the stores are
@@ -502,12 +524,25 @@ impl Server {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let options = Arc::new(options);
+        let read_addr = read.as_ref().map(Reserved::address);
+        let readers = read.map(|address| {
+            let (readers, rounds) = Readers::new(&options);
+            let port = ReadPort {
+                address,
+                max_frame_size: options.max_frame_size.get(),
+                idle_timeout: (!options.idle_timeout.is_zero()).then_some(options.idle_timeout),
+                tls: tls.clone(),
+            };
+            runtime.spawn(port.run(rounds));
+            readers
+        });
         let builder = Builder {
             options: Arc::clone(&options),
             resolution_log,
             conflict_log,
             embedders,
             externals,
+            readers: readers.clone(),
         };
         let port = Port::new(options.storages.iter().map(|storage| storage.name.clone()));
         let (port_signal, port_stopping) = Stopping::new();
@@ -520,6 +555,8 @@ impl Server {
             admin,
             mcp: None,
             replication: replication.as_ref().map(|(_, addr)| *addr),
+            read: read_addr,
+            readers,
             stop_signal,
             port_signal,
             port_tasks: Arc::clone(&port_tasks),
@@ -639,9 +676,10 @@ impl Server {
         tracing::info!(
             listen = %self.address,
             replication = ?self.replication,
+            read = ?self.read,
             mcp = ?self.mcp,
-            "the ports of the server: the replication port is open, and the others open when the \
-             server leads"
+            "the ports of the server: the replication port is open, the read port opens when the \
+             stores are up to date, and the others when the server leads"
         );
         Ok(())
     }
@@ -692,6 +730,13 @@ impl Server {
         self.replication
     }
 
+    /// The address of the read port, when the server has one. The port is
+    /// open while the server leads, and while it follows a leader with
+    /// stores that are up to date.
+    pub fn read_addr(&self) -> Option<SocketAddr> {
+        self.read
+    }
+
     /// Stop the server. Accept no more connections. Commit each
     /// `tpc_finish` that the server received and send its reply. Abort the
     /// other open transactions and close every connection, within the
@@ -735,6 +780,10 @@ impl Server {
         self.stop_signal.send_replace(true);
         let forced = timeout - FORCED_CLOSE.min(timeout / 2);
         let clients = self.clients.take();
+        let readers = self.readers.take();
+        if let Some(readers) = &readers {
+            readers.signal();
+        }
         if let Some(clients) = &clients {
             clients.signal();
             self.port_signal.send_replace(true);
@@ -748,8 +797,11 @@ impl Server {
             role.recv_timeout(rest.max(FORCED_CLOSE))
         });
         self.port_signal.send_replace(true);
-        let rest = (start + forced).saturating_duration_since(Instant::now());
-        self.port_tasks.wait(rest);
+        let rest = || (start + forced).saturating_duration_since(Instant::now());
+        if let Some(readers) = readers {
+            readers.wait(rest());
+        }
+        self.port_tasks.wait(rest());
         // The stop of the runtime drops the tasks that remain, so their
         // connections close and their sessions end after the current call.
         // It waits for the sessions until the deadline, and not longer.
@@ -832,6 +884,9 @@ fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
     }
     if options.peer.is_some() {
         places += Role::threads(options.storages.len());
+    }
+    if options.read_listen.is_some() {
+        places = places.saturating_add(Readers::threads(options));
     }
     let threads = protocol::server_threads(options.pool_threads(), places);
     tokio::runtime::Builder::new_multi_thread()

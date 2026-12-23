@@ -756,6 +756,7 @@ impl Calls {
             compressor: storages.compressor.clone(),
             places: storages.places.clone(),
             downloads: storages.downloads.clone(),
+            read_only: storages.only_reads,
             storages: Some(storages),
             session: None,
             sending,
@@ -763,7 +764,6 @@ impl Calls {
             peer: peer.into(),
             stopping,
             over: watch::channel(false).0,
-            read_only: false,
             lane: Arc::new(Lane::new()),
             slots: Arc::new(Semaphore::new(QUEUE)),
             ends: Arc::new(Ends {
@@ -775,9 +775,10 @@ impl Calls {
         }
     }
 
-    /// Let the client register read-only only, when `read_only` is true.
+    /// Let the client register read-only only, when `read_only` is true. The
+    /// storages can ask for it too.
     pub(crate) fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+        self.read_only |= read_only;
         self
     }
 

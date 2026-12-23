@@ -139,10 +139,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Return the state of the open store `store`, as `Store::standing` gives
-/// the one of a closed store. Its log holds nothing that its tables lack,
-/// which is true for a standby, the one store that the caller compares.
+/// the one of a closed store. Its `folded` is the last tid: only a store
+/// that led uses the tid of its tables, and that store is closed.
 pub(super) fn standing(store: &Store) -> Standing {
-    let last = store.last_transaction();
+    let last = store.last_committed();
     Standing {
         identity: store.identity(),
         terms: store.terms(),

@@ -47,7 +47,10 @@
 //! commit after the limit waits, and the commits after it wait for it. No
 //! thread waits. `allow` raises the limit and publishes what waited. A
 //! commit that waits holds the send queues of its client, so its connection
-//! stays open until the publication. Each other server has no limit.
+//! stays open until the publication.
+//!
+//! **A standby with clients** (ADR 0075, section 7) has a limit too: the last
+//! tid that its leader published. Each other server has no limit.
 //!
 //! `send_to_all` puts a frame that is not a commit, the `info` after a
 //! pack, in the queue of every connection, under the same mutex. So it
@@ -68,8 +71,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::sync::watch;
 use zoe_catalog::Mirrors;
-use zoe_core::Tid;
+use zoe_core::{Oid, Tid};
 
+use super::message;
 use super::sending::{Frame, Parts, Pushed, Room, Sending};
 
 /// The id of a connection in the hub.
@@ -144,7 +148,7 @@ pub(crate) struct Invalidations {
 struct State {
     /// The tid of the last published commit.
     published: Tid,
-    /// The last tid that the hub can publish. `Tid::MAX` without a standby.
+    /// The last tid that the hub can publish. `Tid::MAX` without a limit.
     limit: Tid,
     /// The commits that wait for the commit before them or for the limit,
     /// by the tid of the commit before them.
@@ -303,14 +307,34 @@ impl Invalidations {
         self.advance(|state| state.limit = state.limit.max(limit));
     }
 
-    /// Publish each commit up to `last`, the last tid of the store, before
-    /// the first client registers: the commits that the open of the store
-    /// found after its last published tid. They have no client, and no
-    /// commit waits.
+    /// Publish each commit up to `last` with no invalidation, when the hub
+    /// did not publish it yet: the commits that the open of a store found,
+    /// or that a standby showed without its clients. They have no client. A
+    /// client that is still here does not get them, so its connection closes.
+    /// It verifies its cache when it connects again.
     pub(crate) fn start_at(&self, last: Tid) {
         self.advance(|state| {
-            debug_assert!(state.waiting.is_empty() && state.clients.is_empty());
-            state.published = state.published.max(last);
+            if last <= state.published {
+                return;
+            }
+            state.published = last;
+            state.waiting.clear();
+            for client in std::mem::take(&mut state.clients).into_values() {
+                client.close();
+            }
+        });
+    }
+
+    /// Publish the commit `tid`, which a standby applied after `previous`,
+    /// and whose client is on another server. It wrote `oids`.
+    pub(crate) fn publish_applied(&self, previous: Tid, tid: Tid, oids: Vec<Oid>) {
+        self.publish(Commit {
+            previous,
+            tid,
+            origin: None,
+            sending: Sending::new(1, 1).0,
+            own: Vec::new(),
+            others: Others::Send(message::invalidation(tid, oids)),
         });
     }
 
@@ -636,6 +660,13 @@ mod tests {
         assert!(client.take().is_empty());
         hub.allow(Tid(5));
         assert_eq!(client.take(), text(&["info 5", "reply 5"]));
+
+        // Nothing is new, so the client stays.
+        hub.start_at(Tid(5));
+        hub.publish(client.commit(5, 6));
+        hub.start_at(Tid(7));
+        assert_eq!(hub.published(), Tid(7));
+        assert!(client.closing.is_closed());
     }
 
     #[test]
