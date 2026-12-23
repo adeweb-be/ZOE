@@ -17,7 +17,7 @@ ZOE (Zope Object Engine) is a ZODB storage written in Rust that Plone can use un
 1. **Drop-in for Plone 6.1 and later.** Only the storage section of `zope.conf` changes, no code: `<zoe>`, or a `<zeoclient>` with `msgpack` on `zoe serve` (F2).
 2. **The fastest storage for Plone**: faster than `FileStorage`, ZEO and RelStorage on Postgres in `zodbshootout`, cold, warm and hot. The published runs compare it with ZEO only.
 3. **Asynchronous where it pays**: the server answers the requests of a connection side by side, and `zoe-client` is asynchronous. ZODB objects load synchronously. The awaitables for Python are not built.
-4. **ACID** (N1, N2): a commit is atomic, and durable when `tpc_finish` returns, except a deferred restore (see "Tids"). Each connection reads a snapshot. After a crash, the last durable commit is the state. The replicated acknowledgement is not built.
+4. **ACID** (N1, N2): a commit is atomic, and durable when `tpc_finish` returns, except a deferred restore (see "Tids"). Each connection reads a snapshot. After a crash, the last durable commit is the state. With a standby in sync, both servers hold a commit with a sync before `tpc_finish` returns (ADR 0075).
 5. **Fewer `ConflictError`s**: a lock for each object, optional early locks, and merges in Rust. Python resolves only the rest, never in the server.
 6. **Two shapes of one store**: in the process of Zope, or behind a server. A restart changes the shape, not the files.
 7. **Kubernetes in three tiers**: one replica; a leader and a standby with a failover; stateless fronts over FoundationDB or TiKV. Only the first is built.
@@ -1540,7 +1540,7 @@ The operations screen has one panel for each tool. A panel calls the library of 
 - On a server, the panels that read need the admin address. Loupe itself refuses the writes on a read-only connection, because the server takes a pack from a client that chose to register read-only.
 - A drain closes the connection of Loupe too. After a resume, the window connects again, with expert mode off.
 
-Not built: a point-in-time restore into a fork and the replication lag of Tier 2. The guide lists [the other gaps](../guide/known-issues.md#not-built-yet).
+Not built: a point-in-time restore into a fork. The guide lists [the other gaps](../guide/known-issues.md#not-built-yet).
 
 ### Stack
 
