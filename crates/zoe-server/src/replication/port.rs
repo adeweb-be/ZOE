@@ -8,14 +8,19 @@
 //!
 //! - `standby`: the server follows its peer.
 //! - `waiting`: the server asks its peer, or waits for a promotion.
-//! - `stopping`: the server gives the lead away, or stops to lead.
+//! - `stopping`: the server changes its role: it takes the lead, gives it
+//!   away, or stops to lead. The state says nothing of its next role.
 //! - `leads`: the server leads, and the reader only asked for its state.
+//!
+//! The port reads the role before the state. So the state is never older
+//! than the role.
 //!
 //! **What the port tells the role.** A `hello` with the identity of the
 //! store and a higher term says that another server leads: a server that
 //! leads then stops to lead. A `hello` of a standby is the answer of a peer
 //! that this server cannot reach. So a server that waits holds that `hello`
-//! for `HOLD`, and answers in its new role.
+//! for `HOLD`, and answers in its new role. A question of the peer drops
+//! that answer: a peer asks before it takes the lead.
 //!
 //! The reads of the stores run on the threads of the port, not on a thread
 //! of the runtime.
@@ -41,12 +46,19 @@ pub(super) const LEADS: &str = "leads";
 pub(super) const STANDBY: &str = "standby";
 /// The code of the refusal of a server that waits.
 pub(super) const WAITING: &str = "waiting";
-/// The code of the refusal of a server that stops to lead.
+/// The code of the refusal of a server that changes its role.
 pub(super) const STOPPING: &str = "stopping";
+/// The code of the refusal of a server that opens or closes the store now.
+pub(super) const OPENS: &str = "busy";
 
 /// The longest time that a server without a role holds the `hello` of a
 /// standby.
 const HOLD: Duration = Duration::from_secs(5);
+
+/// The time after a question of the peer in which its `hello` as a standby
+/// is no answer. The peer can send the `hello` before the question, on a
+/// connection that is slower.
+const QUIET: Duration = Duration::from_secs(3);
 
 /// The longest time that a `hello` waits for a store that opens. It is
 /// below the time that a peer waits for the answer (`reader::TRY`).
@@ -63,10 +75,27 @@ pub(crate) enum Doing {
     Waits,
     /// It follows its peer.
     Follows,
+    /// It takes the lead, unless its peer does so too. It says this before
+    /// it asks the peer. So of two servers that take the lead at the same
+    /// time, at least one sees the other.
+    Takes,
     /// It leads, and gives its streams.
     Leads(Arc<Leader>),
     /// It stops to lead.
     Stops,
+}
+
+impl Doing {
+    /// Return the code and the text of the refusal of a reader.
+    pub(super) fn refuses(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Waits => (WAITING, "the server waits: it does not lead"),
+            Self::Follows => (STANDBY, "the server is a standby: it does not lead"),
+            Self::Takes => (STOPPING, "the server takes the lead now"),
+            Self::Leads(_) => (LEADS, "the server leads"),
+            Self::Stops => (STOPPING, "the server stops to lead"),
+        }
+    }
 }
 
 /// What the port knows of a store.
@@ -82,13 +111,20 @@ enum Seen {
 struct Storage {
     name: String,
     seen: Seen,
-    /// What the `hello` of a standby said of the store of the peer.
-    heard: Option<Held>,
+}
+
+/// What the peer said at this port.
+struct Heard {
+    /// What the `hello` of a standby said of each store of the peer.
+    stores: Vec<Option<Held>>,
+    /// The time of the last question.
+    asked: Option<Duration>,
 }
 
 /// The replication port of a server.
 pub(crate) struct Port {
     storages: Mutex<Vec<Storage>>,
+    heard: Mutex<Heard>,
     doing: watch::Sender<Doing>,
     /// The highest term that a `hello` gave for a store of this server.
     higher: Mutex<u64>,
@@ -152,12 +188,15 @@ impl Port {
         let storages = names.into_iter().map(|name| Storage {
             name,
             seen: Seen::Unknown,
-            heard: None,
         });
         let storages: Vec<_> = storages.collect();
         let threads = NonZeroUsize::new(Self::threads(storages.len()));
         Arc::new(Self {
             pool: Pool::new(threads.unwrap_or(NonZeroUsize::MIN)),
+            heard: Mutex::new(Heard {
+                stores: vec![None; storages.len()],
+                asked: None,
+            }),
             storages: Mutex::new(storages),
             doing: watch::Sender::new(Doing::Waits),
             higher: Mutex::new(0),
@@ -166,13 +205,27 @@ impl Port {
     }
 
     /// Take the role `doing` from now on. What the port heard before is of
-    /// another role.
+    /// another role. Only a server that takes the lead keeps it: it decides
+    /// with it.
     pub(crate) fn does(&self, doing: Doing) {
         *lock(&self.higher) = 0;
-        for storage in lock(&self.storages).iter_mut() {
-            storage.heard = None;
+        if !matches!(doing, Doing::Takes) {
+            lock(&self.heard).stores.fill(None);
         }
         self.doing.send_replace(doing);
+    }
+
+    /// Return what the server does now.
+    pub(super) fn doing(&self) -> Doing {
+        self.doing.borrow().clone()
+    }
+
+    /// Forget the state of each store. The port then answers `busy` until
+    /// the next state.
+    pub(super) fn forgets(&self) {
+        for storage in lock(&self.storages).iter_mut() {
+            storage.seen = Seen::Unknown;
+        }
     }
 
     /// Record the state of the closed store of the storage number `n`.
@@ -181,15 +234,22 @@ impl Port {
     }
 
     /// Record the open store of the storage number `n`.
-    pub(super) fn opened(&self, n: usize, store: &Arc<Store>) {
+    pub(crate) fn opened(&self, n: usize, store: &Arc<Store>) {
         lock(&self.storages)[n].seen = Seen::Open(Arc::downgrade(store));
     }
 
     /// Return what a `hello` of a standby said of each store of the peer,
-    /// while this server waits.
+    /// while this server waits. The peer asked nothing since then.
     pub(super) fn heard(&self) -> Vec<Option<Held>> {
-        let storages = lock(&self.storages);
-        storages.iter().map(|storage| storage.heard).collect()
+        lock(&self.heard).stores.clone()
+    }
+
+    /// Take a question of the peer at the time `now`. The peer can take the
+    /// lead after it, so what it said as a standby counts no more.
+    fn asked(&self, now: Duration) {
+        let mut heard = lock(&self.heard);
+        heard.stores.fill(None);
+        heard.asked = Some(now);
     }
 
     /// Return the higher term that a `hello` gave, if any.
@@ -202,13 +262,6 @@ impl Port {
         self.news.notified().await;
     }
 
-    fn leader(&self) -> Option<Arc<Leader>> {
-        match &*self.doing.borrow() {
-            Doing::Leads(leader) => Some(Arc::clone(leader)),
-            _ => None,
-        }
-    }
-
     /// Return the leader that serves the reader of `hello`, or the `welcome`
     /// that refuses the reader. The call can wait for the role of the
     /// server.
@@ -218,15 +271,22 @@ impl Port {
         runtime: &dyn Runtime,
         stopping: &mut Stopping,
     ) -> Result<Arc<Leader>, Box<Welcome>> {
+        // The peer can ask, take the lead and never come back. So this comes
+        // before the answer.
+        if hello.asks {
+            self.asked(runtime.now());
+        }
         let until = runtime.now() + BUSY;
-        let standing = loop {
-            let (port, asked) = (Arc::clone(self), hello.clone());
-            let look = self.pool.run(runtime, move || port.look(&asked)).await;
-            match look.unwrap_or_else(|| Err(Refusal::new("busy", "the server stops"))) {
-                Ok(standing) => break standing,
-                // A peer that gets no answer can take the lead. So wait for
-                // the store when it only opens.
-                Err(refusal) if refusal.code == "busy" && runtime.now() < until => {}
+        let (mut doing, standing) = loop {
+            // The role comes before the state (see the module).
+            let doing = self.doing();
+            let (port, said, now) = (Arc::clone(self), hello.clone(), runtime.now());
+            let look = self.pool.run(runtime, move || port.look(&said, now)).await;
+            match look.unwrap_or_else(|| Err(Refusal::new(OPENS, "the server stops"))) {
+                Ok(standing) => break (doing, standing),
+                // Without the state, the peer cannot decide. So wait for the
+                // store when it only opens.
+                Err(refusal) if refusal.code == OPENS && runtime.now() < until => {}
                 Err(refusal) => return Err(refusing(refusal, None)),
             }
             tokio::select! {
@@ -239,27 +299,21 @@ impl Port {
             }
         };
         if hello.standby && !hello.asks {
-            let mut doing = self.doing.subscribe();
-            let decided = doing.wait_for(|doing| !matches!(doing, Doing::Waits));
+            let mut role = self.doing.subscribe();
+            let decided = role.wait_for(|doing| !matches!(doing, Doing::Waits | Doing::Takes));
             tokio::select! {
                 biased;
                 () = stopping.wait() => {}
                 _ = decided => {}
                 () = runtime.sleep(HOLD) => {}
             }
+            doing = self.doing();
         }
-        if !hello.asks
-            && let Some(leader) = self.leader()
-        {
-            return Ok(leader);
+        let (code, text) = doing.refuses();
+        match doing {
+            Doing::Leads(leader) if !hello.asks => Ok(leader),
+            _ => Err(refusing(Refusal::new(code, text), standing.as_ref())),
         }
-        let (code, text) = match &*self.doing.borrow() {
-            Doing::Waits => (WAITING, "the server waits: it does not lead"),
-            Doing::Follows => (STANDBY, "the server is a standby: it does not lead"),
-            Doing::Leads(_) => (LEADS, "the server leads"),
-            Doing::Stops => (STOPPING, "the server stops to lead"),
-        };
-        Err(refusing(Refusal::new(code, text), standing.as_ref()))
     }
 
     /// Return the state of the store number `n`, or `None` when no store
@@ -277,19 +331,19 @@ impl Port {
     }
 
     /// Return the state of the store that `hello` names, and take what the
-    /// `hello` says of the peer.
-    fn look(&self, hello: &Hello) -> Result<Option<Standing>, Refusal> {
+    /// `hello` says of the peer. The port got the `hello` at the time `now`.
+    fn look(&self, hello: &Hello, now: Duration) -> Result<Option<Standing>, Refusal> {
         let find = |storage: &Storage| storage.name == hello.storage;
         let n = lock(&self.storages).iter().position(find);
         let n = n.ok_or_else(|| unknown(&hello.storage))?;
-        let own = self.own(n).map_err(|text| Refusal::new("busy", text))?;
-        self.hears(n, hello, own.as_ref());
+        let own = self.own(n).map_err(|text| Refusal::new(OPENS, text))?;
+        self.hears(n, hello, own.as_ref(), now);
         Ok(own)
     }
 
     /// Take what `hello` says of the store number `n` of the peer. `own` is
     /// the store of this server.
-    fn hears(&self, n: usize, hello: &Hello, own: Option<&Standing>) {
+    fn hears(&self, n: usize, hello: &Hello, own: Option<&Standing>, now: Duration) {
         let ours = own.is_some_and(|own| hello.identity == Some(own.identity));
         let term = own.map_or(0, |own| last_term(&own.terms));
         if ours && hello.term > term {
@@ -298,10 +352,14 @@ impl Port {
         } else if hello.standby
             && !hello.asks
             && (ours || hello.identity.is_none())
-            && matches!(&*self.doing.borrow(), Doing::Waits)
+            && matches!(&*self.doing.borrow(), Doing::Waits | Doing::Takes)
         {
+            let mut heard = lock(&self.heard);
+            if (heard.asked).is_some_and(|asked| now.saturating_sub(asked) < QUIET) {
+                return;
+            }
             let holds = hello.last != Tid::ZERO;
-            lock(&self.storages)[n].heard = Some(Held {
+            heard.stores[n] = Some(Held {
                 term: hello.term,
                 holds,
                 standby: holds.then_some(Standby::Complete),
@@ -310,5 +368,105 @@ impl Port {
             return;
         }
         self.news.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use zoe_core::Identity;
+
+    use super::*;
+    use crate::protocol::testing::Clock;
+
+    /// The `hello` of a standby without a store. With `asks`, the question
+    /// of a server without a store.
+    fn hello(asks: bool) -> Hello {
+        Hello {
+            version: VERSION,
+            format: String::new(),
+            storage: "1".to_owned(),
+            identity: None,
+            term: 0,
+            last: Tid::ZERO,
+            standby: !asks,
+            asks,
+        }
+    }
+
+    /// Return the port of a server that waits, with one closed store.
+    fn port() -> Arc<Port> {
+        let port = Port::new(["1".to_owned()]);
+        port.closed(
+            0,
+            Some(Standing {
+                identity: Identity::from_bytes([1; 16]),
+                terms: Vec::new(),
+                standby: None,
+                solo: None,
+                last: Tid(1),
+                folded: Tid(1),
+                watermark: Tid::ZERO,
+            }),
+        );
+        port
+    }
+
+    fn heard(port: &Port) -> bool {
+        port.heard()[0].is_some()
+    }
+
+    /// Return the code that a reader with `hello` gets.
+    async fn code(port: &Arc<Port>, hello: &Hello, clock: &Clock) -> String {
+        let (_stop, mut stopping) = Stopping::new();
+        let answer = port.answer(hello, clock, &mut stopping).await;
+        let welcome = answer.err().expect("the server does not lead");
+        let Follows::Refused(refusal) = welcome.follows else {
+            panic!("the server gives no refusal");
+        };
+        refusal.code
+    }
+
+    #[tokio::test]
+    async fn a_question_of_the_peer_drops_what_it_said_as_a_standby() {
+        let (port, clock) = (port(), Clock::new());
+        port.look(&hello(false), clock.now()).unwrap();
+        assert!(heard(&port));
+        port.does(Doing::Takes);
+        assert!(heard(&port), "the server decides with it");
+
+        assert_eq!(code(&port, &hello(true), &clock).await, STOPPING);
+        assert!(!heard(&port), "the peer can take the lead now");
+        // The peer sent this one before its question.
+        port.look(&hello(false), clock.now()).unwrap();
+        assert!(!heard(&port));
+        clock.advance(QUIET);
+        port.look(&hello(false), clock.now()).unwrap();
+        assert!(heard(&port), "the peer still follows");
+
+        port.does(Doing::Waits);
+        assert!(!heard(&port), "a new decision needs a new answer");
+    }
+
+    #[tokio::test]
+    async fn a_standby_gets_its_answer_after_the_server_took_its_role() {
+        let (port, clock) = (port(), Clock::new());
+        let follows = hello(false);
+        let mut answer = pin!(code(&port, &follows, &clock));
+        let hears = async {
+            while !heard(&port) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            code = &mut answer => panic!("the server answers {code} before it has a role"),
+            () = hears => {}
+        }
+        port.does(Doing::Takes);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut answer).await;
+        assert!(early.is_err(), "the server answers before it has a role");
+        port.does(Doing::Follows);
+        assert_eq!(answer.await, STANDBY);
     }
 }

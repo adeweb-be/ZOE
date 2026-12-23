@@ -343,7 +343,7 @@ The command exits with 1, and its message has a code and the reason:
 | --- | --- |
 | `leads` | Nothing: the server leads. |
 | `no_answer` | Look at the leader. When it is stopped, add `--leader-is-stopped`. |
-| `leader_answers` | The leader runs. Run the command without `--leader-is-stopped`. |
+| `leader_answers` | The other server runs. When it leads, run the command without `--leader-is-stopped`. When it changes its role now, run the same command again. When its store does not open, stop that server, then add `--leader-is-stopped`. |
 | `not_in_sync` | The leader runs, and this server does not hold all its commits. Wait for `zoe_replication_in_sync` 1 on the leader. |
 | `not_whole` | A copy or a catch-up stopped in its middle. Only the leader can end it: start the leader. Without the leader, [restore](backup-restore.md) the last backup. |
 | `leader_stays` | The leader could not give the lead away, and goes on. The message gives the reason, such as a storage in maintenance mode or a transaction that did not end. Run the command again. |
