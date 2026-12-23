@@ -58,6 +58,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_ADMIN_LISTEN` | `zoe serve` | the address of the admin port |
 | `ZOE_MCP_LISTEN` | `zoe serve` | the address of the MCP listener |
 | `ZOE_REPLICATION_LISTEN` | `zoe serve` | the address of the replication port |
+| `ZOE_READ_LISTEN` | `zoe serve` | the address of the read port |
 | `ZOE_PEER` | `zoe serve` | the replication port of the other server of a pair |
 | `ZOE_PEER_TLS_CA` | `zoe serve` | the CA certificates that check the certificate of the peer |
 | `ZOE_REPLICATION_TIMEOUT` | `zoe serve` | the longest time that a leader waits for its standby |

@@ -90,6 +90,7 @@ Lines to look for:
 | `the server is a standby now, and gives the lead away` | the old leader of a switchover ended its work |
 | `another server leads in a higher term` | the server was replaced: it closed its clients, and follows its peer |
 | `the store led before its peer` | an old leader came back, and removed the commits after `cut_after`, which no client saw |
+| `the read port is open`, `the read port is closed` | the clients that only read come and go: the port closes when a standby takes what it missed (see [Reads from both servers](server.md#reads-from-both-servers)) |
 | `the peer leads too, in the same term` | two servers lead one store. Stop one of them (see [Change the leader](server.md#change-the-leader)) |
 | `the leader packed what the standby misses: a new copy replaces the store` | the standby was away during a pack, and copies the whole store again |
 

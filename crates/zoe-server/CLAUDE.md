@@ -10,14 +10,14 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - `main.rs`: the binary. `cli/`: the command line, with a file for each subcommand. `cli/mod.rs` holds the parse, the exit codes, the key options and the read-only opens. `cli/config.rs` (s) reads the file of `zoe serve`, `cli/tail.rs` (s) follows the feed for `zoe mcp`, and `cli/descriptors.rs` (s) raises the limit of open files.
 - `settings.rs`: the settings of a store. `defaults.rs`: the default values that the command and the server share.
-- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `clients.rs` what runs for the clients, `pair.rs` the stores and the ports of a server with a peer, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
+- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `clients.rs` what runs for the clients, `pair.rs` the stores and the ports of a server with a peer, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `readers.rs` the read port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
 - `protocol/` (s): the protocol.
   - The bytes: `frame.rs`, `message.rs`, `method.rs` (the table of the methods), `negotiation.rs` (the extensions), `fuzz.rs` (the entry of the fuzz targets).
   - A connection: `pipeline.rs` (the lanes and the end of the calls), `sending.rs`, `send_queue.rs`, `progress.rs`, `newcomer.rs`, `blob.rs`, `iteration.rs`, `compress.rs`.
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication. `role.rs` moves a server with a peer between its roles, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication, `reads.rs` what the clients of the read port see of a standby. `role.rs` moves a server with a peer between its roles, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -202,7 +202,11 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
 - Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
 - Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
-- The ports for clients listen only while the server leads. A standby that opens its ZEO port gives old data as current.
+- The ZEO port and the MCP listener listen only while the server leads. A standby that opens its ZEO port gives old data as current.
+- The clients of the read port see a commit only after a `beat` gave its tid. The store shows it first, then the hub publishes it (`Reads`). An invalidation before the store shows the commit lets a client keep an old record as current.
+- With a read port, a `beat` goes through the queue of the apply. So one thread at a time shows and publishes the commits of a standby.
+- The connections of the read port close before the store shows a commit that the leader did not publish, and before a store closes. `Gate::closes` blocks until then, so call it on a thread and without the lock of `Reads`.
+- A call that names a tid checks it with `Session::shows`. The store gives the record at the exact serial of a commit that waits.
 - A store that a failed apply halted opens again before the next stream. A halted store follows nothing.
 
 ### The roles of a pair
