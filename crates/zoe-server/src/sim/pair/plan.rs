@@ -775,9 +775,10 @@ fn elect(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
             plan(after + 6, fails);
         }
         // The writes of the Lease land late and out of their order, while the
-        // standby goes and comes back, and the leader fails.
+        // standby goes and comes back, and the leader fails. A write lands late
+        // when its way is longer than `REQUEST_TIMEOUT`.
         10 => {
-            let way = rng.between(ms(1_000), ms(6_000));
+            let way = rng.between(ms(3_000), ms(6_000));
             plan(after, Step::SlowLease { way, length: long });
             let away = rng.between(ms(5_000), ms(14_000));
             plan(after, stop(rng, standby, Some(Stage::Live), 50, away));
