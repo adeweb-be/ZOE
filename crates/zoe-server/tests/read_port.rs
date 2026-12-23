@@ -160,7 +160,8 @@ fn pass(mut from: TcpStream, mut to: TcpStream, holds: &AtomicBool, closed: &Ato
         while holds.load(Ordering::SeqCst) && !closed.load(Ordering::SeqCst) {
             thread::sleep(pause);
         }
-        if to.write_all(&bytes[..read]).is_err() {
+        // A cut that starts during the read drops these bytes.
+        if closed.load(Ordering::SeqCst) || to.write_all(&bytes[..read]).is_err() {
             break;
         }
     }
@@ -601,8 +602,9 @@ fn an_old_leader_that_returns_shows_no_commit_that_only_it_had() {
     let (mut a, b) = pair.start(NEVER);
     let mut writer = pair.a.writer();
     let (_, serial) = load(&mut writer, OBJECT).unwrap();
+    let mut reader = pair.b.reader();
     let first = commit(&mut writer, 1, &[(OBJECT, serial, record(b"1"))]).unwrap();
-    invalidated(&mut pair.b.reader(), first);
+    invalidated(&mut reader, first);
 
     // Only the leader gets the next commit, and no client sees it.
     pair.relay.cut();

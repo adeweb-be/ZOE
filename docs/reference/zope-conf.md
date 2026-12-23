@@ -190,6 +190,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `peer-tls-ca` | `--peer-tls-ca` | The CA certificates that the certificate of the peer must chain to, as PEM. With it or with `tls-cert`, the connection to the peer speaks TLS. Without it, the CA certificates of the system. It needs `peer`. |
 | `replication-timeout` | `--replication-timeout` | The longest time that a leader waits for its standby, in whole seconds, 1 or more. The default is 5. Past it, the server acknowledges the commits alone. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
+| `election` | `--election` | What decides which server of a pair leads: `kubernetes`, for one Lease in the namespace of the pod. Without it, a person decides, with `zoe admin promote`. It needs `peer`, whose host starts with the name of the other pod. |
 | `invalidation-queue-size` | `--invalidation-queue-size` | The most transactions that `getInvalidations` covers. |
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |
 | `client-queue-size` | `--client-queue-size` | The most messages that wait for one client. |

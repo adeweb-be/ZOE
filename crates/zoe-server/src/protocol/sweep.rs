@@ -39,13 +39,15 @@
 //! opens again under that task (`replication::standby`). A step there
 //! drops no consumer (`Store::sweep`).
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use zoe_core::{ConsumerState, SWEEP_INTERVAL, SWEEP_LIMIT, Store, ZoeError};
 
 use super::metrics::Metrics;
-use super::{NamedStorage, Stopping, Storages};
+use super::{NamedStorage, Pool, Stopping, Storages};
+use crate::runtime::Runtime;
 
 /// A writable store of the sweep: its name, the store, the metrics of its
 /// storage, and the steps of the packs of its clients before the last
@@ -71,14 +73,15 @@ pub(crate) fn stores(storages: &Storages) -> Vec<Swept> {
         .collect()
 }
 
-/// Run a sweep step of each store of `stores` once a minute, until the
-/// stop.
-pub(crate) async fn run(stores: Vec<Swept>, stopping: Stopping) {
+/// Run a sweep step of each store of `stores` once a minute on `runtime`,
+/// until the stop.
+pub(crate) async fn run(stores: Vec<Swept>, stopping: Stopping, runtime: Arc<dyn Runtime>) {
     if stores.is_empty() {
         return;
     }
+    let pool = Pool::new(NonZeroUsize::MIN);
     loop {
-        tokio::time::sleep(SWEEP_INTERVAL).await;
+        runtime.sleep(SWEEP_INTERVAL).await;
         if stopping.is_set() {
             return;
         }
@@ -93,10 +96,8 @@ pub(crate) async fn run(stores: Vec<Swept>, stopping: Stopping) {
             let (stopping, metrics, walked) =
                 (stopping.clone(), Arc::clone(metrics), Arc::clone(walked));
             // A step that panics ends only its thread.
-            let _ = tokio::task::spawn_blocking(move || {
-                round(&name, &store, &metrics, &walked, &stopping);
-            })
-            .await;
+            let work = move || round(&name, &store, &metrics, &walked, &stopping);
+            pool.run(&*runtime, work).await;
         }
     }
 }

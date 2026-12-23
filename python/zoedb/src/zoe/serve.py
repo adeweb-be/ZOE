@@ -72,6 +72,7 @@ KEYS = (
     "peer-tls-ca",
     "replication-timeout",
     "feed-connections",
+    "election",
     "invalidation-queue-size",
     "invalidation-age",
     "client-queue-size",

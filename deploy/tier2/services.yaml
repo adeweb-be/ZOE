@@ -1,0 +1,56 @@
+# The two servers, for the ZEO clients and for each other. The Service is
+# headless and the governing Service of the StatefulSet, so the DNS gives
+# the address of both pods under `zoe`, and of one pod under `zoe-0.zoe` and
+# `zoe-1.zoe`.
+#
+# A client lists both servers. The standby keeps its ZEO port closed, so a
+# client that tries it goes on to the leader. No Service and no label moves
+# at a failover.
+#
+# The Service publishes the pods that are not ready. Two servers that start
+# look for each other before one of them is ready. A standby that copies the
+# stores is not ready either, and its leader looks for it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+  ports:
+    - name: zeo
+      port: 8100
+      targetPort: zeo
+      protocol: TCP
+    - name: replication
+      port: 8103
+      targetPort: replication
+      protocol: TCP
+---
+# The admin port of each server, for Prometheus. The Service publishes a pod
+# before it is ready and while it stops, so the metrics of these phases are
+# scraped too.
+apiVersion: v1
+kind: Service
+metadata:
+  name: zoe-admin
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: admin
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+  ports:
+    - name: admin
+      port: 8101
+      targetPort: admin
+      protocol: TCP

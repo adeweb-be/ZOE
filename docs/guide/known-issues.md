@@ -53,6 +53,7 @@ When the host of the server loses its power, a stock ZEO client waits about 15 m
 - When the connection breaks in the middle of a switchover, both servers can be standbys. Run `zoe admin promote` again on one of them.
 - A crash or a loss of the leader during a pack can cost a new copy: the old leader removed more than the new one, and copies the whole store when it comes back.
 - A switchover fails while a pack runs on one of the two servers, and a standby packs again after each start. Run `zoe admin promote` again after the pack.
+- On Kubernetes, a leader whose store takes no more commits, for example because its disk is full, keeps the Lease: no failover comes by itself. Its log has the line `the fold of the write-ahead log failed: the store halts`, or its clients get an error for each commit. [Move the leader](deploy-kubernetes.md#move-the-leader).
 - A store whose copy, catch-up or return stopped in its middle cannot lead before it followed its leader to the end.
 - A standby that starts without its leader serves no reads before the leader is back or somebody promotes it. It cannot know what the leader published last.
 - When the leader dies right after a commit, the stock client can know a commit that the standby did not show yet. It then does not read from the standby before the promotion, and the native client tries it again.
@@ -68,8 +69,8 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 The store and the server:
 
 - a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
-- a failover without a person: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`, on Kubernetes too, and it serves no backup;
-- a second replica, a Helm chart, and a backup job in the manifests for Kubernetes;
+- a failover without a person on a host: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`. On Kubernetes, [the Lease](deploy-kubernetes.md#who-leads) decides;
+- a backup from the standby of a pair, a second replica, a Helm chart, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;
 - a converter from RelStorage;

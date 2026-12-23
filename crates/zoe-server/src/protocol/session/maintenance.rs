@@ -124,6 +124,11 @@ struct State {
     mode: Mode,
     /// The number of the last drain. It only goes forward.
     drains: u64,
+    /// The server gives its lead away, or closes its clients: only the server
+    /// ends the mode.
+    gives: bool,
+    /// An operator asked for the mode.
+    wanted: bool,
     /// The transactions whose first vote started and that did not end.
     voted: usize,
     /// The registered connections of the storage, by their place, each
@@ -238,6 +243,21 @@ impl Maintenance {
     /// report. A drain that runs keeps its deadline.
     pub(crate) fn enter(&self, now: Duration, timeout: Duration) -> Drain {
         let mut state = self.lock();
+        state.wanted = true;
+        self.start(state, now, timeout)
+    }
+
+    /// Start a drain as `enter` does, for a server that gives its lead away,
+    /// or that closes its clients (ADR 0075, section 6). A transaction after
+    /// the row `standby` would be in no other store. So no resume ends the
+    /// mode, until `keep`.
+    pub(crate) fn give(&self, now: Duration, timeout: Duration) -> Drain {
+        let mut state = self.lock();
+        state.gives = true;
+        self.start(state, now, timeout)
+    }
+
+    fn start(&self, mut state: MutexGuard<'_, State>, now: Duration, timeout: Duration) -> Drain {
         match &state.mode {
             Mode::Drained(drain, _) => return drain.clone(),
             Mode::Draining(running) => return running.drain.clone(),
@@ -262,9 +282,14 @@ impl Maintenance {
     }
 
     /// End the maintenance mode of a drained storage. A storage that
-    /// serves stays so. A drain that runs refuses it.
+    /// serves stays so. A drain that runs refuses it, and so does a server
+    /// that gives its lead away.
     pub(crate) fn resume(&self) -> Result<(), Busy> {
         let mut state = self.lock();
+        if state.gives {
+            return Err(Busy);
+        }
+        state.wanted = false;
         match state.mode {
             Mode::Draining(_) => return Err(Busy),
             Mode::Drained(..) => state.mode = Mode::Serving,
@@ -275,11 +300,16 @@ impl Maintenance {
         Ok(())
     }
 
-    /// Serve again, also when a drain runs. That drain ends without a
-    /// report. A server that keeps the lead calls it after a drain that did
-    /// not end in time (ADR 0075, section 6).
-    pub(crate) fn cancel(&self) {
-        self.lock().mode = Mode::Serving;
+    /// Serve again after `give`, also when that drain runs: the server keeps
+    /// its lead, or closed the ports. The drain then ends without a report.
+    /// A mode that an operator asked for stays.
+    pub(crate) fn keep(&self) {
+        let mut state = self.lock();
+        state.gives = false;
+        if !state.wanted {
+            state.mode = Mode::Serving;
+        }
+        drop(state);
         self.notify();
     }
 
@@ -636,6 +666,33 @@ mod tests {
         assert!(maintenance.join(&stopping.connection()).is_some());
         // A resume of a storage that serves changes nothing.
         assert_eq!(maintenance.resume(), Ok(()));
+    }
+
+    #[test]
+    fn a_resume_waits_for_a_server_that_gives_its_lead_away() {
+        let maintenance = Maintenance::new();
+        let drain = maintenance.give(Duration::ZERO, Duration::ZERO);
+        maintenance.drained(&drain, Tid(7)).unwrap();
+        assert_eq!(maintenance.resume(), Err(Busy));
+        assert!(!maintenance.serves());
+        // The server keeps its lead.
+        maintenance.keep();
+        assert!(maintenance.serves());
+        assert_eq!(maintenance.resume(), Ok(()));
+
+        // The drain of an operator stays after it.
+        maintenance.give(Duration::ZERO, Duration::ZERO);
+        maintenance.enter(Duration::ZERO, Duration::ZERO);
+        maintenance.keep();
+        assert!(!maintenance.serves());
+        let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
+        maintenance.drained(&drain, Tid(7)).unwrap();
+        assert_eq!(maintenance.resume(), Ok(()));
+        assert!(maintenance.serves());
+        // The next switchover does not keep that mode.
+        maintenance.give(Duration::ZERO, Duration::ZERO);
+        maintenance.keep();
+        assert!(maintenance.serves());
     }
 
     /// Run `settle` of `drain` of `maintenance` to its end on a new store,

@@ -23,6 +23,9 @@ use crate::protocol::NamedStorage;
 use crate::replication::{Host, Opened, Opens, Serving, Shown, Stores};
 use crate::tls::Tls;
 
+#[cfg(test)]
+mod tests;
+
 /// The ZEO port of a server with a peer.
 enum Zeo {
     Tcp(Reserved),
