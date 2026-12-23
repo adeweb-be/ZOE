@@ -338,10 +338,14 @@ fn add(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
         1 => plan(after, stop(rng, standby, Some(Stage::Live), 300, short)),
         // During a long catch-up, after a stop that let the standby miss
         // commits. The leader acknowledges alone only after its timeout, so
-        // the standby stays away for longer.
+        // the standby stays away for longer. It is back before the clients
+        // end, and the slow link brings the catch-up in more than one part.
         2 => {
-            let away = rng.between(ms(9_000), ms(12_000));
+            let after = after / 2;
+            let away = rng.between(ms(6_500), ms(8_500));
             plan(after, stop(rng, standby, Some(Stage::Live), 20, away));
+            let delay = rng.between(ms(20), ms(200));
+            plan(after, Step::SlowLink { delay });
             plan(after, stop(rng, standby, Some(Stage::CatchesUp), 8, short));
         }
         3 => {
