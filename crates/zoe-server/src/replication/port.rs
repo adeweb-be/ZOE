@@ -220,13 +220,21 @@ impl Port {
         self.doing.borrow().clone()
     }
 
+    /// Forget the state of each store. The port then answers `busy` until
+    /// the next state.
+    pub(super) fn forgets(&self) {
+        for storage in lock(&self.storages).iter_mut() {
+            storage.seen = Seen::Unknown;
+        }
+    }
+
     /// Record the state of the closed store of the storage number `n`.
     pub(super) fn closed(&self, n: usize, standing: Option<Standing>) {
         lock(&self.storages)[n].seen = Seen::Closed(standing);
     }
 
     /// Record the open store of the storage number `n`.
-    pub(super) fn opened(&self, n: usize, store: &Arc<Store>) {
+    pub(crate) fn opened(&self, n: usize, store: &Arc<Store>) {
         lock(&self.storages)[n].seen = Seen::Open(Arc::downgrade(store));
     }
 
