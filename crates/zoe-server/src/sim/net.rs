@@ -422,7 +422,11 @@ impl SimStream {
         }
         let latency = state.latency_of(client);
         let lost = {
-            let loss = state.faults.loss;
+            let loss = if state.pair.has_word() {
+                0.0
+            } else {
+                state.faults.loss
+            };
             state.rng.chance(loss)
         };
         let arrives = arrival(state, client, latency);

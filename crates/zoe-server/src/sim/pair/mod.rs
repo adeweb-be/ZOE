@@ -168,9 +168,10 @@ struct Node {
     /// What the process shows to a person while it does not lead, and the
     /// time from which it does.
     shown: Option<(Shown, Duration)>,
-    /// A person promotes the server with the word that its leader is
-    /// stopped. The next higher term of the server takes it.
-    word: bool,
+    /// The commands that promote the server with the word that its leader is
+    /// stopped, and that can still take effect. The next higher term of the
+    /// server takes them all.
+    words: usize,
     /// The other server leads by such a word about this one.
     told: bool,
     /// The disk had the row `solo` at the last stop of the process.
@@ -200,7 +201,7 @@ impl Default for Node {
             promotions: None,
             lead: None,
             shown: None,
-            word: false,
+            words: 0,
             told: false,
             alone: false,
             followed: 0,
@@ -337,6 +338,14 @@ impl World {
         *self.events.entry(what.to_owned()).or_default() += 1;
     }
 
+    /// Tell if a person says now that a server is stopped. That server can
+    /// start again before the promotion ends. The question of its peer must
+    /// reach it then, else the word of the person is wrong and two servers
+    /// lead. So nothing disturbs the link meanwhile.
+    pub(crate) fn has_word(&self) -> bool {
+        self.nodes.iter().any(|node| node.words > 0)
+    }
+
     /// Return the last term in which a server served clients.
     fn last_term(&self) -> u64 {
         self.seen.terms.keys().next_back().copied().unwrap_or(0)
@@ -380,7 +389,7 @@ fn opens(state: &mut State, node: usize, ports: Ports) {
     pair.leader = node;
     let server = &mut pair.nodes[node];
     server.followed = server.followed.max(term);
-    let word = term > last && std::mem::take(&mut server.word);
+    let word = term > last && std::mem::take(&mut server.words) > 0;
     let mut faults = Vec::new();
     if pair.nodes[other].serves() {
         faults.push(format!(
@@ -495,16 +504,18 @@ impl Disk {
     }
 }
 
-/// What waits for its moment on a server.
+/// What waits for its moment.
 struct Armed {
+    /// The server whose stage gives the moment.
     node: usize,
     at: Moment,
     what: What,
 }
 
 enum What {
-    /// Stop the server.
+    /// Stop the server `node`.
     Stop {
+        node: usize,
         power: bool,
         down: Duration,
         people: Option<People>,
@@ -520,6 +531,9 @@ enum What {
 /// Cut the link between the servers, or only the connections that the
 /// server `from` opens.
 fn cut(state: &mut State, length: Duration, silent: bool, from: Option<usize>) {
+    if state.pair.has_word() {
+        return;
+    }
     for node in (0..NODES).filter(|&node| from.is_none_or(|from| from == node)) {
         net::cut(state, net::link(node), length, silent);
     }
@@ -794,7 +808,7 @@ impl Driver {
             let Some(lead) = &peer.lead else { continue };
             let (term, leader) = (lead.term, peer.generation);
             let server = &mut state.pair.nodes[node];
-            let known = server.followed >= term && !server.told && !server.word;
+            let known = server.followed >= term && !server.told && server.words == 0;
             if known || server.generation.is_none() {
                 continue;
             }
@@ -806,7 +820,7 @@ impl Driver {
             });
             if confirms {
                 server.followed = term;
-                (server.told, server.word) = (false, false);
+                (server.told, server.words) = (false, 0);
             }
         }
         let nodes = &state.pair.nodes;
@@ -931,6 +945,7 @@ impl Driver {
             let Some(due) = due else { continue };
             match self.armed.remove(due).what {
                 What::Stop {
+                    node,
                     power,
                     down,
                     people,
@@ -956,6 +971,7 @@ impl Driver {
         for node in 0..NODES {
             state.partitions.remove(&net::link(node));
         }
+        state.pair.link_delay = None;
         let other = (node + 1) % NODES;
         state.after(people.after, Timer::Promote { node: other });
         if people.both {
@@ -973,13 +989,15 @@ impl Driver {
             Step::Stop {
                 who,
                 power,
+                of,
                 at,
                 down,
                 people,
             } => self.armed.push(Armed {
-                node: state.pair.who(who),
+                node: state.pair.who(of.unwrap_or(who)),
                 at,
                 what: What::Stop {
+                    node: state.pair.who(who),
                     power,
                     down,
                     people,
@@ -1006,8 +1024,10 @@ impl Driver {
                 }
             }
             Step::SlowLink { delay } => {
-                state.pair.link_delay = Some(delay);
-                state.pair.count("a slow link");
+                if !state.pair.has_word() {
+                    state.pair.link_delay = Some(delay);
+                    state.pair.count("a slow link");
+                }
             }
             Step::SlowDisk { who, sync } => {
                 let node = state.pair.who(who);

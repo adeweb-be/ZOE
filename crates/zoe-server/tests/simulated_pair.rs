@@ -55,7 +55,7 @@ const SEEDS: u64 = 50;
 const TWICE: u64 = 4;
 
 /// What happens at least once in `SEEDS` seeds.
-const EVENTS: [&str; 26] = [
+const EVENTS: [&str; 27] = [
     "n1 stops in Copies",
     "n1 stops in CatchesUp",
     "n1 stops in Live",
@@ -78,6 +78,7 @@ const EVENTS: [&str; 26] = [
     "a promotion with a stopped leader",
     "a refused promotion",
     "two commands at once",
+    "a command to each server",
     "a cut in one direction",
     "a lead by a hello of the peer",
     "a server stops with a word",

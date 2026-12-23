@@ -1,10 +1,10 @@
 //! The person who runs `zoe admin promote` on a server of a pair.
 //!
-//! The person looks at the other server first. When it is down, the person
-//! gives `--leader-is-stopped`. So the word is always right at the moment of
-//! the command, also when the other server starts just after it. A wrong
-//! word can give two leaders in one term (ADR 0075, known limits), so no
-//! run has one.
+//! The person looks at the other server first. When it is down, and the
+//! link is good, the person gives `--leader-is-stopped`. So the word is right
+//! at the moment of the command. The other server can start just after it,
+//! and then it answers. A wrong word can give two leaders in one term (ADR
+//! 0075, known limits), so no run has one (`World::has_word`).
 //!
 //! The person knows which server led last. A server that never followed the
 //! last term does not get the word: its new term could be that term again.
@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::super::net;
 use super::super::rng::Rng;
 use super::super::world::{Shared, sleep};
 use super::{NODES, name};
@@ -54,11 +55,13 @@ impl Person {
         let down = state.pair.nodes[(self.node + 1) % NODES]
             .generation
             .is_none();
+        let cut = (0..NODES).any(|node| state.partitioned(net::link(node)).is_some());
+        let good = !cut && state.pair.link_delay.is_none();
         let server = &mut state.pair.nodes[self.node];
         let promotions = server.promotions.clone()?;
-        let word = down && server.followed >= last;
+        let word = down && good && server.followed >= last;
         if word {
-            server.word = true;
+            server.words += 1;
         }
         let how = if word {
             ", because its leader is stopped"
@@ -96,8 +99,8 @@ impl Person {
                 // A server that stops can have the new term on its disk, and
                 // one that leads can open its port just after this.
                 let server = &mut state.pair.nodes[self.node];
-                if code != "stopping" && server.lead.is_none() {
-                    server.word = false;
+                if word && code != "stopping" && server.lead.is_none() {
+                    server.words = server.words.saturating_sub(1);
                 }
                 code == "leads"
             }

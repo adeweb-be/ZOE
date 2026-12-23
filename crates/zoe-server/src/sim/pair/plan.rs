@@ -148,13 +148,15 @@ pub(super) struct People {
 /// A step of a round.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Step {
-    /// Stop the server at the next `at`, and start it again after `down`.
+    /// Stop the server at the next `at` of the server `of`, or of its own
+    /// without `of`, and start it again after `down`.
     /// With `power`, its host loses its power: the disk keeps what was
     /// synced, and the peers see nothing for a while. Else the process is
     /// killed.
     Stop {
         who: Who,
         power: bool,
+        of: Option<Who>,
         at: Moment,
         down: Duration,
         people: Option<People>,
@@ -227,6 +229,7 @@ fn stop(rng: &mut Rng, who: Who, stage: Option<Stage>, most: u64, down: Duration
     Step::Stop {
         who,
         power: rng.chance(0.5),
+        of: None,
         at: Moment {
             stage,
             steps: rng.below(most),
@@ -338,6 +341,7 @@ fn change(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
     let fails = |rng: &mut Rng, down, after, both| Step::Stop {
         who: leader,
         power: rng.chance(0.5),
+        of: None,
         at: Moment {
             stage: Some(Stage::Leads),
             steps: rng.below(100),
@@ -351,18 +355,31 @@ fn change(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
             plan(after, promote(Some(standby), 1));
             plan(later, promote(Some(standby), 1));
         }
-        // A server stops in the middle of the change.
+        // A server stops while the leader gives its place away. When it is
+        // the standby, both servers can be standbys then. Two people promote
+        // both of them at the moment at which the second one is back.
         1 => {
-            let who = if rng.chance(0.5) { leader } else { standby };
+            let who = if rng.chance(0.4) { leader } else { standby };
             let down = rng.between(ms(50), ms(8_000));
+            let people = People {
+                after: down,
+                both: true,
+            };
             plan(after, promote(Some(standby), 1));
-            let mut stops = stop(rng, who, None, 80, down);
-            if who == leader
-                && let Step::Stop { at, .. } = &mut stops
-            {
-                at.stage = Some(Stage::Gives);
-            }
-            plan(after, stops);
+            plan(
+                after,
+                Step::Stop {
+                    who,
+                    power: rng.chance(0.5),
+                    of: Some(leader),
+                    at: Moment {
+                        stage: Some(Stage::Gives),
+                        steps: rng.below(80),
+                    },
+                    down,
+                    people: (who == standby).then_some(people),
+                },
+            );
         }
         // The link ends in the middle of the change.
         2 => {
@@ -420,6 +437,7 @@ fn change(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
                     Step::Stop {
                         who,
                         power: true,
+                        of: None,
                         at: Moment { stage, steps: 0 },
                         down,
                         people,

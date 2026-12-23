@@ -247,7 +247,7 @@ impl Host for Server {
             exported,
             acked: 0,
         });
-        if heard && !server.word {
+        if heard && server.words == 0 {
             state.pair.count("a lead by a hello of the peer");
         }
         Ok(Box::new(Clients {
