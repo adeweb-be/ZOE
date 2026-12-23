@@ -3606,6 +3606,7 @@ dependencies = [
  "rmpv",
  "rustls",
  "rustls-native-certs",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

@@ -139,6 +139,8 @@ rmpv.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
 serde.workspace = true
 serde_json.workspace = true
+# The options of an accepted socket, read back from the system.
+socket2.workspace = true
 # The server mode of Loupe, in `tests/loupe_server.rs`.
 zoe-loupe.workspace = true
 # This crate with the simulator. Cargo builds dev-dependencies only for

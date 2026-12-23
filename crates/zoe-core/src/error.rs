@@ -424,6 +424,14 @@ pub enum ZoeError {
     #[error("the store or its blob directory is locked by another open store")]
     Locked,
 
+    /// The store is the standby of a pair of servers (ADR 0075): its row
+    /// `standby` is in `meta`. Only a server with a peer opens it for
+    /// writes, because another write would leave the history of its leader.
+    #[error(
+        "the store is the standby of another server, so it opens for reads only: start the server with its peer, or promote it with zoe admin promote"
+    )]
+    Standby,
+
     /// The store is open for reads only. It refuses every write.
     #[error("the store is open for reads only")]
     ReadOnly,
@@ -468,13 +476,16 @@ pub enum ZoeError {
         path: PathBuf,
     },
 
-    /// The store has blob records, and its blob directory is the one of
-    /// another store: it holds blob files that the store has no record of,
-    /// and no blob file of the store where the check looks. The blob
-    /// directory option is wrong. The call that refuses the directory
-    /// changes nothing in it.
+    /// The blob directory is the one of another store. Its file
+    /// `.identity` holds the identity of another store, or the store has
+    /// blob records and the directory holds blob files that the store has
+    /// no record of, and no blob file of the store where the check looks.
+    /// The blob directory option is wrong, or the store and its blob
+    /// directory do not come from the same copy. The call that refuses the
+    /// directory changes nothing in it.
     #[error(
-        "the store has blobs, but the blob directory {} holds the blob files of another store: open the store with its blob directory",
+        "the blob directory {} is the one of another store: open the store with its own blob directory. \
+         When this directory is the one of the store, remove the file .identity in it: the next open for writes writes it again",
         path.display()
     )]
     ForeignBlobDir {

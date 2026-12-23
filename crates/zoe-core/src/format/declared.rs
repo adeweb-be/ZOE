@@ -23,7 +23,7 @@
 //! `VECTORS`, then `TABLES` (`tables`). The first declaration of a
 //! mechanism that the build does not have gives the refusal.
 
-use super::{FORMAT_5_NAME, FORMAT_NAME, KeySpace, fork, outbox, seal, vectors, window};
+use super::{FORMAT_5_NAME, FORMAT_6_NAME, KeySpace, fork, outbox, seal, vectors, window};
 
 /// A mechanism of phase 7 or of phase 8. The card of each mechanism
 /// removes its refusal.
@@ -66,7 +66,7 @@ impl Mechanism {
     /// for the vectors, format 5 for each mechanism of phase 7.
     pub const fn format(self) -> &'static [u8] {
         match self {
-            Mechanism::Vectors => FORMAT_NAME,
+            Mechanism::Vectors => FORMAT_6_NAME,
             _ => FORMAT_5_NAME,
         }
     }

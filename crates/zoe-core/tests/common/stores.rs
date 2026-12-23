@@ -94,10 +94,10 @@ pub fn open_gc(vfs: &MemVfs, gc: bool) -> Store {
 }
 
 /// The format of a store that holds no declaration: the name of this
-/// build, `ZOE format 6`.
+/// build, `ZOE format 7`.
 pub fn plain() -> Option<StoredFormat> {
     Some(StoredFormat {
-        name: "ZOE format 6".to_owned(),
+        name: "ZOE format 7".to_owned(),
         held: Vec::new(),
     })
 }

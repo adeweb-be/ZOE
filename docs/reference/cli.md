@@ -1,6 +1,6 @@
 # The `zoe` command
 
-`zoe` is one binary with seventeen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with eighteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
@@ -202,7 +202,7 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--log-format FORMAT` | `ZOE_LOG_FORMAT` | `text` | The format of the log lines on stderr: `text`, or `json` for one JSON object on each line. |
 | `--max-frame-size BYTES` | `ZOE_MAX_FRAME_SIZE` | `268435456`, 256 MiB | The longest frame that a client can send: a whole number of bytes, 1 or more, with no suffix. A longer frame closes its connection. A client that did not register can send 16 KiB at most. A `storea` or `restorea` frame holds a whole record, so a copy through the server needs a limit above the largest record of its source. |
 | `--shutdown-timeout SECONDS` | `ZOE_SHUTDOWN_TIMEOUT` | `30` | The longest time that a stop on SIGTERM or SIGINT waits for the calls and the connections. The server commits each `tpc_finish` that it received, aborts the other transactions and closes the connections. Then it closes the stores, and this time does not bound their close. A call that still runs at the end keeps the store of its session open, and that store does not close cleanly. |
-| `--idle-timeout SECONDS` | `ZOE_IDLE_TIMEOUT` | `300` | The longest time that a connection sends no frame while no call of it runs. A heartbeat is a frame, and a stock client sends one every 60 seconds. The server closes an idle connection: its transaction aborts and its locks go. It also closes a connection that takes no byte of a reply or of a blob for that time. A slow client that takes some bytes keeps its connection. 0 closes no idle connection. A connection that does not register closes after 10 seconds, also with 0 (see [Protocol compatibility](protocol.md#the-wire)). |
+| `--idle-timeout SECONDS` | `ZOE_IDLE_TIMEOUT` | `300` | The longest time that a connection sends no frame while no call of it runs. A heartbeat is a frame, and a stock client sends one every 60 seconds. The server closes an idle connection: its transaction aborts and its locks go. It also closes a connection that takes no byte of a reply or of a blob for that time. A slow client that takes some bytes keeps its connection. 0 closes no idle connection. A client whose host dies loses its connection within 5 seconds, also with 0 (see [Protocol compatibility](protocol.md#a-host-that-dies)). A connection that does not register closes after 10 seconds, also with 0 (see [Protocol compatibility](protocol.md#the-wire)). |
 | `--transaction-timeout SECONDS` | `ZOE_TRANSACTION_TIMEOUT` | `0`, off | The longest time that a transaction stays open after its vote, as the key `transaction-timeout` of ZEO. The time starts at the end of a vote that passed, or that listed conflicts for the client to resolve. It runs on through the second vote, because the transaction keeps its locks. Past it, the server logs one ERROR line (see [Logs](metrics.md#logs)) and closes the connection: the transaction aborts, its locks go, the calls that wait do not run, and the client gets no reply. A call of the transaction that runs, such as a `tpc_finish`, runs whole. Heartbeats and other calls do not start the time again. A connection without a voted transaction stays open. |
 | `--scrub-interval SECONDS` | `ZOE_SCRUB_INTERVAL` | `0`, off | The time between two walks of the scrub of each store (see [`zoe scrub`](#zoe-scrub)). The walks run on one thread of their own, never on the read pool: one store after the other, the read-only stores too. A walk writes nothing. The first walk starts one interval after the start, and each next one one interval after the end of the one before. Each walk logs each fault once at ERROR, and the metrics `zoe_scrub_*` count the frames and the faults (see [Admin port, metrics and logs](metrics.md)). A stop ends a walk after its current chunk, and waits for it within `--shutdown-timeout` before the stores close. `zoe.Storage` starts no walk. |
 | `--scrub-rate BYTES` | `ZOE_SCRUB_RATE` | `16MB` | The most bytes that a walk of the scrub reads in a second, 1 or more, with the units of `--cache-size`. After each chunk, the walk waits until the rate lets it read on. |
@@ -366,7 +366,7 @@ The JSON report without `--backup` has these keys, and the keys that the paragra
 | `count` | `{stored, counted}` when the object count differs from the number of oids that have a record, else null. |
 | `log` | `{tid, error}` for a damaged write-ahead log, else null. The check then reads the tables alone. |
 | `namespaces` | `{ephemeral_keys, durable_keys, expired_keys}`. `expired_keys` counts the ephemeral keys that expired and that the store did not remove yet. |
-| `format` | `{name, held: [{name, kind, mechanism}]}`: the format name of the store, `ZOE format 6`, and each declaration of `ZOE format 5` and `ZOE format 6` that it holds, of the kind `row`, `marker` or `table` (ADR 0067, ADR 0071). |
+| `format` | `{name, held: [{name, kind, mechanism}]}`: the format name of the store, `ZOE format 7`, and each declaration of `ZOE format 5` and `ZOE format 6` that it holds, of the kind `row`, `marker` or `table` (ADR 0067, ADR 0071). |
 | `vectors` | For each catalog and model, `{catalog, model, texts, passages, bytes, dimension, encoding}` (ADR 0071, section 9). `encoding` is `f32`, `f16` or `i8`, or two names joined by `+` while a model holds two. A row of `vectors` that does not read, or whose delta is missing or is not a text, is a finding of `checksums`: it has the tid of the delta and no oid, and names the row by its key, never a text or a component. |
 
 ## `zoe scrub`
@@ -478,22 +478,46 @@ Columns:
 
 ## `zoe migrate`
 
-Move a store to the format of this build: `ZOE format 5`, `ZOE format 4` or `ZOE format 3` to `ZOE format 6` (ADR 0060, ADR 0067, ADR 0071). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It reads the format name first, from a read-only open of the database. A store of format 6 that was closed cleanly gets no write: the command exits with 0 and changes no byte, whatever the store holds. A store that a crash left open gets its repair first.
+Move a store to the format of this build: `ZOE format 6`, `ZOE format 5`, `ZOE format 4` or `ZOE format 3` to `ZOE format 7` (ADR 0060, ADR 0067, ADR 0071, ADR 0075). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It reads the format name first, from a read-only open of the database. A store of format 7 that was closed cleanly gets no write: the command exits with 0 and changes no byte, whatever the store holds. A store that a crash left open gets its repair first.
 
-- A store of format 5, encrypted or not: the log of format 6 is the log of format 5, so the command folds nothing and reads no frame. It opens the database for writes, checks that the store holds no table `vectors`, then writes the format name, and no other row, in one backend write with a sync. The next open replays the log. A crash during the command leaves a store of format 5, which the command moves on its next run, or a store of format 6. A store of format 5 that holds the table `vectors` fails with 1, and the message names the vectors.
-- A store of format 4: the command opens it with the rules of format 4, folds its write-ahead log, then writes the format name in one backend write with a sync. A crash during the command leaves a store of format 4 or a store of format 6.
-- A store of format 3: the command opens it with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash leaves a store of format 3 or of format 6.
+- The command writes a new identity of the store in the same write as the format name. The next open for writes puts it into the blob directory. So the command takes no `--blob-dir`.
+- A store of format 6 or 5, encrypted or not: the log of format 7 is the log of these formats, so the command folds nothing and reads no frame. It opens the database for writes, then writes the identity and the format name, and no other row, in one backend write with a sync. The next open replays the log. A crash during the command leaves a store of the older format, which the command moves on its next run, or a store of format 7. A store of format 5 that holds the table `vectors` fails with 1, and the message names the vectors.
+- A store of format 4: the command opens it with the rules of format 4, folds its write-ahead log, then writes the identity and the format name in one backend write with a sync. A crash during the command leaves a store of format 4 or a store of format 7.
+- A store of format 3: the command opens it with the rules of format 3, folds its write-ahead log, then writes the identity and the format name and creates the tables of the text deltas in one backend write with a sync. A crash leaves a store of format 3 or of format 7.
 - An entry of the log with an op of format 5, or a row or a table that format 5 or format 6 declares, in a store of format 4 or 3 fails with 1 before any write.
-- A fork moves after its base: the command reads the format of the base first, and fails with 1, naming the base, when the base is not of format 6. It never writes the base: the owner of the base migrates it first.
+- A fork moves after its base: the command reads the format of the base first, and fails with 1, naming the base, when the base is not of format 7. It never writes the base: the owner of the base migrates it first.
 - Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
 
-An open of a store of `ZOE format 5`, `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. This build has every mechanism of format 5 and the vectors of format 6. An open of an encrypted store that holds the table `vectors` fails, and the message names the vectors and encryption at rest. A store whose revert of a pack stopped fails every open but the one of `zoe pack --revert`, and the one of `zoe scrub` on an encrypted store; the message names `zoe pack --revert`. The rows of a fork open the store as a fork (see `zoe fork`).
+An open of a store of `ZOE format 6`, `ZOE format 5`, `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. This build has every mechanism of format 5 and the vectors of format 6. An open of an encrypted store that holds the table `vectors` fails, and the message names the vectors and encryption at rest. A store whose revert of a pack stopped fails every open but the one of `zoe pack --revert`, and the one of `zoe scrub` on an encrypted store; the message names `zoe pack --revert`. The rows of a fork open the store as a fork (see `zoe fork`).
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 
-The command takes no key. It reads the row `format` first, so a store of format 6, encrypted or not, is current, and it moves an encrypted store of format 5 without its key.
+The command takes no key. It reads the row `format` first, so a store of format 7, encrypted or not, is current, and it moves an encrypted store of format 6 or 5 without its key.
+
+## `zoe new-identity`
+
+Give a store and its blob directory a new identity (ADR 0075). Run it on a copy of the folder of a store, before the first use of the copy. The identity is 16 random bytes, in the store and in the file `.identity` of the blob directory. It tells a store and its copy apart: an open for writes refuses a blob directory that holds another identity.
+
+A copy of the folder of a store has the identity of the original. So the copy opens with the blob directory of the original when an option names it, and can remove a blob file there. After the command, neither of the two opens for writes with the blob directory of the other.
+
+- The copy needs its own copy of the blob directory. Give it with `--blob-dir` when it is not `blobs` in the store directory. Do not give the directory of the original: it would get the identity of the copy.
+- The command opens the store for writes. So a store that `zoe serve` or another process holds, a store with blobs without its blob directory, the blob directory of another store and the standby of a pair of servers each fail with 1, and the store keeps its identity.
+- A crash during the command leaves the store with the old identity or with the new one, and it can leave the blob directory without the file `.identity`. The next open for writes puts the identity of the store there. Run the command again when it did not end.
+- `zoe fork`, `zoe restore`, `zoe convert --from-data-fs` and `zoe pack --revert` give a new identity themselves.
+
+```text
+$ zoe new-identity var/zoe-copy
+Gave the store var/zoe-copy the identity 6f1c0a52d98e47b3a1f05c7e2b9d3846
+```
+
+| Argument or option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `STORE` | `ZOE_PATH` | necessary | The directory of the store. No process may hold it. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. It gets the new identity too. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe fork`
 

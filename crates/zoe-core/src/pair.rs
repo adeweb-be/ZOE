@@ -1,0 +1,166 @@
+//! The identity of a store, and the rows of a pair of servers: their reads
+//! and their writes (ADR 0075, section "What format 7 declares").
+//! `format::pair` gives the rows.
+//!
+//! The store reads the rows once, at its open, and keeps them in memory.
+//! Each write here is one backend write of its own under the commit
+//! sequencer, with a sync. It writes only the rows that change. It folds
+//! nothing, and waits at most for the slice of the fold that runs.
+//!
+//! The blob directory holds the identity too. A change of the identity
+//! first removes that file, then writes the row, then writes the file
+//! again (`BlobStore::change_identity`). So a crash leaves a missing file,
+//! never the identity of before, and the next writer open writes it.
+
+use crate::blob::IdentityChange;
+use crate::error::{Result, ZoeError};
+use crate::format::pair::{Identity, PairRows, Standby, Term};
+use crate::lock;
+use crate::store::Store;
+use crate::types::Tid;
+
+impl Store {
+    /// Return the identity of the store. The identity of a fork is the one
+    /// of its overlay.
+    pub fn identity(&self) -> Identity {
+        lock(&self.pair).identity
+    }
+
+    /// Return the terms of the store, in rising order. A store without a
+    /// promotion has none.
+    pub fn terms(&self) -> Vec<Term> {
+        lock(&self.pair).terms.clone()
+    }
+
+    /// Return the state of the standby, or `None` for a store that is not a
+    /// standby. A writer opens a standby only with
+    /// `Options::open_standby`.
+    pub fn standby(&self) -> Option<Standby> {
+        lock(&self.pair).standby
+    }
+
+    /// Return the last tid that a standby confirmed, while the store
+    /// acknowledges alone, else `None`.
+    pub fn solo(&self) -> Option<Tid> {
+        lock(&self.pair).solo
+    }
+
+    /// Give the store and its blob directory a new identity, and return it:
+    /// the work of `zoe new-identity`. The other rows stay.
+    ///
+    /// An error after the write of the row leaves the blob directory
+    /// without its file, which the next writer open writes.
+    pub fn renew_identity(&self) -> Result<Identity> {
+        let identity = Identity::random()?;
+        self.write_pair(|rows, _| {
+            rows.identity = identity;
+            Ok(())
+        })?;
+        Ok(identity)
+    }
+
+    /// Make the store a standby in the state `state`, with the identity and
+    /// the terms of its leader, in one write. The write removes the row
+    /// `solo`.
+    ///
+    /// A store takes another identity only while it holds no transaction,
+    /// else the call fails with `Protocol`. So does a list of terms that
+    /// does not rise.
+    pub fn set_standby(&self, state: Standby, identity: Identity, terms: &[Term]) -> Result<()> {
+        self.write_pair(|rows, last| {
+            if rows.identity != identity && last != Tid::ZERO {
+                return Err(ZoeError::Protocol(
+                    "a store that holds transactions takes no other identity",
+                ));
+            }
+            *rows = PairRows {
+                identity,
+                terms: terms.to_vec(),
+                standby: Some(state),
+                solo: None,
+            };
+            Ok(())
+        })
+    }
+
+    /// Start the term `term` in the store: add it after the last term, with
+    /// the last tid of the store, and remove the row `standby`, in one
+    /// write. Return the new term.
+    ///
+    /// A term that is not above the last one fails with `Protocol`, and so
+    /// does a standby whose first copy is not complete. A store that ends
+    /// before the start of its last term fails with `Protocol` too: it does
+    /// not hold each transaction of the terms before.
+    pub fn promote(&self, term: u64) -> Result<Term> {
+        let mut started = Term {
+            term,
+            before: Tid::ZERO,
+        };
+        self.write_pair(|rows, last| {
+            if rows.standby == Some(Standby::Copying) {
+                return Err(ZoeError::Protocol(
+                    "the first copy of the standby is not complete",
+                ));
+            }
+            started.before = last;
+            rows.terms.push(started);
+            rows.standby = None;
+            Ok(())
+        })?;
+        Ok(started)
+    }
+
+    /// Write the row `solo` with `confirmed`, the last tid that a standby
+    /// confirmed, or remove the row for `None`. The leader calls it before
+    /// it acknowledges alone, and when its standby has caught up.
+    ///
+    /// A tid after the last tid fails with `Protocol`, and so does a store
+    /// that is a standby.
+    pub fn set_solo(&self, confirmed: Option<Tid>) -> Result<()> {
+        self.write_pair(|rows, last| {
+            if rows.standby.is_some() {
+                return Err(ZoeError::Protocol("a standby does not acknowledge alone"));
+            }
+            if confirmed > Some(last) {
+                return Err(ZoeError::Protocol("a confirmed tid after the last tid"));
+            }
+            rows.solo = confirmed;
+            Ok(())
+        })
+    }
+
+    /// Change the rows with `change`, which gets the rows and the last tid,
+    /// and write each row that it changed. An error of `change` writes
+    /// nothing. Terms that do not rise fail with `Protocol`. A read-only
+    /// store fails with `ReadOnly`, and a halted store with `Halted`. A
+    /// failed write leaves the store halted, as a failed `sync` does.
+    fn write_pair(&self, change: impl FnOnce(&mut PairRows, Tid) -> Result<()>) -> Result<()> {
+        self.writable()?;
+        let mut sequencer = self.lock_sequencer();
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
+        let mut pair = lock(&self.pair);
+        let mut rows = pair.clone();
+        change(&mut rows, last)?;
+        if !rows.terms_rise() {
+            return Err(ZoeError::Protocol("the terms do not rise"));
+        }
+        let changes = rows.changes_from(&pair);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let renamed = rows.identity != pair.identity;
+        let change = renamed
+            .then(|| self.blobs().change_identity(rows.identity))
+            .transpose()?;
+        // The sequencer stays empty if the write below fails.
+        *sequencer = None;
+        let mut write = self.backend.begin_write()?;
+        for (row, value) in changes {
+            write.put_pair_row(row, value.as_deref())?;
+        }
+        write.commit()?;
+        *sequencer = Some(last);
+        *pair = rows;
+        change.map_or(Ok(()), IdentityChange::finish)
+    }
+}

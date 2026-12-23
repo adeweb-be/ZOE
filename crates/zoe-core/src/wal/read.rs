@@ -21,6 +21,7 @@ use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
+use crate::format::pair::PairRows;
 use crate::format::wal::OpKind;
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
@@ -928,6 +929,10 @@ impl Backend for Logged {
     #[cfg(feature = "testing")]
     fn create_table_for_test(&self, name: &str) -> Result<()> {
         self.core.redb.create_table_for_test(name)
+    }
+
+    fn pair_rows(&self) -> Result<PairRows> {
+        self.core.redb.pair_rows()
     }
 
     fn stored_format(&self) -> Result<Option<StoredFormat>> {

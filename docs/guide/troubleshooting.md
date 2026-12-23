@@ -46,15 +46,18 @@ In-process, the open raises a `StorageError` that ends with `open the store with
 
 **Fix.** Give the blob directory of the store: the key `blob-dir` of `<zoe>`, or the option `--blob-dir` of `zoe` and `zoe serve`. Without the option, it is `blobs` in the store directory.
 
-### `the store has blobs, but the blob directory ... holds the blob files of another store`
+### `the blob directory ... is the one of another store`
 
 ```text
-zoe verify: var/zoe: the store has blobs, but the blob directory /srv/other/blobs holds the blob files of another store: give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR)
+zoe verify: var/zoe: the blob directory /srv/other/blobs is the one of another store: give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR). When this directory is the one of the store, remove the file .identity in it: the next open for writes writes it again
 ```
 
-**Cause.** The open found none of the blob files that it looked for, and it found blob files that the store has no record of. The blob directory is the one of another store. The open changes nothing there.
+**Cause.** The file `.identity` of the blob directory holds the identity of another store. Or the open found none of the blob files that it looked for, and it found blob files that the store has no record of. The blob directory is the one of another store. The open changes nothing there.
 
-**Fix.** Give the blob directory of the store, as for the message above. When the directory is the right one, its blob files are lost: restore the blob directory from a backup.
+**Fix.** Give the blob directory of the store, as for the message above. When the directory is the right one:
+
+- the store and the directory come from two copies, such as a store folder put back from an older copy than its blob directory. Remove the file `.identity` in the blob directory. The next open for writes checks the blob files, then writes the file again;
+- or, when the message stays without that file, the blob files of the store are lost: restore the blob directory from a backup.
 
 ### `the blob directory ... has no layout file and holds other files`
 
@@ -65,7 +68,7 @@ zoe verify: var/zoe: the store has blobs, but the blob directory /srv/other/blob
 ### `unknown store format`
 
 ```text
-unknown store format: ZOE format 5: run `zoe migrate STORE` to move the store to ZOE format 6
+unknown store format: ZOE format 6: run `zoe migrate STORE` to move the store to ZOE format 7
 ```
 
 **Cause.** The store has another format than the one that this build reads.

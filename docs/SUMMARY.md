@@ -107,6 +107,7 @@
   - [0072. The embedding providers: the trait, the endpoint and the opt-in of a remote host, the local ONNX provider behind the flag `onnx`, and the model of the runs](adr/0072-the-embedding-providers.md)
   - [0073. The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search`](adr/0073-the-vector-index-and-hybrid-search.md)
   - [0074. The content tools and the answer cache](adr/0074-the-content-tools-and-the-answer-cache.md)
+  - [0075. Replication](adr/0075-replication.md)
 
 # Reference
 

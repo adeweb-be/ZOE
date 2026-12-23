@@ -40,6 +40,10 @@ _Avoid_: attachment, binary
 The directory that holds the blob files of a store in ZODB's bushy layout: `blobs` in the store directory, or the directory that `blob-dir` gives; the store does not record it, so each open must give the same one.
 _Avoid_: blob store (that is the code of the core that reads and writes this directory; an S3 blob store is not built), blob cache
 
+**Identity**:
+16 random bytes that name one store, in its `meta` and in the file `.identity` of its blob directory; a copy of the files keeps it until `zoe new-identity` (ADR 0075).
+_Avoid_: store id, uuid, name (that is the name of a storage in `zoe serve`)
+
 **Backend**:
 The component that keeps the bytes of a store durable under the data model's keys; the core owns everything else.
 _Avoid_: driver, engine
@@ -282,11 +286,11 @@ _Avoid_: grace period (that is the setting of the orchestrator, which must be lo
 
 **Heartbeat**:
 The frame with the id -1 that a ZEO client sends every 60 seconds, busy or idle; the server sends no reply, and the frame counts only for the idle timeout.
-_Avoid_: keepalive (that is TCP's, which the server does not set), ping
+_Avoid_: keepalive (that is TCP's: the systems of the two hosts exchange its probes, and no client sees them), ping
 
 **Idle timeout**:
 The longest time that a connection may send no frame, `--idle-timeout`; at its end the server closes the connection, which aborts its open transaction and releases its locks.
-_Avoid_: lock timeout (that bounds a lock wait), keepalive
+_Avoid_: lock timeout (that bounds a lock wait), keepalive (that finds a dead host, not a silent client)
 
 **Transaction timeout**:
 The longest time that a transaction may stay open after a vote that passed or that listed conflicts, `--transaction-timeout`, as the `transaction-timeout` of ZEO; at its end the server closes the connection of the transaction, which aborts it and releases its locks. It closes no connection without a voted transaction.
@@ -369,8 +373,28 @@ The full dump and the dumps after it, each one starting after the last tid of th
 _Avoid_: backup set, backup history
 
 **Deployment tier**:
-One of the four Kubernetes shapes: in-process (0), one server (1), leader and follower (2), stateless fronts over a distributed backend (3).
+One of the four Kubernetes shapes: in-process (0), one server (1), leader and standby (2), stateless fronts over a distributed backend (3).
 _Avoid_: tier (alone; see Conflict tier)
+
+**Leader**:
+The server of a pair that takes the clients and commits (ADR 0075).
+_Avoid_: primary, master; the leader of a commit batch writes one batch, and is not a server
+
+**Standby**:
+The server of a pair that holds a second store, applies the commits of the leader and confirms them; it takes no writer until its promotion (ADR 0075).
+_Avoid_: replica, slave, follower (the follower of the vectors embeds texts)
+
+**Term**:
+The number of a leadership, which goes up by one at each promotion; it tells an old leader that it was replaced.
+_Avoid_: epoch (that is the number of a use of a segment), generation
+
+**Confirmed**:
+Said of a commit that the standby made durable in its own store; the leader publishes no other commit, unless it is solo.
+_Avoid_: acknowledged (that is the reply to the client), synced
+
+**Solo**:
+The state of a leader that publishes commits without a standby that confirms them.
+_Avoid_: degraded, alone
 
 **Loupe**:
 The desktop inspector and editor for ZOE stores and servers.
@@ -512,7 +536,7 @@ _Avoid_: embedding row, derivation (that is a row of `derivations`)
 
 **Follower of the vectors**:
 A thread of the process that holds the lock of the store. It embeds the live texts of the indexes that the policy of a catalog names, and puts their vectors. It keeps one position for each catalog, model and fingerprint of the policy: a named consumer of the feed (ADR 0071).
-_Avoid_: follower (alone: the follower of deployment tier 2), worker, indexer (that is the indexer of queued indexing)
+_Avoid_: follower (alone), worker, indexer (that is the indexer of queued indexing)
 
 **Pass**:
 A run of the follower of the vectors over every live text of a policy at one tid, for one catalog, one model and one fingerprint. It skips a text whose vectors match the policy. Its consumer gets a row only when the pass ends, so a crash during a pass makes the next start run it again.

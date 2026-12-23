@@ -30,6 +30,7 @@ use zoe_pickle::python::{Heap, Pickler, Value};
 use crate::clock::Clock;
 use crate::commit::Txn;
 use crate::error::{Result, ZoeError};
+use crate::format::pair::{FIXED, Identity};
 use crate::format::{Codec, Compression};
 use crate::kv::Flavour;
 use crate::store::{Options, Store};
@@ -79,6 +80,21 @@ pub fn write_meta(store: &Store, key: &str, bytes: &[u8]) -> Result<()> {
 pub fn remove_meta(store: &Store, key: &str) -> Result<()> {
     store.fold()?;
     store.backend.write_meta_stored(key, None)
+}
+
+/// Run `work`. Each store that it creates on this thread gets the identity
+/// `identity`, so two runs can write the same bytes.
+pub fn with_identity<T>(identity: Identity, work: impl FnOnce() -> T) -> T {
+    /// Gives a random identity again, also after a panic of `work`.
+    struct Fixed;
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            FIXED.set(None);
+        }
+    }
+    FIXED.set(Some(identity));
+    let _fixed = Fixed;
+    work()
 }
 
 /// Return the key of the row of `key` in the namespace `name`, as the
@@ -544,14 +560,16 @@ pub fn add_log_op(vfs: &MemVfs, op: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The declarations of `ZOE format 5` and `ZOE format 6` and the codec of
-/// the frames, for the tests of the format (ADR 0067, ADR 0071).
+/// The declarations of `ZOE format 5` and `ZOE format 6`, the rows of `ZOE
+/// format 7` and the codec of the frames, for the tests of the format
+/// (ADR 0067, ADR 0071, ADR 0075).
 pub mod format {
     pub use crate::format::declared::{self, Declared, Held, Mechanism};
     pub use crate::format::{
-        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_5_NAME, FORMAT_NAME, Frame, FrameError,
-        HEADER_LEN, KeySpace, MAIN_BRANCH, decode_frame, encode_frame, encode_kv_ephemeral, fork,
-        kv_key, outbox, record_key, seal, txn_key, vectors, window,
+        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_5_NAME, FORMAT_6_NAME, FORMAT_NAME,
+        Frame, FrameError, HEADER_LEN, KeySpace, MAIN_BRANCH, decode_frame, encode_frame,
+        encode_kv_ephemeral, fork, kv_key, outbox, pair, record_key, seal, txn_key, vectors,
+        window,
     };
 }
 

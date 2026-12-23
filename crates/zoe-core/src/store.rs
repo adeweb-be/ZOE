@@ -16,12 +16,13 @@ use crate::error::{Result, ZoeError};
 use crate::fork::{ForkBackend, ForkInfo, ForkLink};
 use crate::format::Compression;
 use crate::format::blob::BLOB_DIR;
+use crate::format::pair::PairRows;
 use crate::guard::Guardrails;
 use crate::lock::LockManager;
 use crate::merge::StructuralMerges;
 use crate::merge::policy::{Policy, PolicyCache};
 use crate::pack::{PackCap, PackState};
-use crate::redb::{Purpose, RedbBackend};
+use crate::redb::{Purpose, RedbBackend, UNFOLDED};
 use crate::sequence::{Sequence, Sequences};
 use crate::types::{Oid, Tid};
 use crate::vfs::{Dir, MemVfs, OsVfs, Vfs};
@@ -373,6 +374,11 @@ pub struct Options {
     /// tid and `zoe scrub`. A header in the state reverting still fails
     /// the open. False by default.
     pub damaged_headers: bool,
+    /// Open a store that is a standby for writes (ADR 0075). Only a server
+    /// with a peer sets it: it writes what its leader sends and nothing
+    /// else. Every other writer open of a standby fails with `Standby`. A
+    /// read-only open does not need it. False by default.
+    pub open_standby: bool,
     /// The age at which a sweep step drops a consumer of the outbox: a
     /// message after its position, or a commit for a consumer of the
     /// feed, whose tid is older than this (ADR 0064, section 4). The
@@ -467,6 +473,7 @@ impl Default for Options {
             encryption_key: None,
             without_key: false,
             damaged_headers: false,
+            open_standby: false,
             outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
@@ -650,6 +657,10 @@ pub struct Store {
     wrapping: Option<WrappingKey>,
     /// The shared state of the outbox (ADR 0064, sections 1 to 5).
     pub(crate) outbox: crate::outbox::State,
+    /// The identity of the store and its rows of a pair of servers, as the
+    /// tables hold them. A write takes this lock under the commit
+    /// sequencer.
+    pub(crate) pair: Mutex<PairRows>,
 }
 
 impl Store {
@@ -831,6 +842,10 @@ impl Store {
             .map_err(|e| in_folder(&folder, e))?
             .with_compression(options.compression)
             .with_file_len(file_len);
+        // The refusal comes before the open creates anything for the log.
+        if !options.open_standby && backend.pair_rows()?.standby.is_some() {
+            return Err(ZoeError::Standby);
+        }
         let link = match (backend.fork_rows().cloned(), given) {
             (None, None) => None,
             (None, Some(_)) => {
@@ -1204,7 +1219,7 @@ impl Store {
 
     /// Move the store in the directory `dir` to the format of this build:
     /// the work of `zoe migrate` (ADR 0060, section 2; ADR 0067, section
-    /// 2; ADR 0071, section "What format 6 declares"). The call takes the
+    /// 2; ADR 0075, section "What format 7 declares"). The call takes the
     /// lock of the store, so a store that another process holds fails with
     /// `Locked`, and a directory without a store fails and gets nothing.
     ///
@@ -1213,16 +1228,20 @@ impl Store {
     /// the call reads no other row and writes nothing. A store that a crash
     /// left open is repaired first, as by a writer open.
     ///
-    /// A store of format 5, encrypted or not, has the log of this format:
-    /// the call folds nothing, reads no frame and needs no key. It checks
-    /// that the store holds no table `vectors`, then writes the row
-    /// `format` in one backend write with a sync. The next writer open
-    /// replays the log.
+    /// The store gets a new identity in the write of the row `format`. A
+    /// store that holds an identity already keeps it. The next writer open
+    /// writes the identity into the blob directory.
+    ///
+    /// A store of format 6 or of format 5, encrypted or not, has the log of
+    /// this format: the call folds nothing, reads no frame and needs no key.
+    /// It checks that a store of format 5 holds no table `vectors`, then
+    /// writes the two rows in one backend write with a sync. The next writer
+    /// open replays the log.
     ///
     /// A store of format 4 or of format 3 opens with the rules of its
-    /// format. The call folds its write-ahead log, then writes the row
-    /// `format`, and for format 3 creates the tables of the text deltas, in
-    /// one backend write with a sync.
+    /// format. The call folds its write-ahead log, then writes the two rows,
+    /// and for format 3 creates the tables of the text deltas, in one
+    /// backend write with a sync.
     ///
     /// A crash before the write of the row leaves the store in its format,
     /// and a crash after it a store of this format. Any other format, a
@@ -1230,12 +1249,13 @@ impl Store {
     /// format 4 or 3 that holds a declaration of format 5 or of format 6,
     /// fail with `Format` and get no write.
     ///
-    /// A fork moves after its base. Before any write to a fork of format 5,
-    /// the call reads the format of the base with the read-only database of
-    /// redb, and fails with `Fork` that names the base when the base has
-    /// another format than this build. After the move, or for a fork of
-    /// this format, it reads the format of the base again and fails the
-    /// same way. The call never writes the base (ADR 0063, section 10).
+    /// A fork moves after its base. Before any write to a fork of format 6
+    /// or of format 5, the call reads the format of the base with the
+    /// read-only database of redb, and fails with `Fork` that names the base
+    /// when the base has another format than this build. After the move, or
+    /// for a fork of this format, it reads the format of the base again and
+    /// fails the same way. The call never writes the base (ADR 0063, section
+    /// 10).
     pub fn migrate(dir: impl AsRef<Path>) -> Result<Migrated> {
         let dir = dir.as_ref();
         if !Self::exists(dir) {
@@ -1248,8 +1268,8 @@ impl Store {
     }
 
     /// Move the store in `vfs` to the format of this build, as `migrate`
-    /// does, with the clock `clock`. The call moves no fork of format 5:
-    /// it cannot read the base of a fork outside a folder.
+    /// does, with the clock `clock`. The call moves no fork of format 6 or
+    /// of format 5: it cannot read the base of a fork outside a folder.
     pub fn migrate_in<V: Vfs>(vfs: V, clock: impl Clock + 'static) -> Result<Migrated> {
         Self::migrate_at(vfs, clock, None)
     }
@@ -1273,9 +1293,9 @@ impl Store {
             if name == crate::format::FORMAT_NAME {
                 return Ok(Migrated::Current);
             }
-            // A fork of format 5 moves after its base. The check comes
-            // before the open for writes, so a refused fork gets no write.
-            if name == crate::format::FORMAT_5_NAME
+            // A fork moves after its base. The check comes before the open
+            // for writes, so a refused fork gets no write.
+            if UNFOLDED.contains(&&name[..])
                 && let Some(rows) = RedbBackend::read_fork_rows(&db)?
             {
                 crate::fork::check_base_to_move(dir, &rows)?;
@@ -1288,11 +1308,11 @@ impl Store {
         if name == crate::format::FORMAT_NAME {
             return Ok(Migrated::Current);
         }
-        if name == crate::format::FORMAT_5_NAME {
+        if UNFOLDED.contains(&&name[..]) {
             if let Some(rows) = RedbBackend::read_fork_rows(&db)? {
                 crate::fork::check_base_to_move(dir, &rows)?;
             }
-            RedbBackend::migrate_format_5(&db)?;
+            RedbBackend::migrate_unfolded(&db)?;
             return Ok(Migrated::Moved);
         }
         let backend = RedbBackend::open_migrating(db)?;
@@ -1498,6 +1518,7 @@ impl Store {
     ) -> Result<Self> {
         let last_tid = backend.last_tid();
         let frames = backend.frames().clone();
+        let pair = backend.pair_rows()?;
         // A store in memory gives its database file a path without a
         // folder.
         let folder = dir
@@ -1518,7 +1539,7 @@ impl Store {
         let sealed = frames.is_sealed();
         let opened = Arc::new(Opened {
             backend,
-            blobs: BlobStore::new_in(blob_dir, frames),
+            blobs: BlobStore::new_in(blob_dir, frames, pair.identity),
             staging: StagingArea::new(dir, options.staging_memory, read_only, sealed),
             fork,
         });
@@ -1565,6 +1586,7 @@ impl Store {
             derivations: crate::derivation::Pending::default(),
             wrapping: options.encryption_key,
             outbox: crate::outbox::State::new(options.outbox_max_age),
+            pair: Mutex::new(pair),
         })
     }
 
@@ -2064,8 +2086,9 @@ impl Store {
     /// blob directory has no layout file. Then the blob directory of the
     /// open is not the one of the store: the option is missing or wrong, or
     /// the directory is not mounted. Fail with `ForeignBlobDir` when the
-    /// store has blob records and the directory is the one of another
-    /// store. The call changes nothing.
+    /// directory holds the identity of another store, or when the store has
+    /// blob records and the blob files are the ones of another store. The
+    /// call changes nothing.
     ///
     /// A writer open makes these checks itself. A read-only open does not,
     /// so a reader that needs the blob files calls this. On a fork, the call
@@ -2073,6 +2096,7 @@ impl Store {
     pub fn check_blob_dir(&self) -> Result<()> {
         let blobs = self.blobs();
         blobs.check_present(&**self.backend)?;
+        blobs.check_identity()?;
         blobs.check_owner(&**self.backend)
     }
 
