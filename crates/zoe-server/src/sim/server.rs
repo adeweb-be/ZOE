@@ -13,10 +13,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::net::{self, SimStream};
+use super::net::{self, LinkStream, SimStream};
 use super::world::{self, Owner, Shared, Task};
 use crate::admin::{self, Health};
+use crate::protocol::newcomer::Newcomer;
 use crate::protocol::{self, Connection, Stopping, Storages};
+use crate::replication::{self, Leader};
 use crate::runtime::{BoxFuture, Runtime};
 use crate::serve::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE};
 
@@ -28,6 +30,9 @@ pub(crate) struct SimRuntime {
     client: Option<usize>,
     /// The connection of the server that the actor serves.
     conn: Option<u64>,
+    /// The bytes that a catch-up of a standby holds, and those of one
+    /// write of a copy (`zoe_core::testing::with_catch_up`).
+    catch_up: Option<(usize, usize)>,
 }
 
 impl SimRuntime {
@@ -38,7 +43,32 @@ impl SimRuntime {
             owner: Owner::Client(client),
             client: Some(client),
             conn: None,
+            catch_up: None,
         }
+    }
+
+    /// Return the runtime of the process `generation`, for the connection
+    /// `conn` when it serves one.
+    pub(crate) fn server(
+        shared: &Arc<Shared>,
+        generation: u32,
+        client: Option<usize>,
+        conn: Option<u64>,
+    ) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            owner: Owner::Server(generation),
+            client,
+            conn,
+            catch_up: None,
+        }
+    }
+
+    /// Bound the catch-ups that start on a thread of the runtime: `held`
+    /// bytes wait at most, and a write of a copy takes `write` bytes.
+    pub(crate) fn catch_up(mut self, held: usize, write: usize) -> Self {
+        self.catch_up = Some((held, write));
+        self
     }
 
     fn spawn_task(&self, task: Task) {
@@ -60,6 +90,12 @@ impl Runtime for SimRuntime {
         let Owner::Server(generation) = self.owner else {
             unreachable!("only the server starts a blocking thread");
         };
+        let work: Box<dyn FnOnce() + Send> = match self.catch_up {
+            Some((held, write)) => {
+                Box::new(move || zoe_core::testing::with_catch_up(held, write, work))
+            }
+            None => work,
+        };
         world::spawn_thread(&self.shared, generation, self.client, self.conn, work);
     }
 
@@ -75,12 +111,16 @@ impl Runtime for SimRuntime {
 impl zoe_client::Runtime for SimRuntime {
     fn connect(
         &self,
-        _addr: SocketAddr,
+        addr: SocketAddr,
     ) -> zoe_client::runtime::BoxFuture<io::Result<Box<dyn zoe_client::runtime::Stream>>> {
         let shared = Arc::clone(&self.shared);
         let client = self.client.expect("a client connects");
         Box::pin(async move {
-            let stream = net::connect(&shared, client).await?;
+            let node = shared.lock().pair.at(addr);
+            let stream = match node {
+                Some(node) => net::connect_node(&shared, client, node).await?,
+                None => net::connect(&shared, client).await?,
+            };
             Ok(Box::new(stream) as Box<dyn zoe_client::runtime::Stream>)
         })
     }
@@ -105,12 +145,7 @@ pub(crate) fn accept(
     stream: SimStream,
     storages: Arc<Storages>,
 ) -> Task {
-    let runtime = SimRuntime {
-        shared: Arc::clone(shared),
-        owner: Owner::Server(generation),
-        client: Some(client),
-        conn: Some(conn),
-    };
+    let runtime = SimRuntime::server(shared, generation, Some(client), Some(conn));
     let connection = Connection {
         peer: format!("c{client}"),
         runtime: Arc::new(runtime),
@@ -152,12 +187,7 @@ pub(crate) fn accept_admin(
     stream: SimStream,
     health: Arc<Health>,
 ) -> Task {
-    let runtime = SimRuntime {
-        shared: Arc::clone(shared),
-        owner: Owner::Server(generation),
-        client: Some(client),
-        conn: Some(conn),
-    };
+    let runtime = SimRuntime::server(shared, generation, Some(client), Some(conn));
     // The admin port of the simulation has no bound of its connections.
     Box::pin(admin::connection(
         stream,
@@ -165,5 +195,30 @@ pub(crate) fn accept_admin(
         health,
         Arc::new(runtime),
         None,
+    ))
+}
+
+/// Return the task that serves the connection `conn` to the replication
+/// port of the server of `generation`, as the replication port of `zoe
+/// serve` starts it at the time `now`. The reader has a name and the end
+/// `stream` of the connection.
+pub(crate) fn accept_link(
+    shared: &Arc<Shared>,
+    conn: u64,
+    generation: u32,
+    now: Duration,
+    (peer, stream): (String, LinkStream),
+    leader: Arc<Leader>,
+) -> Task {
+    let runtime = SimRuntime::server(shared, generation, None, Some(conn));
+    let (_, never) = Stopping::new();
+    Box::pin(replication::serve(
+        stream,
+        peer,
+        false,
+        leader,
+        Newcomer::uncounted(now),
+        never,
+        Arc::new(runtime),
     ))
 }
