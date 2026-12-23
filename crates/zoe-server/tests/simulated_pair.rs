@@ -201,7 +201,11 @@ fn a_pair_with_an_election_comes_back_without_a_person() {
 fn check_the_traces(pair: fn(u64) -> Pair) {
     let mut traces = Vec::new();
     for seed in simulated::seeds(TWICE).into_iter().take(TWICE as usize) {
-        let (first, second) = (run(pair, seed), run(pair, seed));
+        let kept = || {
+            println!("ZOE_SIM_SEED={seed}");
+            pair(seed).keep_choices().run()
+        };
+        let (first, second) = (kept(), kept());
         let differ = first
             .trace
             .iter()
@@ -209,11 +213,19 @@ fn check_the_traces(pair: fn(u64) -> Pair) {
             .position(|(first, second)| first != second);
         if let Some(at) = differ {
             panic!(
-                "ZOE_SIM_SEED={seed}: the line {at} is {:?}, then {:?}",
-                first.trace[at], second.trace[at]
+                "ZOE_SIM_SEED={seed}: the line {at} is {:?}, then {:?}\n{}",
+                first.trace[at],
+                second.trace[at],
+                first.difference(&second)
             );
         }
-        assert_eq!(first.trace.len(), second.trace.len(), "ZOE_SIM_SEED={seed}");
+        let lengths = [first.trace.len(), second.trace.len()];
+        assert_eq!(
+            lengths[0],
+            lengths[1],
+            "ZOE_SIM_SEED={seed}\n{}",
+            first.difference(&second)
+        );
         assert_eq!(first.events, second.events, "ZOE_SIM_SEED={seed}");
         traces.push(first.trace);
     }
