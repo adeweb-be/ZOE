@@ -939,6 +939,49 @@ fn a_message_stays_until_the_consumer_that_needs_it_comes() {
     assert_eq!(read[0].payload, b"needed");
 }
 
+/// A leader that waits for its standby publishes a commit after the
+/// confirmation. A subscription before that takes a tid before the commit,
+/// and the standby already holds the commit.
+#[test]
+fn a_message_that_waits_for_its_confirmation_stays_for_a_later_consumer() {
+    let options = Options {
+        await_standby: true,
+        ..held_options()
+    };
+    let leader = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let standby = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &standby);
+    leader.outbox_subscribe("audit", "reader").unwrap();
+    let before = send(&leader, "audit", b"before");
+    link.drain(&leader, &standby);
+    leader.confirm(before);
+
+    let needed = send(&leader, "mail", b"needed");
+    leader
+        .outbox_acknowledge("audit", "reader", before)
+        .unwrap();
+    link.drain(&leader, &standby);
+    // A new copy gets the consumers with the state, and the commit after it.
+    let copy = open_standby(MemVfs::new());
+    let mut copies = Link::open(&leader, &copy);
+    copies.drain(&leader, &copy);
+    for store in [&standby, &copy] {
+        assert_eq!(store.last_transaction(), needed);
+        // Only the message of the other topic goes.
+        assert_eq!((sweep(store), messages(store)), (1, 1));
+    }
+
+    let position = leader.outbox_subscribe("mail", "sender").unwrap().position;
+    assert_eq!(position, before);
+    leader.confirm(needed);
+    for (store, link) in [(&standby, &mut link), (&copy, &mut copies)] {
+        link.drain(&leader, store);
+        assert_eq!((sweep(store), messages(store)), (0, 1));
+        let read = store.outbox_read("mail", "sender", None, 10).unwrap();
+        assert_eq!(read[0].payload, b"needed");
+    }
+}
+
 /// A subscription reads the last published tid, then writes its row. A commit
 /// that comes between the two gives the consumers to the standby only after
 /// that row.

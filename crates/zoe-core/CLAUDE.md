@@ -137,6 +137,16 @@ In `crates/zoe-core/src/`:
 - A write of these rows never folds the log, and waits at most for the slice of the fold that runs: a leader writes `solo` while the fold waits for its standby.
 - Only `Options::open_standby` opens a store with the row `standby` for writes. The refusal comes before the open creates `wal/`.
 
+### The wait for a standby
+
+- While a store waits for its standby, `Backend::confirmed` bounds the fold and the readers. The tables never hold a commit after it, so each batch goes into the log, a large one too. Else a failover leaves a commit in the tables of the old leader, and only a new copy removes it.
+- Readers use `Store::last_transaction`. The commit path, the stream of the standby and the order of the tids use `Store::last_committed`: a vote must see a commit that waits.
+- A read of `Backend` that no caller bounds with a tid goes through `Core::confirmed_view`, never through `Core::view`. `backend.rs` lists these reads.
+- Never wait for the fold or for room in the log with the sequencer held while the store waits for its standby. The write of the row `solo` needs the sequencer, and only that row ends the wait when the standby is gone.
+- `Store::go_alone` comes after the row `solo` is durable, and the row goes only after the standby holds each commit up to the tid of `Store::await_standby`.
+- A state of a stream is never older than what its reader holds (`Store::waits_to_fold`): it would take writes from the reader. A live stream also stays live until its commits are confirmed, because a standby confirms nothing between the live part and the end of the next state.
+- A close leaves the commits that wait in the log.
+
 ### The object count and the transaction index
 
 - In each snapshot, `object_count` is the number of oids with a record, deletions included. The oid count of a transaction row is the number of its records and of its index keys. Change them in one backend write. `put_record` and `remove_record` keep the index and `object_count`. Their caller writes the row.
@@ -333,6 +343,7 @@ In `crates/zoe-core/src/`:
 - A method of `Vfs` with a default: `impl Vfs for Arc<V>` forwards it. The compiler does not find a missing forward.
 - A new name in `blobs/tmp/`: `is_owned_name` and `temp_name`.
 - An op of the log: `format/wal.rs`, `LogWrite`, `check` and `write_commits` of `wal/fold.rs`, `rows_of`, `publish` and `remove_front` of `wal/table.rs`, the filter of `wal/scrub.rs`, `plan` of `commit/group.rs`.
+- The reads that `Backend::confirmed` bounds: the doc of the method and the users of `Core::confirmed_view`.
 - A method with a default: `Logged` and `ForkBackend` for `Backend`, `LogWrite` and `ForkWrite` for `WriteTxn`. The compiler does not find a missing one.
 
 ## Known limits

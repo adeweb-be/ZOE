@@ -68,6 +68,8 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_replication_streams` | gauge | `storage` | The open streams of the replication port (`--replication-listen`) for the storage: the backups and the standby that read it. |
+| `zoe_replication_in_sync` | gauge | `storage` | 1 while the standby holds each commit that a client saw, and each commit waits for its confirmation. 0 while the standby is away, copies or catches up, and while the server acknowledges alone (see [A leader and its standby](../guide/server.md#a-leader-and-its-standby)). Only the leader of a pair (`--peer`) gives a sample. |
+| `zoe_replication_confirm_seconds` | histogram | `storage` | The time from the write of a commit to the standby up to its confirmation: the network and the sync of the standby. A commit gets its reply after it. It counts nothing without a standby. |
 | `zoe_replication_role` | gauge | `storage` | 1 when the server leads the storage, 0 when the storage is a standby. A server without `--peer` leads. |
 | `zoe_replication_term` | gauge | `storage` | The last term of the storage, 0 before the first promotion. |
 | `zoe_replication_applied_tid` | gauge | `storage` | The last tid that the standby holds. This metric and the next five have a sample on a standby only. |

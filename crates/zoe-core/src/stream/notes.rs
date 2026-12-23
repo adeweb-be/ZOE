@@ -143,10 +143,18 @@ impl<T: Clone> Ring<T> {
     }
 }
 
+/// The reader of one stream.
+struct Woken {
+    number: u64,
+    wake: Wake,
+    /// True when a confirmation of a standby wakes the reader too.
+    confirmed: bool,
+}
+
 struct Kept {
     state: Ring<Note>,
     derived: Ring<Derived>,
-    readers: Vec<(u64, Wake)>,
+    readers: Vec<Woken>,
     next: u64,
 }
 
@@ -203,13 +211,25 @@ impl Notes {
     /// Wake the reader of each stream. The caller holds no lock of the
     /// store that a reader takes.
     pub(crate) fn wake(&self) {
+        self.wake_each(|_| true);
+    }
+
+    /// Wake the readers that wait for a confirmation of the standby, after
+    /// the store took it (`Reader::wait_confirmed`).
+    pub(crate) fn confirmed(&self) {
+        self.wake_each(|reader| reader.confirmed);
+    }
+
+    /// Wake each reader that `which` takes.
+    fn wake_each(&self, which: impl Fn(&Woken) -> bool) {
         if !self.read() {
             return;
         }
         let readers: Vec<Wake> = crate::lock(&self.kept)
             .readers
             .iter()
-            .map(|(_, wake)| Arc::clone(wake))
+            .filter(|reader| which(reader))
+            .map(|reader| Arc::clone(&reader.wake))
             .collect();
         for wake in readers {
             wake();
@@ -233,7 +253,11 @@ impl Reader {
         let mut kept = crate::lock(&notes.kept);
         let number = kept.next;
         kept.next += 1;
-        kept.readers.push((number, wake));
+        kept.readers.push(Woken {
+            number,
+            wake,
+            confirmed: false,
+        });
         let (state, derived) = (kept.state.end(), kept.derived.end());
         notes.streams.fetch_add(1, Ordering::SeqCst);
         drop(kept);
@@ -242,6 +266,16 @@ impl Reader {
             number,
             state,
             derived,
+        }
+    }
+
+    /// Choose if a confirmation of the standby wakes the reader. The caller
+    /// reads the confirmed tid after this call, so it misses none.
+    pub(super) fn wait_confirmed(&self, waits: bool) {
+        let mut kept = crate::lock(&self.notes.kept);
+        let own = kept.readers.iter_mut();
+        for reader in own.filter(|reader| reader.number == self.number) {
+            reader.confirmed = waits;
         }
     }
 
@@ -263,7 +297,7 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         let mut kept = crate::lock(&self.notes.kept);
-        kept.readers.retain(|(number, _)| *number != self.number);
+        kept.readers.retain(|reader| reader.number != self.number);
         if self.notes.streams.fetch_sub(1, Ordering::SeqCst) == 1 {
             kept.state.clear();
             kept.derived.clear();

@@ -69,8 +69,12 @@ const QUEUE: usize = 16 << 20;
 /// long.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 
-/// The longest pause between two tries.
-const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+/// The longest pause between two tries. A leader waits
+/// `DEFAULT_REPLICATION_TIMEOUT` for its standby before it goes alone. So
+/// after a restart of either server, the standby is back before that.
+const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+const _: () =
+    assert!(2 * LONGEST_PAUSE.as_secs() < crate::serve::DEFAULT_REPLICATION_TIMEOUT.as_secs());
 
 /// The pause before a pack that an index held back, or that failed, runs
 /// again.

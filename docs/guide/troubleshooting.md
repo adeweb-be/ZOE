@@ -260,13 +260,17 @@ WARN zoe_server::serve::failures: accept failed: Too many open files (os error 2
 
 A file that does not parse, an unknown key, a value of the wrong type and a `[storages.NAME]` table without `path` exit with 2, before the server creates anything. The message names the file and the key, such as `the configuration file zoe.toml: no-such-key is not a key of the file`. [The configuration file of zoe serve](../reference/config-file.md#errors) lists the errors.
 
+### `the server acknowledges the commits alone`
+
+A server with `--peer` waited `--replication-timeout` for its standby. The line gives the reason. The clients work, but a loss of this server loses the commits from then on. Bring the standby back: the server then waits for it again by itself (see [A leader and its standby](server.md#a-leader-and-its-standby)).
+
 ### `/readyz` answers not ready
 
 `/readyz` answers 503:
 
 | Body | Cause | Fix |
 | --- | --- | --- |
-| `starting` | the stores still open. An open after a crash repairs the database file and takes longer. | Wait. Give the startup probe time. |
+| `starting` | the stores still open. An open after a crash repairs the database file and takes longer. With `--peer`, the server also waits for its standby, `--replication-timeout` at most. | Wait. Give the startup probe time. |
 | `stopping` | the server got SIGTERM or SIGINT | Nothing: the readiness probe keeps the clients away during the stop. |
 | `NAME: draining` | a `zoe admin drain` of the storage runs | Wait for its report. |
 | `NAME: drained` | the storage is in maintenance mode | Resume it: `zoe admin resume --admin HOST:PORT --storage-name NAME` (see [Maintenance mode](server.md#maintenance-mode)). |

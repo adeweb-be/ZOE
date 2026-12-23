@@ -214,6 +214,22 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_PEER_TLS_CA", value_name = "FILE", requires = "peer")]
     peer_tls_ca: Option<PathBuf>,
 
+    /// The longest time that the leader of a pair waits for its standby, in
+    /// whole seconds, such as 5, 5s or 1m, 1 or more. The leader publishes a
+    /// commit only after the standby confirmed it. When the standby confirms
+    /// nothing for this time, or no standby is connected for this time, the
+    /// leader writes so into its stores, logs an ERROR line and acknowledges
+    /// the commits alone, until the standby caught up. The ZEO port accepts
+    /// its first client after this time at the latest. Used with --peer.
+    #[arg(
+        long,
+        env = "ZOE_REPLICATION_TIMEOUT",
+        value_name = "SECONDS",
+        default_value = defaults::REPLICATION_TIMEOUT,
+        value_parser = some_seconds
+    )]
+    replication_timeout: Duration,
+
     /// The principal of each session of the MCP listener: the tokens of
     /// allowedRolesAndUsers of one user of the sites, separated by commas,
     /// such as Anonymous or user:ID,Member,Authenticated. Each token is 1
@@ -1468,6 +1484,15 @@ pub(super) fn configure(
     Ok(cli)
 }
 
+/// Parse a time in whole seconds, 1 or more.
+fn some_seconds(value: &str) -> Result<Duration, String> {
+    let time = whole_seconds(value)?;
+    if time.is_zero() {
+        return Err("the time is 1 second or more".to_owned());
+    }
+    Ok(time)
+}
+
 /// Parse the address of a peer: a host and a port.
 fn peer(value: &str) -> Result<String, String> {
     let port = value
@@ -1676,7 +1701,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         options = options.replication_listen(addr);
     }
     if let Some(address) = &args.peer {
-        options = options.peer(address);
+        options = options
+            .peer(address)
+            .replication_timeout(args.replication_timeout);
         if let Some(tls) = args.peer_tls() {
             options = options.peer_tls(tls);
         }
@@ -1847,6 +1874,17 @@ mod tests {
         assert!(with(&["--peer-tls-ca", "ca.pem"]).is_err());
         let args = with(&["--peer", "other:1", "--peer-tls-ca", "ca.pem"]).unwrap();
         assert!(args.peer_tls().is_some());
+    }
+
+    #[test]
+    fn the_replication_timeout_is_5_seconds_by_default_and_at_least_1() {
+        let default = serve(&[]).unwrap().replication_timeout;
+        assert_eq!(default, Duration::from_secs(5));
+        let args = serve(&["--replication-timeout", "1m"]).unwrap();
+        assert_eq!(args.replication_timeout, Duration::from_secs(60));
+        for bad in ["0", "1.5"] {
+            assert!(serve(&["--replication-timeout", bad]).is_err(), "{bad}");
+        }
     }
 
     #[cfg(feature = "serve")]

@@ -55,7 +55,7 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 The store and the server:
 
 - a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
-- a failover: a server can follow another one as [a standby](server.md#a-standby), but the leader does not wait for it, no command promotes it, and it serves no reads and no backup;
+- a failover: a server can follow another one as [a standby](server.md#a-standby), but no command promotes it, and it serves no reads and no backup;
 - a second replica, a Helm chart, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;

@@ -953,9 +953,16 @@ impl Calls {
         } else if let Some(places) = places {
             // The first poll takes a free place, or a turn behind the calls
             // that wait. So the places go in the order of arrival.
-            let mut place = Box::pin(places.wait());
-            let first = poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await;
             let packs = lane == method::Lane::Pack;
+            let steady = packs.then(|| session.steady()).flatten();
+            let place = places.wait();
+            let mut place = Box::pin(async move {
+                if let Some(steady) = steady {
+                    steady.await;
+                }
+                place.await
+            });
+            let first = poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await;
             let stopping = self.stopping.clone();
             let work = move |place: Option<Place>| {
                 let _mark = mark;

@@ -18,7 +18,7 @@ use super::world::{self, Owner, Shared, Task};
 use crate::admin::{self, Health};
 use crate::protocol::newcomer::Newcomer;
 use crate::protocol::{self, Connection, Stopping, Storages};
-use crate::replication::{self, Leader};
+use crate::replication::{self, Leader, Security};
 use crate::runtime::{BoxFuture, Runtime};
 use crate::serve::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE};
 
@@ -215,7 +215,7 @@ pub(crate) fn accept_link(
     Box::pin(replication::serve(
         stream,
         peer,
-        false,
+        Security::Plain,
         leader,
         Newcomer::uncounted(now),
         never,

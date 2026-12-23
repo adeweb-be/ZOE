@@ -16,7 +16,7 @@ use super::failures::AcceptFailures;
 use super::listener::{Tasks, spawn_counted};
 use crate::protocol::Stopping;
 use crate::protocol::newcomer::{self, Newcomer, Newcomers};
-use crate::replication::{self, Leader};
+use crate::replication::{self, Leader, Security};
 use crate::runtime::{Runtime, Tokio};
 use crate::tls::Tls;
 
@@ -83,7 +83,7 @@ async fn serve(
         replication::serve(
             stream,
             peer,
-            false,
+            Security::Plain,
             leader,
             newcomer,
             stopping,
@@ -102,13 +102,13 @@ async fn serve(
         }
     };
     match handshake {
-        // Each reader of the port only reads, so a read-only client
-        // certificate gives the same stream.
-        Ok((stream, _)) => {
+        // A read-only client certificate is enough for a backup, but not
+        // for a standby.
+        Ok((stream, read_only)) => {
             replication::serve(
                 stream,
                 peer,
-                true,
+                Security::Tls { read_only },
                 leader,
                 newcomer,
                 stopping,
