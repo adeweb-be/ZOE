@@ -27,6 +27,10 @@
 //! standby, an empty server, or an old leader of a lower term. So of two
 //! servers that ask each other, at most one leads.
 //!
+//! The table needs a state of the peer that is still true. So the caller
+//! waits while the peer changes its role, and asks a second time before it
+//! leads (`role`).
+//!
 //! **The election.** `Wait` is the one step that the stores cannot decide. On
 //! a host, a person decides it with `zoe admin promote`, or the peer does
 //! when it answers. On Kubernetes, the Lease decides it in the place of the

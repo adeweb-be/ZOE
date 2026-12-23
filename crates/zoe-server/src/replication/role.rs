@@ -14,6 +14,15 @@
 //! `ask_and_decide` is the one place where a server without a promotion takes
 //! the lead.
 //!
+//! **Two servers never take the lead at the same time.** The answer of a
+//! peer can be old when it comes: a person can promote the peer meanwhile.
+//! So each server first says at its own port that it takes the lead
+//! (`Doing::Takes`), then asks its peer, and leads only after that. This
+//! holds for a start and for a promotion. Of two servers that do so at the
+//! same time, the one that asks last sees the other, and goes back. Both can
+//! go back. Then a server that starts asks again after `ASK`, and a person
+//! runs the command again.
+//!
 //! **A promotion** (`zoe admin promote`) is the one way from `follow` and
 //! `wait` to `lead` that no table gives. It keeps the open stores of the
 //! standby, with their catalog mirrors and their indexes. Each store takes
@@ -50,7 +59,7 @@ use zoe_core::{Identity, Standby as Row, Standing, Store, Tid};
 use super::leader::Leader;
 use super::leading::{Kept, Leading, Solo, Word};
 use super::message::{Follows, Hello, Welcome};
-use super::port::{Doing, LEADS, Port, STANDBY, STOPPING, WAITING, standing};
+use super::port::{Doing, LEADS, OPENS, Port, STANDBY, STOPPING, WAITING, standing};
 use super::reader::{self, Reader};
 use super::standby::{Dial, Opened, Opens, Seat, Shown, Stage, Standby, Stores, close, hello, led};
 use super::start::{Held, Start, Storage, promotion_term, start};
@@ -162,6 +171,14 @@ struct Answer {
     identity: Option<Identity>,
     held: Held,
     last: Tid,
+}
+
+impl Answer {
+    /// Tell if the peer changes its role or a store now. Its state then says
+    /// nothing of what it does next.
+    fn changes(&self) -> bool {
+        self.role == STOPPING || self.role == OPENS
+    }
 }
 
 /// The settings of a role.
@@ -386,6 +403,44 @@ impl Role {
         answers
     }
 
+    /// Ask the peer, and return the step of `start::start` for the closed
+    /// stores `own`. The text says why the peer gave no answer.
+    async fn ask_step(&self, own: &[Option<Standing>]) -> (Start, Option<String>) {
+        let answers = self.ask(own).await;
+        // The peer is there. So also a server that never had a peer waits.
+        if answers.iter().flatten().any(Answer::changes) {
+            return (Start::Wait("the peer changes its role"), None);
+        }
+        let silent = answers
+            .iter()
+            .find_map(|answer| answer.as_ref().err().cloned());
+        let peers = answers.into_iter().zip(self.port.heard());
+        let peers: Vec<_> = peers
+            .map(|(answer, heard)| answer.map(|answer| answer.held).ok().or(heard))
+            .collect();
+        (self.step(own, &peers), silent)
+    }
+
+    /// Return the step of the server with the closed stores `own`. When it
+    /// is to lead, the port says so before the last question to the peer.
+    async fn decide(&self, own: &[Option<Standing>]) -> (Start, Option<String>) {
+        // The peer changes nothing for a server that follows.
+        let step = self.step(own, &vec![None; own.len()]);
+        if matches!(step, Start::Follow | Start::Copy) {
+            return (step, None);
+        }
+        let (step, silent) = self.ask_step(own).await;
+        if !matches!(step, Start::Lead { .. }) {
+            return (step, silent);
+        }
+        self.port.does(Doing::Takes);
+        let (step, silent) = self.ask_step(own).await;
+        if !matches!(step, Start::Lead { .. }) {
+            self.port.does(Doing::Waits);
+        }
+        (step, silent)
+    }
+
     /// Read the closed stores, ask the peer, and do the step of
     /// `start::start`.
     async fn ask_and_decide(&mut self) -> Next {
@@ -406,24 +461,11 @@ impl Role {
         let mut stopping = self.stopping.clone();
         let started = self.runtime.now();
         loop {
-            // The peer changes nothing for a server that follows.
-            let mut step = self.step(&own, &vec![None; own.len()]);
-            let mut silent = None;
-            if !matches!(step, Start::Follow | Start::Copy) {
-                let answers = tokio::select! {
-                    biased;
-                    () = stopping.wait() => return Next::End(Vec::new()),
-                    answers = self.ask(&own) => answers,
-                };
-                silent = answers
-                    .iter()
-                    .find_map(|answer| answer.as_ref().err().cloned());
-                let peers = answers.into_iter().zip(self.port.heard());
-                let peers: Vec<_> = peers
-                    .map(|(answer, heard)| answer.map(|answer| answer.held).ok().or(heard))
-                    .collect();
-                step = self.step(&own, &peers);
-            }
+            let (step, silent) = tokio::select! {
+                biased;
+                () = stopping.wait() => return Next::End(Vec::new()),
+                decided = self.decide(&own) => decided,
+            };
             match step {
                 Start::Lead { term } => return self.open_leader(&own, term).await,
                 Start::Follow | Start::Return | Start::Copy => return self.follow(own).await,
@@ -446,6 +488,7 @@ impl Role {
                 () = self.port.news() => continue,
                 () = self.runtime.sleep(ASK) => continue,
             };
+            self.port.does(Doing::Takes);
             match self.can_lead(&order, &own, &[]).await {
                 Ok(term) => {
                     if let Err(reason) = self.unchanged(&own).await {
@@ -456,6 +499,7 @@ impl Role {
                     return self.promote(order, term, opened).await;
                 }
                 Err(refused) => {
+                    self.port.does(Doing::Waits);
                     let _ = order.reply.send(Err(refused));
                 }
             }
@@ -626,6 +670,7 @@ impl Role {
                 () = stopping.wait() => return None,
                 Some(order) = self.orders.recv() => order,
             };
+            self.port.does(Doing::Takes);
             let term = tokio::select! {
                 biased;
                 () = stopping.wait() => return None,
@@ -634,6 +679,7 @@ impl Role {
             match term {
                 Ok(term) => return Some((order, term)),
                 Err(refused) => {
+                    self.port.does(Doing::Follows);
                     let _ = order.reply.send(Err(refused));
                 }
             }
@@ -698,7 +744,8 @@ impl Role {
 
     /// Return the term in which a server can lead for `order` with the
     /// stores `own`, when its leader does not give the lead away. `seats` are
-    /// those of a server that follows.
+    /// those of a server that follows. The port says already that the server
+    /// takes the lead.
     async fn can_lead(
         &self,
         order: &Order,
@@ -758,8 +805,9 @@ impl Role {
         seat: Option<&Arc<Seat>>,
     ) -> Result<(), Refused> {
         let peer = &self.settings.peer;
-        if answer.role == STOPPING {
-            let text = format!("the peer {peer} changes its role: run the command again");
+        if answer.changes() {
+            let text =
+                format!("the peer {peer} answers, and changes its role now: run the command again");
             return refused("leader_answers", text);
         }
         if answer.role == LEADS {
@@ -831,11 +879,10 @@ impl Role {
     }
 
     /// Start the term `term` in each store, then lead. `opened` holds the
-    /// open ones. A crash in the middle leaves the term in some of them. The
-    /// next promotion then starts a higher one in all.
+    /// open ones. The port still says that the server takes the lead. A
+    /// crash in the middle leaves the term in some of the stores. The next
+    /// promotion then starts a higher one in all.
     async fn promote(&mut self, order: Order, term: u64, opened: Vec<Option<Opened>>) -> Next {
-        // A peer that asks now must not lead.
-        self.port.does(Doing::Stops);
         let names = self.settings.names.clone();
         let runtime = Arc::clone(&self.runtime);
         let done = match self.open_all(opened, Opens::Kept).await {
@@ -1158,7 +1205,7 @@ fn answer(welcome: Welcome) -> Result<Answer, String> {
     let Follows::Refused(refusal) = welcome.follows else {
         return Err("the server gives a stream to a server that only asks".to_owned());
     };
-    if ![LEADS, STANDBY, WAITING, STOPPING].contains(&refusal.code.as_str()) {
+    if ![LEADS, STANDBY, WAITING, STOPPING, OPENS].contains(&refusal.code.as_str()) {
         return Err(refusal.text);
     }
     Ok(Answer {
@@ -1171,4 +1218,336 @@ fn answer(welcome: Welcome) -> Result<Answer, String> {
         },
         last: welcome.last,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use tokio::task::JoinHandle;
+    use zoe_client::runtime::Stream;
+    use zoe_core::testing::{commit, new_oid};
+    use zoe_core::vfs::MemVfs;
+    use zoe_core::{Options, SystemClock, Term};
+
+    use super::super::leader::{Security, serve};
+    use super::*;
+    use crate::protocol::Queues;
+    use crate::protocol::newcomer::Newcomers;
+    use crate::protocol::testing::Clock;
+    use crate::runtime::BoxFuture;
+
+    /// The step of the clock while a silent peer changes nothing.
+    const STEP: Duration = Duration::from_millis(100);
+
+    /// The step of the clock of the other waits. It is about the real time,
+    /// so that no slow thread makes a peer silent.
+    const REAL: Duration = Duration::from_millis(10);
+
+    /// A server with one store in memory, and with no client.
+    struct Memory(MemVfs);
+
+    impl Memory {
+        fn options() -> Options {
+            Options {
+                await_standby: true,
+                open_standby: true,
+                ..Options::default()
+            }
+        }
+    }
+
+    impl Stores for Memory {
+        fn standing(&self, _: usize) -> Result<Option<Standing>, String> {
+            let standing = Store::standing_in(self.0.clone(), &Self::options());
+            standing.map(Some).map_err(|error| error.to_string())
+        }
+
+        fn cut(&self, _: usize, _: Tid, _: &[Term]) -> Result<(), String> {
+            Err("no cut".to_owned())
+        }
+
+        fn open(&self, _: usize, _: Opens) -> Result<Opened, String> {
+            let store = Store::open_full(self.0.clone(), SystemClock, Self::options());
+            let store = Arc::new(store.map_err(|error| error.to_string())?);
+            let storage = NamedStorage::new("1", Path::new("store"), store, Queues::DEFAULT);
+            Ok(Opened::new(storage, None))
+        }
+
+        fn shows(&self, _: usize, _: Shown) {}
+    }
+
+    impl Host for Memory {
+        fn serve(
+            &self,
+            _: &[Arc<NamedStorage>],
+            _: watch::Receiver<bool>,
+        ) -> Result<Box<dyn Serving>, String> {
+            Ok(Box::new(NoClients))
+        }
+    }
+
+    struct NoClients;
+
+    impl Serving for NoClients {
+        fn stop(self: Box<Self>) {}
+    }
+
+    /// The code that a reader of `port` gets now.
+    fn code(port: &Port) -> &'static str {
+        port.doing().refuses().0
+    }
+
+    /// Return a copy of the store in `vfs` after `change`.
+    fn changed(vfs: &MemVfs, change: impl FnOnce(&Store)) -> MemVfs {
+        let copy = vfs.durable_copy();
+        let store = Store::open_full(copy.clone(), SystemClock, Options::default()).unwrap();
+        change(&store);
+        drop(store);
+        copy
+    }
+
+    /// Return a store with one transaction that never had a peer.
+    fn single() -> MemVfs {
+        changed(&MemVfs::new(), |store| {
+            commit(store, new_oid(store), Tid::ZERO, b"data");
+        })
+    }
+
+    /// Return the stores of the leader of the term 1 and of its standby.
+    fn pair() -> (MemVfs, MemVfs) {
+        let leader = changed(&single(), |store| {
+            store.promote(1).unwrap();
+        });
+        let standby = changed(&leader, |store| {
+            let (identity, terms) = (store.identity(), store.terms());
+            store.set_standby(Row::Complete, identity, &terms).unwrap();
+        });
+        (leader, standby)
+    }
+
+    fn port() -> Arc<Port> {
+        Port::new(["1".to_owned()])
+    }
+
+    /// Return the port of a peer that the test plays. It has the store in
+    /// `vfs`.
+    fn played(vfs: MemVfs, doing: Doing) -> Arc<Port> {
+        let port = port();
+        port.closed(0, Memory(vfs).standing(0).unwrap());
+        port.does(doing);
+        port
+    }
+
+    /// A server whose role runs.
+    struct Server {
+        clock: Clock,
+        port: Arc<Port>,
+        promotions: Promotions,
+        decided: watch::Receiver<Option<Result<Decided, String>>>,
+        /// What the port of the server said at each connection to the peer.
+        said: Arc<Mutex<Vec<&'static str>>>,
+        stop: watch::Sender<bool>,
+        task: JoinHandle<Vec<Arc<NamedStorage>>>,
+    }
+
+    impl Server {
+        /// Start the server with the store in `vfs`. `before` runs before
+        /// each connection to `peer`, with what the port of the server says.
+        fn start(
+            clock: &Clock,
+            vfs: MemVfs,
+            port: Arc<Port>,
+            peer: Arc<Port>,
+            before: impl Fn(&str) + Send + Sync + 'static,
+        ) -> Self {
+            let said = Arc::new(Mutex::new(Vec::new()));
+            let dial = {
+                let (clock, port, said) = (clock.clone(), Arc::clone(&port), Arc::clone(&said));
+                move || {
+                    let says = code(&port);
+                    said.lock().unwrap().push(says);
+                    before(says);
+                    let (near, far) = tokio::io::duplex(1 << 16);
+                    let (_, stopping) = Stopping::new();
+                    let newcomers = Arc::new(Newcomers::default());
+                    tokio::spawn(serve(
+                        far,
+                        "the server".to_owned(),
+                        Security::Plain,
+                        Arc::clone(&peer),
+                        newcomers.accept(clock.now(), stopping.clone()),
+                        stopping,
+                        Arc::new(clock.clone()),
+                    ));
+                    let near: Box<dyn Stream> = Box::new(near);
+                    let connected: BoxFuture<_> = Box::pin(async { Ok(near) });
+                    connected
+                }
+            };
+            let settings = Settings {
+                names: vec!["1".to_owned()],
+                peer: "the peer".to_owned(),
+                timeout: Duration::from_secs(5),
+                drain: Duration::from_secs(5),
+            };
+            let (stop, stopping) = Stopping::new();
+            let (role, promotions) = Role::new(
+                settings,
+                Arc::new(dial),
+                Arc::new(Memory(vfs)),
+                Arc::clone(&port),
+                Arc::new(clock.clone()),
+                stopping,
+            );
+            Self {
+                clock: clock.clone(),
+                port,
+                promotions,
+                decided: role.decided(),
+                said,
+                stop,
+                task: tokio::spawn(role.run()),
+            }
+        }
+
+        /// Return the first decision of the server.
+        async fn decided(&mut self) -> Decided {
+            let decided = self.decided.wait_for(Option::is_some);
+            let decided = self.clock.pass(STEP, decided).await.unwrap();
+            decided.clone().unwrap().unwrap()
+        }
+
+        /// Wait until the port of the server says `wanted`.
+        async fn until(&self, wanted: &str) {
+            let says = async {
+                while code(&self.port) != wanted {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            self.clock.pass(REAL, says).await;
+        }
+
+        /// Promote the server. The person says that the leader is stopped.
+        async fn promote(&self) -> Result<Promoted, Refused> {
+            self.clock.pass(REAL, self.promotions.promote(true)).await
+        }
+
+        async fn stop(self) {
+            self.stop.send(true).unwrap();
+            self.clock.pass(STEP, self.task).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_waits_while_its_peer_takes_the_lead() {
+        // The state of the peer alone would make the server lead.
+        let (leader, standby) = pair();
+        let peer = played(standby, Doing::Takes);
+        let clock = Clock::new();
+        let mut server = Server::start(&clock, leader, port(), Arc::clone(&peer), |_| {});
+        assert_eq!(server.decided().await, Decided::Waits);
+        assert_eq!(code(&server.port), WAITING);
+        // The promotion of the peer failed.
+        peer.does(Doing::Follows);
+        server.until(LEADS).await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_asks_again_after_it_said_that_it_takes_the_lead() {
+        let (leader, standby) = pair();
+        let peer = played(standby, Doing::Follows);
+        let clock = Clock::new();
+        let once = AtomicBool::new(false);
+        let before = {
+            let peer = Arc::clone(&peer);
+            move |says: &str| {
+                // The first answer makes the server lead. A person promotes
+                // the peer after it.
+                if says == STOPPING && !once.swap(true, SeqCst) {
+                    peer.does(Doing::Takes);
+                }
+            }
+        };
+        let mut server = Server::start(&clock, leader, port(), Arc::clone(&peer), before);
+        assert_eq!(server.decided().await, Decided::Waits);
+        assert!(server.said.lock().unwrap().contains(&STOPPING));
+        assert_eq!(code(&server.port), WAITING);
+        peer.does(Doing::Follows);
+        server.until(LEADS).await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn two_servers_that_ask_each_other_come_to_a_decision() {
+        // The second server has the store of before the first term.
+        let old = single();
+        let leader = changed(&old, |store| {
+            store.promote(1).unwrap();
+        });
+        let (clock, ports) = (Clock::new(), [port(), port()]);
+        let [one, two] = &ports;
+        let mut first = Server::start(&clock, leader, Arc::clone(one), Arc::clone(two), |_| {});
+        let mut second = Server::start(&clock, old, Arc::clone(two), Arc::clone(one), |_| {});
+        first.until(LEADS).await;
+        second.until(STANDBY).await;
+        assert_ne!(first.decided().await, Decided::Follows);
+        assert_ne!(second.decided().await, Decided::Leads);
+        second.stop().await;
+        first.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_promotion_says_so_before_it_asks_the_peer() {
+        let (_, standby) = pair();
+        let peer = played(standby.durable_copy(), Doing::Takes);
+        let clock = Clock::new();
+        let mut server = Server::start(&clock, standby, port(), Arc::clone(&peer), |_| {});
+        assert_eq!(server.decided().await, Decided::Follows);
+        server.said.lock().unwrap().clear();
+        assert_eq!(server.promote().await.unwrap_err().code, "leader_answers");
+        assert!(server.said.lock().unwrap().contains(&STOPPING));
+        assert_eq!(code(&server.port), STANDBY, "the server follows again");
+        // The peer went back too.
+        peer.does(Doing::Follows);
+        assert_eq!(server.promote().await.unwrap().term, 2);
+        assert_eq!(code(&server.port), LEADS);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn of_two_promotions_at_the_same_time_at_most_one_wins() {
+        let (_, standby) = pair();
+        let (clock, ports) = (Clock::new(), [port(), port()]);
+        let [one, two] = &ports;
+        let copy = standby.durable_copy();
+        let mut first = Server::start(&clock, standby, Arc::clone(one), Arc::clone(two), |_| {});
+        let mut second = Server::start(&clock, copy, Arc::clone(two), Arc::clone(one), |_| {});
+        assert_eq!(first.decided().await, Decided::Follows);
+        assert_eq!(second.decided().await, Decided::Follows);
+        for _ in 0..10 {
+            let both = async {
+                tokio::join!(
+                    first.promotions.promote(true),
+                    second.promotions.promote(true)
+                )
+            };
+            let (one, two) = clock.pass(REAL, both).await;
+            assert!(one.is_err() || two.is_err(), "both servers lead");
+            if one.is_ok() || two.is_ok() {
+                break;
+            }
+        }
+        let leads = [&first, &second].map(|server| code(&server.port) == LEADS);
+        assert_ne!(leads, [true, true]);
+        if leads == [false, false] {
+            // One person alone gets the lead.
+            assert_eq!(first.promote().await.unwrap().term, 2);
+        }
+        second.stop().await;
+        first.stop().await;
+    }
 }

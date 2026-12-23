@@ -411,12 +411,12 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `term` | the reader says `standby`, and has a higher term: this server was replaced, and stops to lead |
 | `standby` | the server follows its peer |
 | `waiting` | the server asks its peer, or waits for a promotion |
-| `stopping` | the server gives the lead away, or stops |
+| `stopping` | the server changes its role: it takes the lead, gives it away, or stops |
 | `leads` | the server leads, and the reader only asked (`asks`) |
 
 A reader ignores a key of `hello` and of `welcome` that it does not know. The keys `asks`, `standby` of `welcome` and `solo` are optional.
 
-A server that does not lead holds the `hello` of a standby for 5 seconds at most while it waits for its own role: the `hello` can be the answer that it waits for. A `hello` with a higher term for the same store tells a leader that it was replaced.
+A server that does not lead holds the `hello` of a standby for 5 seconds at most while it waits for its own role: the `hello` can be the answer that it waits for. A question (`asks`) of the same peer drops that answer, because a server asks before it takes the lead. A `hello` with a higher term for the same store tells a leader that it was replaced.
 
 ### The items
 

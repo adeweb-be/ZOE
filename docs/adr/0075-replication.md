@@ -243,6 +243,8 @@ Open point 1 stays as decided for each store with the row `terms`: without an an
 
 **What counts as an answer.** A server asks its peer with a `hello` that wants no stream. A `hello` of a standby at its own port counts as an answer too: the network can be open in one direction only. A server says that it waits only after it looked for its peer for 3 seconds, because a standby that lost its leader connects again within that time.
 
+**The second question.** An answer can be old when it comes, because a person can promote the peer at the same moment. So a server that is about to lead, by the table or by a promotion, first says at its own replication port that it takes the lead, with the refusal `stopping`, and asks its peer after that. It leads only when this last answer still allows it. An answer `stopping` or `busy` never does: a server that starts waits, also without the row `terms`, and a promotion is refused. Of two servers that take the lead at the same moment, at least one goes back. A `hello` of a standby counts only when no question of the peer came after it, or in the 3 seconds before it.
+
 **The ports.** A server with a peer takes the addresses of its ZEO port and of its MCP listener at its start, and refuses each connection there until it leads. So an address that another program holds fails the start, and never a promotion.
 
 **The return of an old leader** (section 5): a server whose store is a whole standby and ends after E takes a new copy only when a pack of the new leader explains it. Else it stops and changes nothing, because its store can hold confirmed commits that the new leader does not have.
