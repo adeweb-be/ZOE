@@ -295,14 +295,43 @@ enum Db {
     ReadWrite(Arc<Database>),
     /// The database file is open read-only. Every write fails.
     ReadOnly(Arc<ReadOnlyDatabase>),
+    /// One snapshot of the database. Every write fails.
+    Frozen(Arc<ReadTransaction>),
+}
+
+/// The read transaction of one read: a new one, or a share of the one
+/// snapshot of a frozen database.
+enum Reading {
+    New(ReadTransaction),
+    Frozen(Arc<ReadTransaction>),
+}
+
+impl std::ops::Deref for Reading {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        match self {
+            Self::New(txn) => txn,
+            Self::Frozen(txn) => txn,
+        }
+    }
 }
 
 impl Db {
-    fn begin_read(&self) -> std::result::Result<ReadTransaction, redb::TransactionError> {
+    fn begin_read(&self) -> std::result::Result<Reading, redb::TransactionError> {
         match self {
-            Db::ReadWrite(db) => db.begin_read(),
-            Db::ReadOnly(db) => db.begin_read(),
+            Db::ReadWrite(db) => db.begin_read().map(Reading::New),
+            Db::ReadOnly(db) => db.begin_read().map(Reading::New),
+            Db::Frozen(txn) => Ok(Reading::Frozen(Arc::clone(txn))),
         }
+    }
+
+    /// Return the database as it is now, in one snapshot.
+    fn frozen(&self) -> std::result::Result<Self, redb::TransactionError> {
+        Ok(Self::Frozen(match self.begin_read()? {
+            Reading::New(txn) => Arc::new(txn),
+            Reading::Frozen(txn) => txn,
+        }))
     }
 }
 
@@ -664,6 +693,32 @@ impl RedbBackend {
             frames,
         };
         Ok(backend)
+    }
+
+    /// Return a backend over one snapshot of the tables, as
+    /// `Backend::frozen` tells. The write of a commit writes its last tid,
+    /// so the last tid of the snapshot is the last commit that it holds.
+    pub(crate) fn frozen(&self) -> Result<Box<dyn crate::backend::Backend>> {
+        let db = self.db.frozen().map_err(backend)?;
+        let last_tid = {
+            let txn = db.begin_read().map_err(backend)?;
+            let meta = txn.open_table(META).map_err(backend)?;
+            let value = meta.get(META_LAST_TID).map_err(backend)?;
+            value
+                .and_then(|value| format::decode_u64(value.value()))
+                .ok_or_else(|| ZoeError::Format("no last tid".to_owned()))?
+        };
+        Ok(Box::new(Self {
+            db,
+            last_tid: AtomicU64::new(last_tid),
+            object_count: AtomicU64::new(self.object_count.load(Ordering::Acquire)),
+            unsynced: AtomicBool::new(false),
+            before_sync: OnceLock::new(),
+            compression: self.compression,
+            rows: rows::Number::default(),
+            fork: self.fork.clone(),
+            frames: self.frames.clone(),
+        }))
     }
 
     /// Tell if the tables hold a deferred commit that no sync covered yet.

@@ -1,0 +1,434 @@
+//! The tests of the stream. A model of a reader applies each part. A
+//! reader that followed the store must hold what a new copy holds.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use super::*;
+use crate::vectors::Passage;
+use crate::vfs::MemVfs;
+use crate::{Subscribed, VectorEncoding};
+
+/// The bytes of one step. A test with small transactions gets several of
+/// them in a step.
+const STEP: usize = 1 << 12;
+
+/// A pickle that sends its batch into the tables, not into the log.
+const LARGE: usize = 80 << 10;
+
+/// The record of an empty root object. A pack decodes it.
+const ROOT: &[u8] = b"\x80\x03cm\nC\nq\x00.\x80\x03}.";
+
+/// What a reader of a stream holds.
+#[derive(Debug, Default, PartialEq)]
+struct Model {
+    commits: BTreeMap<Tid, Vec<Item>>,
+    sequences: BTreeMap<String, u64>,
+    ephemeral: BTreeMap<(String, Vec<u8>), (u64, Vec<u8>)>,
+    durable: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    messages: BTreeMap<(String, Tid, u32), Vec<u8>>,
+    consumers: BTreeMap<(String, String), Tid>,
+    marks: BTreeMap<(Oid, Tid, String), Tid>,
+    kept: BTreeMap<(Oid, Tid), Vec<u8>>,
+    derived: BTreeMap<String, Item>,
+    watermark: Option<Tid>,
+}
+
+impl Model {
+    fn item(&mut self, item: Item) {
+        match item {
+            Item::Record { .. } | Item::Text(_) => panic!("{item:?} outside a commit"),
+            Item::Ephemeral {
+                name,
+                key,
+                expiry,
+                value,
+            } => {
+                self.ephemeral.insert((name, key), (expiry, value));
+            }
+            Item::Durable(row) => {
+                self.durable.insert((row.name, row.key), row.payload);
+            }
+            Item::Removed { flavour, name, key } => match flavour {
+                Flavour::Ephemeral => drop(self.ephemeral.remove(&(name, key))),
+                Flavour::Durable => drop(self.durable.remove(&(name, key))),
+            },
+            Item::Message {
+                topic,
+                tid,
+                index,
+                payload,
+            } => {
+                self.messages.insert((topic, tid, index), payload);
+            }
+            Item::Mark(mark) => {
+                self.marks
+                    .insert((mark.oid, mark.tid, mark.owner), mark.set);
+            }
+            Item::Unmark { oid, tid, owner } => {
+                self.marks.remove(&(oid, tid, owner));
+            }
+            Item::Consumer {
+                topic,
+                name,
+                position,
+                ..
+            } => {
+                self.consumers.insert((topic, name), position);
+            }
+            Item::Kept { oid, tid, data, .. } => {
+                self.kept.insert((oid, tid), data);
+            }
+            Item::Vectors { rid, tid, .. } => {
+                self.derived.insert(format!("vectors {rid} {tid:?}"), item);
+            }
+            Item::Derivation { oid, tid, .. } => {
+                self.derived
+                    .insert(format!("derivation {oid:?} {tid:?}"), item);
+            }
+            Item::Watermark(tid) => self.watermark = Some(tid),
+        }
+    }
+
+    fn apply(&mut self, part: Streamed) {
+        match part {
+            Streamed::Commit(commit) => {
+                assert!(
+                    self.commits
+                        .last_key_value()
+                        .is_none_or(|(&last, _)| last < commit.tid),
+                    "the commits come in tid order, each once"
+                );
+                let (history, state) = commit
+                    .items
+                    .into_iter()
+                    .partition(|item| matches!(item, Item::Record { .. } | Item::Text(_)));
+                self.commits.insert(commit.tid, history);
+                let state: Vec<Item> = state;
+                state.into_iter().for_each(|item| self.item(item));
+            }
+            Streamed::Sequence { name, end } => {
+                let last = self.sequences.entry(name).or_default();
+                *last = end.max(*last);
+            }
+            Streamed::Rows(rows) => {
+                if rows.replace {
+                    let kept = |name: &str| rows.name.as_ref().is_some_and(|only| only != name);
+                    match rows.of {
+                        RowsOf::Ephemeral => self.ephemeral.retain(|(name, _), _| kept(name)),
+                        RowsOf::Durable => self.durable.retain(|(name, _), _| kept(name)),
+                        RowsOf::Outbox => self.messages.clear(),
+                        RowsOf::Consumers => self.consumers.clear(),
+                        RowsOf::Marks => self.marks.clear(),
+                        RowsOf::Kept => self.kept.clear(),
+                        RowsOf::Vectors | RowsOf::Derivations | RowsOf::Watermark => {}
+                    }
+                }
+                rows.items.into_iter().for_each(|item| self.item(item));
+            }
+            Streamed::Packed { .. } => {}
+        }
+    }
+}
+
+fn store() -> Store {
+    Store::open_vfs(MemVfs::new()).unwrap()
+}
+
+fn open(store: &Store, after: Tid) -> Stream {
+    store.stream(after, Arc::new(|| {})).unwrap()
+}
+
+/// Give each part that waits to `model`, and return the parts.
+fn drain(store: &Store, stream: &mut Stream, model: &mut Model) -> Vec<Streamed> {
+    let mut all = Vec::new();
+    loop {
+        let live = stream.is_live();
+        let parts = store.stream_next(stream, STEP).unwrap().expect("no pack");
+        if live && stream.is_live() && parts.is_empty() {
+            return all;
+        }
+        for part in parts {
+            model.apply(part.clone());
+            all.push(part);
+        }
+    }
+}
+
+/// Check that `model` holds what a new copy of `store` holds.
+fn check(store: &Store, model: &Model) {
+    let mut copy = Model::default();
+    drain(store, &mut open(store, Tid::ZERO), &mut copy);
+    assert_eq!(*model, copy);
+}
+
+/// Commit a transaction that `write` fills.
+fn commit(store: &Store, write: impl FnOnce(&mut crate::Txn<&Store>)) -> Tid {
+    let mut txn = store.tpc_begin(b"user", b"a commit", b"").unwrap();
+    write(&mut txn);
+    txn.vote().unwrap();
+    txn.finish().unwrap()
+}
+
+/// Commit the pickle `data` over the current record of `oid`, with the row
+/// `key` of the durable namespace `name`.
+fn commit_with_row(store: &Store, oid: Oid, data: &[u8], name: &str, key: &[u8]) -> Tid {
+    let serial = store.load(oid).map_or(Tid::ZERO, |(_, tid)| tid);
+    commit(store, |txn| {
+        txn.store(oid, serial, data).unwrap();
+        txn.kv_set(Flavour::Durable, name, key, data, None).unwrap();
+    })
+}
+
+/// Write each kind of row once.
+fn write_everything(store: &Store) -> Tid {
+    store.sequence("intids").next().unwrap();
+    let first = commit_with_row(store, Oid(0), b"a root", "registry", b"a");
+    let tid = commit(store, |txn| {
+        txn.store(Oid(0), first, b"a second root").unwrap();
+        txn.store(Oid(2), Tid::ZERO, b"another").unwrap();
+        let ttl = Some(Duration::from_secs(60));
+        txn.kv_set(Flavour::Ephemeral, "sessions", b"s", b"v", ttl)
+            .unwrap();
+        txn.kv_delete(Flavour::Durable, "registry", b"a").unwrap();
+        txn.kv_set(Flavour::Durable, "registry", b"b", b"2", None)
+            .unwrap();
+        txn.outbox_put("mail", b"a message").unwrap();
+        txn.outbox_put("mail", b"a second message").unwrap();
+        txn.text_set(Oid(0), "text", 7, "en", "some words", Tid::MAX)
+            .unwrap();
+        txn.text_clear(Oid(0), "other").unwrap();
+        txn.keep(Oid(0), Some(first), "history").unwrap();
+    });
+    let passage = Passage {
+        start: 0,
+        end: 4,
+        vector: &[1.0, 2.0],
+    };
+    let encoding = VectorEncoding::Float32;
+    store
+        .vector_put(Oid(0), "text", 7, tid, "model", &[passage], encoding)
+        .unwrap();
+    store
+        .derivation_put(Oid(2), tid, "thumbnail", "small", b"bytes", None)
+        .unwrap();
+    let subscribed: Subscribed = store.outbox_subscribe("mail", "sender").unwrap();
+    assert!(!subscribed.revived);
+    tid
+}
+
+#[test]
+fn a_copy_gives_each_kind_of_row() {
+    let store = store();
+    let tid = write_everything(&store);
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    assert!(!stream.is_live());
+    drain(&store, &mut stream, &mut model);
+    assert!(stream.is_live() && !stream.holds_snapshot());
+    assert_eq!(stream.position(), tid);
+
+    assert_eq!(model.commits.len(), 2);
+    assert_eq!(model.commits[&tid].len(), 4, "{:?}", model.commits[&tid]);
+    assert_eq!(model.sequences["intids"], 101);
+    assert_eq!(model.ephemeral.len(), 1);
+    // The row and the generation row.
+    assert_eq!(model.durable.len(), 2);
+    assert_eq!(model.messages.len(), 2);
+    assert_eq!(model.consumers.len(), 1);
+    assert_eq!(model.marks.len(), 1);
+    assert_eq!(model.derived.len(), 2);
+    assert_eq!(model.watermark, Some(Tid::ZERO));
+}
+
+#[test]
+fn an_empty_store_gives_an_empty_state() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    drain(&store, &mut stream, &mut model);
+    assert!(model.commits.is_empty() && model.watermark.is_some());
+    // The same stream then gives each write from the log.
+    write_everything(&store);
+    let parts = drain(&store, &mut stream, &mut model);
+    let state =
+        |part: &Streamed| matches!(part, Streamed::Rows(rows) if rows.of == RowsOf::Watermark);
+    assert!(!parts.iter().any(state), "no state again: {parts:?}");
+    check(&store, &model);
+}
+
+#[test]
+fn a_direct_batch_gives_the_namespaces_that_it_wrote_again() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    commit_with_row(&store, Oid(1), b"small", "other", b"o");
+    drain(&store, &mut stream, &mut model);
+    store.fold().unwrap();
+    commit(&store, |txn| {
+        txn.store(Oid(3), Tid::ZERO, &vec![7; LARGE]).unwrap();
+        txn.kv_set(Flavour::Durable, "registry", b"k", b"v", None)
+            .unwrap();
+        txn.outbox_put("mail", b"a message").unwrap();
+    });
+    let parts = drain(&store, &mut stream, &mut model);
+    let names: Vec<(RowsOf, Option<&str>, bool)> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Streamed::Rows(rows) => Some((rows.of, rows.name.as_deref(), rows.replace)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (RowsOf::Durable, Some("registry"), true),
+            (RowsOf::Outbox, None, false),
+            (RowsOf::Watermark, None, true),
+        ]
+    );
+    check(&store, &model);
+}
+
+#[test]
+fn a_stream_slower_than_the_fold_goes_back_to_the_tables() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    drain(&store, &mut stream, &mut model);
+    let first = write_everything(&store);
+    store.fold().unwrap();
+    commit(&store, |txn| {
+        txn.release(Oid(0), first, "history").unwrap();
+        txn.kv_delete(Flavour::Ephemeral, "sessions", b"s").unwrap();
+    });
+    commit_with_row(&store, Oid(2), b"again", "registry", b"c");
+    store.fold().unwrap();
+    commit_with_row(&store, Oid(2), b"in the log", "registry", b"d");
+    drain(&store, &mut stream, &mut model);
+    check(&store, &model);
+}
+
+#[test]
+fn the_state_is_as_of_the_last_transaction_before_it() {
+    // Each commit writes its number into a record and into a namespace. The
+    // commits go on between the steps of the copy.
+    let store = store();
+    let mut number = 0u32;
+    let mut next = |store: &Store, size: usize| {
+        number += 1;
+        let mut data = number.to_be_bytes().to_vec();
+        data.resize(size, 0);
+        commit_with_row(store, Oid(1), &data, "numbers", b"n");
+        store.sequence("numbers").next().unwrap();
+    };
+    for _ in 0..40 {
+        next(&store, 1 << 10);
+    }
+    let mut stream = open(&store, Tid::ZERO);
+    let mut model = Model::default();
+    let mut states = 0;
+    for step in 0..400 {
+        let live = stream.is_live();
+        let parts = store.stream_next(&mut stream, STEP).unwrap().unwrap();
+        for part in parts {
+            let state = matches!(&part, Streamed::Rows(rows) if rows.of == RowsOf::Watermark);
+            if let Streamed::Rows(rows) = &part {
+                assert_eq!(rows.tid, *model.commits.last_key_value().unwrap().0);
+            }
+            model.apply(part);
+            if state {
+                states += 1;
+                let (_, items) = model.commits.last_key_value().unwrap();
+                let Item::Record { data, .. } = &items[0] else {
+                    panic!("a record: {items:?}");
+                };
+                let row = &model.durable[&("numbers".to_owned(), b"n".to_vec())];
+                assert_eq!(Some(row), data.as_ref());
+            }
+        }
+        if step < 60 {
+            // A large batch after a fold does not go through the log.
+            if step % 7 == 0 {
+                store.fold().unwrap();
+                next(&store, LARGE);
+            } else {
+                next(&store, 100);
+            }
+        } else if live && stream.is_live() && stream.position() == store.last_transaction() {
+            break;
+        }
+    }
+    assert!(states > 1, "a direct batch gives a state again");
+    check(&store, &model);
+}
+
+#[test]
+fn a_pack_after_the_position_needs_a_new_copy() {
+    let store = store();
+    let first = commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    let last = commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    assert!(store.stream_goes_on(first).unwrap());
+    store.pack(last).unwrap();
+    assert!(!store.stream_goes_on(first).unwrap());
+    assert!(store.stream_goes_on(last).unwrap());
+    assert!(!store.stream_goes_on(Tid(last.0 + 1)).unwrap());
+    let next = store.stream_next(&mut open(&store, first), STEP).unwrap();
+    assert!(next.is_none(), "{next:?}");
+}
+
+#[test]
+fn a_live_stream_tells_of_a_pack() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    let last = commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    drain(&store, &mut stream, &mut model);
+    store.pack(last).unwrap();
+    let parts = drain(&store, &mut stream, &mut model);
+    let packed = Streamed::Packed {
+        tid: last,
+        garbage: true,
+    };
+    assert_eq!(parts, [packed]);
+}
+
+#[test]
+fn a_stream_that_loses_notes_gives_the_whole_state_again() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    write_everything(&store);
+    drain(&store, &mut stream, &mut model);
+    for n in 0..2_000 {
+        store.sequence(&format!("s{n}")).next().unwrap();
+    }
+    let parts = drain(&store, &mut stream, &mut model);
+    assert!(parts.iter().any(|part| matches!(
+        part,
+        Streamed::Rows(rows) if rows.of == RowsOf::Kept
+    )));
+    check(&store, &model);
+}
+
+#[test]
+fn each_write_wakes_the_reader() {
+    let store = store();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&woken);
+    let wake = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let stream = store.stream(Tid::ZERO, wake).unwrap();
+    commit_with_row(&store, Oid(0), b"a root", "registry", b"a");
+    assert_eq!(woken.swap(0, Ordering::SeqCst), 1);
+    store.sequence("intids").next().unwrap();
+    assert_eq!(woken.swap(0, Ordering::SeqCst), 1);
+    store.outbox_subscribe("mail", "sender").unwrap();
+    assert_eq!(woken.swap(0, Ordering::SeqCst), 1);
+    drop(stream);
+    store.outbox_unsubscribe("mail", "sender").unwrap();
+    assert_eq!(woken.load(Ordering::SeqCst), 0);
+}

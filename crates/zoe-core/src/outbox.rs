@@ -48,6 +48,7 @@ use crate::format::outbox::{
 use crate::format::{Frames, KeySpace};
 use crate::guard::SizeLimit;
 use crate::store::{Opened, Store};
+use crate::stream::Note;
 use crate::types::Tid;
 
 /// The most messages that one read gives, when its first transaction does
@@ -286,7 +287,7 @@ pub(crate) fn corrupt_message(key: &[u8]) -> ZoeError {
 }
 
 /// Return the error of the damaged consumer under `key`.
-fn corrupt_consumer(key: &[u8]) -> ZoeError {
+pub(crate) fn corrupt_consumer(key: &[u8]) -> ZoeError {
     let (topic, consumer) = split_consumer_key(key).unwrap_or(("", ""));
     ZoeError::CorruptConsumer {
         topic: topic.to_owned(),
@@ -314,7 +315,7 @@ fn dropped(topic: &str, name: &str) -> ZoeError {
 /// A frame of a newer format is `Format`, and a sealed frame of a store
 /// opened without its key is `KeyRequired`. Any other refusal is the error
 /// that `corrupt` gives.
-fn decode(
+pub(crate) fn decode(
     space: KeySpace,
     key: &[u8],
     bytes: &[u8],
@@ -329,7 +330,11 @@ fn decode(
 
 /// Decode the consumer row `key` with its frame `bytes` of a store whose
 /// frames are `frames`: its position and its state.
-fn decode_row(key: &[u8], bytes: &[u8], frames: &Frames) -> Result<(Tid, ConsumerState)> {
+pub(crate) fn decode_row(
+    key: &[u8],
+    bytes: &[u8],
+    frames: &Frames,
+) -> Result<(Tid, ConsumerState)> {
     let payload = decode(KeySpace::OutboxConsumers, key, bytes, frames, || {
         corrupt_consumer(key)
     })?;
@@ -480,6 +485,7 @@ impl Store {
         }
         write.put_consumer(&key, &encode_consumer(position, ConsumerState::Live))?;
         write.commit()?;
+        self.note_consumers();
         if let Some(from) = from
             && self.packed_at(from)?
         {
@@ -493,6 +499,7 @@ impl Store {
                 }
             }
             write.commit()?;
+            self.note_consumers();
             return Err(ZoeError::FeedPacked {
                 from,
                 watermark: self.pack_watermark()?,
@@ -587,7 +594,14 @@ impl Store {
         }
         write.put_consumer(&key, &encode_consumer(tid, ConsumerState::Live))?;
         write.commit()?;
+        self.note_consumers();
         Ok(tid)
+    }
+
+    /// Note a write of the consumers for the streams of the store.
+    pub(crate) fn note_consumers(&self) {
+        self.notes.state(Note::Consumers);
+        self.notes.wake();
     }
 
     /// Remove `consumer` of `topic`. Return true when the consumer existed.
@@ -612,6 +626,7 @@ impl Store {
         let removed = write.remove_consumer(&key)?;
         if removed {
             write.commit()?;
+            self.note_consumers();
         }
         Ok(removed)
     }

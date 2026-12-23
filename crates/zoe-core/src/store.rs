@@ -650,6 +650,8 @@ pub struct Store {
     wrapping: Option<WrappingKey>,
     /// The shared state of the outbox (ADR 0064, sections 1 to 5).
     pub(crate) outbox: crate::outbox::State,
+    /// The notes of the writes for the streams of the store (ADR 0075).
+    pub(crate) notes: Arc<crate::stream::Notes>,
 }
 
 impl Store {
@@ -1565,6 +1567,7 @@ impl Store {
             derivations: crate::derivation::Pending::default(),
             wrapping: options.encryption_key,
             outbox: crate::outbox::State::new(options.outbox_max_age),
+            notes: Arc::default(),
         })
     }
 

@@ -25,6 +25,7 @@ use crate::format::wal::OpKind;
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 use crate::redb::derivation::Backlog;
+use crate::stream::Commit;
 use crate::types::{Oid, Tid};
 
 use super::table::{LogEntry, Picked, Table};
@@ -32,7 +33,7 @@ use super::{Core, Logged};
 
 /// Decode the record frame `bytes` of `oid` at `tid`, and check it with
 /// the frames `frames` of the store.
-fn record(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Record> {
+pub(super) fn record(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Record> {
     let key = format::record_key(oid, tid);
     let frame = frames.decode(KeySpace::Records, &key, bytes).map_err(|e| {
         refused(
@@ -46,6 +47,22 @@ fn record(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Record> {
         prev: frame.prev,
         data: frame.data.into_owned(),
     })
+}
+
+/// Decode the blob record `bytes` of `oid` at `tid`, and check it with the
+/// frames `frames` of the store.
+pub(super) fn blob(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<BlobRecord> {
+    let key = format::record_key(oid, tid);
+    frames
+        .decode(KeySpace::Blobs, &key, bytes)
+        .and_then(|frame| format::blob::decode_blob(&frame.data))
+        .map_err(|e| {
+            refused(
+                e,
+                &format!("blob record of oid {oid:?}, tid {tid:?}"),
+                ZoeError::CorruptBlob { oid, tid },
+            )
+        })
 }
 
 /// Verify the record frame `bytes` that `tid` wrote for `oid` and return
@@ -73,7 +90,7 @@ fn refused(error: format::FrameError, row: &str, corrupt: ZoeError) -> ZoeError 
 
 /// Decode the transaction row of the commit `tid` of the backlog, and
 /// check it with the frames `frames` of the store.
-fn txn_row(
+pub(super) fn txn_row(
     entry: &LogEntry,
     ops: &std::ops::Range<usize>,
     tid: Tid,
@@ -277,19 +294,7 @@ impl Backend for Logged {
         if let Some((p, table)) = core.view()
             && let Some(bytes) = table.blob(oid, tid, p)
         {
-            let key = format::record_key(oid, tid);
-            let blob = self
-                .frames()
-                .decode(KeySpace::Blobs, &key, bytes)
-                .and_then(|frame| format::blob::decode_blob(&frame.data))
-                .map_err(|e| {
-                    refused(
-                        e,
-                        &format!("blob record of oid {oid:?}, tid {tid:?}"),
-                        ZoeError::CorruptBlob { oid, tid },
-                    )
-                })?;
-            return Ok(Some(blob));
+            return blob(oid, tid, bytes, self.frames()).map(Some);
         }
         core.redb.load_blob(oid, tid)
     }
@@ -407,6 +412,14 @@ impl Backend for Logged {
 
     fn backlog_bytes(&self) -> u64 {
         self.core.backlog_bytes()
+    }
+
+    fn logged_commits(&self, after: Tid, to: Tid, bytes: u64) -> Result<Option<Vec<Commit>>> {
+        self.commits_after(after, to, bytes)
+    }
+
+    fn frozen(&self) -> Result<Box<dyn Backend>> {
+        self.core.redb.frozen()
     }
 
     fn cut_at_open(&self) -> Option<(Tid, Tid)> {

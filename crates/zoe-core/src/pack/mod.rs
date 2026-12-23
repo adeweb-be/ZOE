@@ -182,6 +182,7 @@ use crate::kv::millis;
 use crate::lock;
 use crate::mark::Keeping;
 use crate::store::Store;
+use crate::stream::Note;
 use crate::types::{Oid, Tid};
 
 mod keep;
@@ -762,6 +763,11 @@ impl Store {
             steps.ended()?;
             from = next;
         }
+        self.notes.state(Note::Packed {
+            tid,
+            garbage: self.pack_gc,
+        });
+        self.notes.wake();
         Ok(pack.report)
     }
 

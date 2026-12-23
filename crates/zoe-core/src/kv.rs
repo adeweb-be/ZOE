@@ -157,17 +157,22 @@ fn refused(flavour: Flavour, row: &[u8], error: FrameError) -> ZoeError {
 }
 
 /// A row of a namespace, read and checked.
-struct Row {
+pub(crate) struct Row {
     /// The expiry of an ephemeral row, in milliseconds since the Unix
     /// epoch. A durable row has none.
-    expiry: Option<u64>,
-    value: Vec<u8>,
+    pub(crate) expiry: Option<u64>,
+    pub(crate) value: Vec<u8>,
 }
 
 /// Decode and check the stored bytes of the row `row` of `flavour`. The
 /// checksum comes first, so a flipped bit in an expiry is a corruption
 /// error, never an expired key.
-fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8], frames: &Frames) -> Result<Row> {
+pub(crate) fn decode_row(
+    flavour: Flavour,
+    row: &[u8],
+    bytes: &[u8],
+    frames: &Frames,
+) -> Result<Row> {
     let frame = frames
         .decode(flavour.space(), row, bytes)
         .map_err(|e| refused(flavour, row, e))?;
@@ -435,6 +440,9 @@ impl Store {
                 return Ok(swept);
             }
             write.commit()?;
+            if !swept.dropped.is_empty() {
+                self.note_consumers();
+            }
             Ok(swept)
         })();
         if stepped.is_err() && derived {

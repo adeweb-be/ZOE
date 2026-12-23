@@ -86,6 +86,7 @@ use crate::format;
 use crate::kv::{self, Flavour};
 use crate::lock::InFlight;
 use crate::store::Store;
+use crate::stream::{Note, Touched};
 use crate::types::{Oid, Tid};
 use crate::undo;
 
@@ -377,6 +378,10 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
                         let oids = member.staged.iter().map(|(oid, _)| oid);
                         let marks = member.staged.mark_ops(finished.tid);
                         store.packing.note(finished.tid, oids, marks);
+                        if store.notes.read() {
+                            let touched = touched(&member.staged, finished.tid);
+                            store.notes.state(Note::Commit(finished.tid, touched));
+                        }
                         store.outbox.committed(member.staged.messages().len());
                     }
                 }
@@ -389,6 +394,9 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
         }
     }
     drop(sequencer);
+    if last != start {
+        store.notes.wake();
+    }
     if synced > 0
         && let Some(observer) = store.observer()
     {
@@ -398,6 +406,22 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
         .into_iter()
         .map(|(member, finished)| (Some(member), finished))
         .collect()
+}
+
+/// Return the state that `staged`, the staging of the member with the tid
+/// `tid`, writes beside its records and its deltas.
+fn touched(staged: &Staging, tid: Tid) -> Touched {
+    let mut touched = Touched {
+        messages: !staged.messages().is_empty(),
+        marks: staged.mark_ops(tid).into_iter().next().is_some(),
+        ..Touched::default()
+    };
+    for (flavour, row, _, _) in staged.kv_lens() {
+        if let Some((name, _)) = format::split_kv_key(row) {
+            touched.namespace(flavour, name);
+        }
+    }
+    touched
 }
 
 /// Check that `undone`, the lowest tid that a member undoes, is after the
