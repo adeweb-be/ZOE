@@ -210,7 +210,7 @@ The native client takes the arguments of `ZEO.ClientStorage` with the meaning th
 | Argument | Default | Value |
 | --- | --- | --- |
 | `addr` | necessary | A `(host, port)` tuple, the path of a unix domain socket as a str, a port of `127.0.0.1` as an `int`, or a list of tuples and paths. An empty host is `127.0.0.1`. The client connects to all of them at once, keeps the first server that registers, and closes the other connections. |
-| `read_only_fallback` | `False` | With `True`, the client takes a writable server before a read-only one. It takes a read-only server only when every other address ended, so an address that never answers delays the open until the end of `wait_timeout`. On a read-only server, it tries a writable one every `disconnect_poll` seconds, and moves to the first one that registers. |
+| `read_only_fallback` | `False` | With `True`, the client takes a writable server before a read-only one. It takes a read-only server only when every other address ended, so an address that never answers delays the open by 5 seconds, or until the end of `wait_timeout` when it comes first. On a read-only server, it tries a writable one every `disconnect_poll` seconds, and moves to the first one that registers. |
 | `wait` | `True` | With `True`, the open waits for a server and for the verification of the cache file. With `False`, it returns at once, and the client connects in the background. |
 | `wait_timeout` | `None`: 30 | The longest wait for a server, in seconds, at the open and before a call. |
 | `disconnect_poll` | `None`: 1 | The time between two attempts to connect again, in seconds. The first attempt comes at once after the loss. After the client refused a server that is behind it, the next attempt comes after 9 seconds, or after `disconnect_poll` when it is longer. A negative number raises `ValueError`. `<zoeclient>` has no key for it. |
@@ -249,6 +249,8 @@ The errors:
 The client logs the events of its connection as ZEO does, under the loggers `ZEO.ClientStorage` and `ZEO.asyncio.client`. A refused server and a dropped cache are critical. When the server does not keep the commits after the cache, the client notifies the event `StaleCache` of ZEO, then drops the cache. The logger `zoe.zeo` gets the fall back to the client of ZEO, the early locks that the server does not take, and the errors of the invalidations.
 
 #### A client without a server
+
+A client loses its server when the connection closes. A host that loses its power closes nothing, so the client checks a TCP connection itself: it ends within 5 seconds after the host died, idle or while a call waits. A server that is slow and answers keeps its client. The client then tries all its addresses at once. An address that does not answer fails after 5 seconds. [The server](protocol.md#a-host-that-dies) uses the same bounds, and the page gives the cases in which the end comes later.
 
 A load that the client cache answers needs no server. The other calls of the server wait for one, at most `wait_timeout` seconds, then raise `ClientDisconnected`. `tpc_begin` and `prefetch` do not wait: they raise at once.
 

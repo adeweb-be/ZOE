@@ -217,6 +217,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - Each wait for a client ends at the idle timeout or sooner, the shutdown of a TLS stream too (`shut_down`). Until then, the client keeps its locks.
 - The time of the reader stops while a call runs. The writer has its own bound (`progress::stalled`), which counts the bytes that the socket takes, under the TLS stream. A count of frames closes a slow client that reads a large one.
+- `zoe_client::liveness` ends the connection of a client whose host died, before these bounds. Each accepted TCP stream takes `liveness::keep_alive`, and its halves come from `liveness::split`, never from `into_split`. The rules are in `crates/zoe-client/CLAUDE.md`.
 - A newcomer gives its place back when the frame of `register` arrived, before the call runs. Else a busy read pool closes clients that sent it.
 
 ### Blobs
@@ -263,7 +264,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The messages, the items, the refusals and the bounds of the stream: `replication/message.rs`, `replication/leader.rs`, and "The replication port" of `docs/reference/protocol.md`.
 - The check of the MCP address: `mcp::check` and `cli/serve.rs`.
 - The cap of a call with a plan, `_CAP_VALUES` and `_CAP_BYTES` of `zoe.plone`, stays below `message::MAX_VALUES` and the default of `--max-frame-size`. A longer frame closes the connection.
-- The causes of an end, their bounds and what a dead host keeps: the code and "The end of a connection" of `docs/reference/protocol.md`.
+- The causes of an end, their bounds and what a client that hangs keeps: the code and "The end of a connection" of `docs/reference/protocol.md`.
 - The keys of a conflict record: `conflicts.rs`, `cli/replay.rs` and section 3 of ADR 0068.
 
 ## Known limits
