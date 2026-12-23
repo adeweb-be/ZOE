@@ -50,7 +50,7 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 | B1 | `zodbshootout` against `FileStorage`, ZEO 6 and RelStorage; the native gate (ADR 0039) | `just bench run`; `just bench native` |
 | B2 | `zoe-bench`: contention, and the loads per second at a p99 ceiling | `just bench load`, `just bench saturate` |
 | B3 | `criterion` microbenchmarks of the core: load, vote, finish, group commit, locks, merges, frame decode | not built, no phase |
-| B4 | one write load on NVMe, on a cloud disk, and with the acknowledgement of a Tier 2 follower, to size the Kubernetes storage classes | not built, no phase; Tier 2 is phase 5 |
+| B4 | one write load on NVMe, on a cloud disk, and with the confirmation of a Tier 2 standby, to size the Kubernetes storage classes | not built, no phase; Tier 2 is phase 5 |
 | B5 | what a Plone user gets: pages, saves, conflicts | `just bench plone` |
 | B6 | the conflicts of a replayed transaction log | `just bench replay` |
 | B7 | the native client against `ZEO.ClientStorage`, without ZODB | `just bench client` |
@@ -83,7 +83,8 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 
 The rest is not built.
 
-- Phase 5, a `kind` cluster: a leader killed during a commit, a follower promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.
+- Phase 5, the simulator: two servers and their clients with kills, partitions, pauses and wrong clocks at each step of a commit, a copy, a promotion and a return (ADR 0075). No acknowledged commit is lost, and the two stores are equal at the end.
+- Phase 5, a `kind` cluster: a leader killed during a commit, a lost node, a promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.
 - Phase 9: the conformance suites on a single-node FoundationDB.
 
 ## G. Operations
