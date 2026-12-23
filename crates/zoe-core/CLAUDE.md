@@ -18,8 +18,8 @@ In `crates/zoe-core/src/`:
 - `undo/`: the undo. `pack/`: the pack, its marks (`keep.rs`) and its retention window (`window.rs`). `mark.rs`: the marks and the kept revisions of a store.
 - `blob/`: the blob files, and their recovery at the open.
 - `format/`: the bytes of each key, frame and file. `declared.rs`: what makes an open refuse a store. `pair.rs`: the identity and the rows of a pair of servers.
-- `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `fork/`: the backend of a fork.
-- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers.
+- `backend.rs`: the traits `Backend` and `WriteTxn`. `redb/`: the redb backend, with a file for each group of tables. `wal/`: the log over a backend, with its unfolded table, its replay and its fold. `wal/tail.rs` reads and removes the log of a closed store. `fork/`: the backend of a fork.
+- `kv.rs`, `sequence.rs`, `text.rs`, `vectors.rs`, `derivation.rs`, `outbox.rs`: the data beside the objects. `pair.rs`: the writes of the identity and of the rows of a pair of servers. `cut.rs`: the return of an old leader, on a closed store.
 - `stream/`: the stream of a store: its transactions, the state as of one tid, then each new commit. `state.rs` reads the state, `notes.rs` holds the notes of the writes for the streams. `wal/stream.rs` reads whole commits from the unfolded table.
 - `crypt/`: the keys, the seals and the sealed dump. `scrub/`: the scrub.
 - `clock.rs`, `vfs/`: the time, the threads and the files, real and simulated. `worker/`: a thread that follows the commits, for the other crates.
@@ -136,6 +136,10 @@ In `crates/zoe-core/src/`:
 - The order of the locks: the sequencer, then `Store::pair`, then `BlobStore::ready`.
 - A write of these rows never folds the log, and waits at most for the slice of the fold that runs: a leader writes `solo` while the fold waits for its standby.
 - Only `Options::open_standby` opens a store with the row `standby` for writes. The refusal comes before the open creates `wal/`.
+- The log of a store that is not whole (`Standby::Copying`) does not count: a writer open removes the commits that only the log holds. So fold the log before you write that state on a store whose commits must stay.
+- A cut writes the state "not whole" before it removes a segment, and the blob intents before that write. Another order leaves, after a crash, a leader without a commit that it had, or a blob file without a record.
+- A new row that a write outside a commit makes, or that names a tid, joins the table of rows in `cut.rs`. Else a cut leaves a row of a commit that is gone.
+- A file beside the store that records a tid asks `Store::has_passed` when it opens. After a cut, the last tid passes the tid of a commit that is gone.
 
 ### The object count and the transaction index
 

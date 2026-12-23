@@ -10,8 +10,9 @@
 //! directly.
 //!
 //! `segments` holds the files of the log, `table` the unfolded table,
-//! `replay` the reading of the log at an open, `fold` the fold, and `read`
-//! the read paths of the backend.
+//! `replay` the reading of the log at an open, `fold` the fold, `read` the
+//! read paths of the backend, and `tail` the commits that only the log of a
+//! closed store holds.
 
 mod fold;
 mod read;
@@ -20,6 +21,7 @@ mod scrub;
 mod segments;
 mod stream;
 mod table;
+mod tail;
 
 use std::io;
 use std::path::Path;
@@ -42,6 +44,7 @@ use crate::vfs::Dir;
 use replay::Kind;
 use segments::{Opened, Seg, Segments, SyncMark};
 use table::{Counters, LogEntry, Table};
+pub(crate) use tail::Tail;
 
 /// The name of the fold thread.
 const FOLD_THREAD: &str = "zoe-fold";
@@ -485,23 +488,19 @@ fn read_only_files(dir: &Path) -> Result<Vec<(u64, std::fs::File)>> {
 pub(crate) fn fold_into(dir: &Path, redb: &RedbBackend, slice_bytes: u64) -> Result<()> {
     let files = read_only_files(dir)?;
     let replayed = replay::replay(files, redb.last_tid(), true)?;
+    let (mut table, counters) = new_table(replayed.entries, redb.frames());
+    fold::all(&mut table, &counters, redb, Tid::MAX, slice_bytes)
+}
+
+/// Return an unfolded table with `entries`, what the replay of a log gave,
+/// and its counters. `frames` are the frames of the store.
+fn new_table(entries: Vec<(LogEntry, Vec<wal::Commit>)>, frames: &Frames) -> (Table, Counters) {
     let mut table = Table::default();
     let counters = Counters::default();
-    for (entry, commits) in replayed.entries {
-        let frames = redb.frames();
+    for (entry, commits) in entries {
         table.publish(Arc::new(entry), &commits, Duration::ZERO, &counters, frames);
     }
-    loop {
-        let picked = table.pick(Tid::MAX, slice_bytes);
-        if picked.is_empty() {
-            return Ok(());
-        }
-        fold::check(&picked, redb.frames())?;
-        let mut write = redb.begin_write()?;
-        fold::write_commits(&mut *write, &picked)?;
-        write.commit()?;
-        table.remove_front(picked.len(), &counters);
-    }
+    (table, counters)
 }
 
 /// The write of a commit batch on the log path: it encodes the ops of the

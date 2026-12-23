@@ -236,6 +236,8 @@ Each table of a store is a *key space*, with its own keys and one kind of value.
 
 **The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. No server uses them yet.
 
+**The cut of an old leader** (ADR 0075, section 5). `Store::cut` works on a closed store: it removes the commits after a tid that the new leader names, with their blob files, their derivations and their vectors, and makes the store a standby. It refuses, and changes nothing, when the store acknowledged commits alone or when its tables end after that tid. One backend write removes the commits: it marks the standby as not whole, and an open drops the log of such a store. So a crash leaves the old leader with each of its commits, or a standby that ends at that tid. `Store::standing` gives what the two servers compare before that. The text index and the vector indexes check that the store holds the commit of their tid when they open (`Store::has_passed`), and build again otherwise.
+
 ### KV namespaces (F31, ADR 0043)
 
 A namespace holds keys and values beside the object graph. An ephemeral key has a TTL, for sessions and locks. A durable key stays until a delete, for the registry.
