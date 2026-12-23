@@ -1,12 +1,13 @@
 # Deployment
 
-This directory holds the files that run `zoe serve`: the Tier 1 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built, such as a Helm chart.
+This directory holds the files that run `zoe serve`: the Tier 1 and Tier 2 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built, such as a Helm chart.
 
-The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md) and [Monitoring](../docs/guide/monitoring.md).
+The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md), [Deploy a pair on Kubernetes](../docs/guide/deploy-kubernetes-pair.md) and [Monitoring](../docs/guide/monitoring.md).
 
 | Path | Holds |
 | --- | --- |
 | `tier1/` | the Tier 1 manifests: one server as a StatefulSet |
+| `tier2/` | the Tier 2 manifests: a leader and a standby as a StatefulSet of two. The server does not take their options yet |
 | `systemd/zoe.service` | the systemd unit of `zoe serve` on a host |
 | `supervisor/zoe.conf` | the supervisor program of `zoe serve` on a host |
 | `zoe.toml` | an example of the configuration file on a host |
@@ -45,6 +46,14 @@ On SIGTERM, the server completes the `tpc_finish` calls that it received, aborts
 The PodDisruptionBudget stops a node drain from evicting the server, because one replica means that an eviction stops all writes. Move the pod in a manual window: delete it, and the StatefulSet starts it again.
 
 The manifests hold no backup job. `zoe backup --path` opens the store itself, and a running server holds the lock of the store: the backup runs only while the server is stopped (see [Back up and restore](../docs/guide/backup-restore.md) in the user guide).
+
+## Tier 2 on Kubernetes
+
+Tier 2 is a pair of `zoe serve`, a leader and a standby (ADR 0075). `zoe serve` does not have the options `peer`, `replication-listen` and `election` yet, so it refuses the configuration files of `tier2/`. The [guide of the pair](../docs/guide/deploy-kubernetes-pair.md) describes the objects, the Lease and the clients. Three choices of the manifests need their reason here:
+
+- **A configuration file for each pod.** The two pods share one template, and each one needs the address of the other. `ZOE_CONFIG` holds `$(POD_NAME)`, which Kubernetes replaces, so each pod reads its own file. The image needs no shell.
+- **`podManagementPolicy: Parallel`.** With `OrderedReady`, `zoe-1` waits until `zoe-0` is ready. When both stopped and `zoe-0` is the standby, it waits for its leader `zoe-1`, and neither starts.
+- **Two rules in the Role.** `resourceNames` limits `get` and `update` to the Lease `zoe`. Kubernetes cannot limit `create` to a name, so its rule covers each Lease name of the namespace.
 
 ## A host with systemd or supervisor
 

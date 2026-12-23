@@ -1,0 +1,15 @@
+# A node drain evicts one server at a time. The budget counts the ready
+# pods, so an eviction of the leader waits until the standby is ready.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zoe
+      app.kubernetes.io/component: server

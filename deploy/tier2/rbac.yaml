@@ -1,0 +1,52 @@
+# The service account of the two servers, and its rights: the Lease `zoe`,
+# which decides who leads. The Lease has the name of the StatefulSet.
+#
+# The manifests hold no Lease. The first server that writes it leads. Do not
+# delete it while the pair runs: the Lease is what tells a server that comes
+# back that the other one took its place.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+rules:
+  # Read and replace this Lease only.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["zoe"]
+    verbs: ["get", "update"]
+  # Kubernetes cannot limit `create` to a name: the name of a new object is
+  # not known when it checks the right. So a server can also create a Lease
+  # with another name in this namespace, when none exists. It cannot read,
+  # change or delete one. Put the pair in a namespace of its own when
+  # another program there elects a leader with a Lease.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+---
+# The subject names no namespace, so it is the service account of the
+# namespace of the RoleBinding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zoe
+subjects:
+  - kind: ServiceAccount
+    name: zoe
