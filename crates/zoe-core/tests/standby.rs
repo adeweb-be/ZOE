@@ -209,7 +209,10 @@ const STEPS: [Step; 22] = [
         undo(store, store.last_transaction()).unwrap();
     }),
     ("the vectors", |store| {
-        let tid = commit(store, &[Write::Text(CATALOG, INDEX, 9, "a passage")]);
+        // A new text in each turn: a text that does not change gives no
+        // delta, and the vectors need one.
+        let text = format!("a passage after {}", store.last_transaction().0);
+        let tid = commit(store, &[Write::Text(CATALOG, INDEX, 9, &text)]);
         let passage = Passage {
             start: 0,
             end: 9,
