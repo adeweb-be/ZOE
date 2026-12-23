@@ -373,8 +373,28 @@ The full dump and the dumps after it, each one starting after the last tid of th
 _Avoid_: backup set, backup history
 
 **Deployment tier**:
-One of the four Kubernetes shapes: in-process (0), one server (1), leader and follower (2), stateless fronts over a distributed backend (3).
+One of the four Kubernetes shapes: in-process (0), one server (1), leader and standby (2), stateless fronts over a distributed backend (3).
 _Avoid_: tier (alone; see Conflict tier)
+
+**Leader**:
+The server of a pair that takes the clients and commits (ADR 0075).
+_Avoid_: primary, master; the leader of a commit batch writes one batch, and is not a server
+
+**Standby**:
+The server of a pair that holds a second store, applies the commits of the leader and confirms them; it takes no writer until its promotion (ADR 0075).
+_Avoid_: replica, slave, follower (the follower of the vectors embeds texts)
+
+**Term**:
+The number of a leadership, which goes up by one at each promotion; it tells an old leader that it was replaced.
+_Avoid_: epoch (that is the number of a use of a segment), generation
+
+**Confirmed**:
+Said of a commit that the standby made durable in its own store; the leader publishes no other commit, unless it is solo.
+_Avoid_: acknowledged (that is the reply to the client), synced
+
+**Solo**:
+The state of a leader that publishes commits without a standby that confirms them.
+_Avoid_: degraded, alone
 
 **Loupe**:
 The desktop inspector and editor for ZOE stores and servers.
@@ -516,7 +536,7 @@ _Avoid_: embedding row, derivation (that is a row of `derivations`)
 
 **Follower of the vectors**:
 A thread of the process that holds the lock of the store. It embeds the live texts of the indexes that the policy of a catalog names, and puts their vectors. It keeps one position for each catalog, model and fingerprint of the policy: a named consumer of the feed (ADR 0071).
-_Avoid_: follower (alone: the follower of deployment tier 2), worker, indexer (that is the indexer of queued indexing)
+_Avoid_: follower (alone), worker, indexer (that is the indexer of queued indexing)
 
 **Pass**:
 A run of the follower of the vectors over every live text of a policy at one tid, for one catalog, one model and one fingerprint. It skips a text whose vectors match the policy. Its consumer gets a row only when the pass ends, so a crash during a pass makes the next start run it again.
