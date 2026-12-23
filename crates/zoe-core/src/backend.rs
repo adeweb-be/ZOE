@@ -1281,6 +1281,14 @@ pub trait WriteTxn {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
+    /// Stage the removal of each vector of the delta `key`, a key of
+    /// `text_deltas`. The delta can be missing: the cut of the log uses
+    /// this (`Store::cut`). The default removes nothing: the backend keeps
+    /// no vector.
+    fn remove_vectors(&mut self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// Stage the move of a store of format 4 or of format 3 to this
     /// format: the row `format` of `meta`, a new identity, and the tables of
     /// the deltas, empty, when the store has none. A store of format 4 has

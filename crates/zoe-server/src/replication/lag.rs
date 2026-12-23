@@ -3,7 +3,7 @@
 //! far a standby is behind its leader.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zoe_core::{Store, Tid};
@@ -25,6 +25,8 @@ pub(crate) struct Lag {
     /// The tid of the last pack that the standby ran after its leader. 0
     /// before the first one since the open.
     packed: AtomicU64,
+    /// The server took the lead, so the storage is a standby no more.
+    leads: AtomicBool,
 }
 
 impl Lag {
@@ -57,6 +59,17 @@ impl Lag {
         self.packed.store(tid.0, Ordering::Relaxed);
     }
 
+    /// Record that the server took the lead.
+    pub(crate) fn leads(&self) {
+        self.leads.store(true, Ordering::Relaxed);
+    }
+
+    /// Return the lag of `storage`, or `None` when it is no standby.
+    fn of(storage: &Exported) -> Option<&Self> {
+        let lag = storage.metrics.standby.get()?;
+        (!lag.leads.load(Ordering::Relaxed)).then_some(lag)
+    }
+
     /// Record that nothing waits: a stream ended.
     pub(super) fn ended(&self) {
         self.transactions.store(0, Ordering::Relaxed);
@@ -80,7 +93,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     };
     let lag = |of: fn(&Lag) -> &AtomicU64| {
         move |storage: &Exported| {
-            let lag = storage.metrics.standby.get()?;
+            let lag = Lag::of(storage)?;
             Some(of(lag).load(Ordering::Relaxed))
         }
     };
@@ -90,7 +103,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     gauge(
         "zoe_replication_role",
         "1 when the server leads the storage, 0 when the storage is a standby.",
-        &|storage| Some(u64::from(storage.metrics.standby.get().is_none())),
+        &|storage| Some(u64::from(Lag::of(storage).is_none())),
     );
     gauge(
         "zoe_replication_term",
@@ -101,7 +114,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "zoe_replication_applied_tid",
         "The last tid that the standby holds.",
         &|storage| {
-            storage.metrics.standby.get()?;
+            Lag::of(storage)?;
             store(|store| store.last_transaction().0)(storage)
         },
     );
@@ -146,7 +159,7 @@ mod tests {
         lag.waits(3, 700);
         lag.applied(1, 200);
         lag.packed(Tid(9));
-        let text = render(&[leads, follows]);
+        let text = render(&[leads, follows.clone()]);
         assert_eq!(text.matches("# TYPE ").count(), 8);
         assert_eq!(text.matches("{storage=\"1\"} ").count(), 2, "{text}");
         for line in [
@@ -164,5 +177,10 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
+        // A promotion keeps the storage.
+        lag.leads();
+        let text = render(&[follows]);
+        assert!(text.contains("zoe_replication_role{storage=\"2\"} 1\n"));
+        assert_eq!(text.matches("{storage=\"2\"} ").count(), 2, "{text}");
     }
 }

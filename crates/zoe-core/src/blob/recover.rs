@@ -1,11 +1,12 @@
 //! The checks of a blob directory when the store opens, and the removal
 //! of the leftovers of a crash in `blobs/tmp/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::Bound::{Excluded, Included};
+use std::sync::atomic::Ordering;
 
-use super::{BlobStore, is_owned_name, oid_levels};
+use super::{BlobStore, is_owned_name, oid_levels, temp_number};
 use crate::backend::Backend;
 use crate::error::{Result, ZoeError};
 use crate::format::blob::{
@@ -64,34 +65,98 @@ impl BlobStore {
     /// that a crash left without its blob record stays invisible, because
     /// every blob read starts from the blob record.
     pub(crate) fn open(&self, backend: &dyn Backend, read_only: bool) -> Result<()> {
-        if !read_only && self.dir.exists(BLOB_DIR)? {
-            self.lock_dir()?;
-        }
-        let layout = self.dir.exists(LAYOUT_FILE)?;
-        if layout {
-            let mut text = String::new();
-            self.dir.read_file(LAYOUT_FILE)?.read_to_string(&mut text)?;
-            if text.trim() != LAYOUT {
-                return Err(ZoeError::Format(format!(
-                    "blob layout {:?}: only {LAYOUT:?} is supported",
-                    text.trim()
-                )));
-            }
-        }
         if read_only {
+            self.check_layout()?;
             return Ok(());
         }
-        if !layout {
-            self.check_present(backend)?;
-            return self.check_new();
+        if !self.check_dir(backend)? {
+            return Ok(());
         }
-        self.check_identity()?;
-        self.check_owner(backend)?;
         if self.dir.exists(TMP_DIR)? {
             self.recover(backend)?;
         }
         let identity = crate::lock(&self.ready).identity;
         self.keep_identity(identity)
+    }
+
+    /// Take the lock on the blob directory and check the directory, as
+    /// `open` tells for a writer. Change nothing. Tell if the directory has
+    /// a layout file.
+    pub(crate) fn check_dir(&self, backend: &dyn Backend) -> Result<bool> {
+        if self.dir.exists(BLOB_DIR)? {
+            self.lock_dir()?;
+        }
+        if !self.check_layout()? {
+            self.check_present(backend)?;
+            self.check_new()?;
+            return Ok(false);
+        }
+        self.check_identity()?;
+        self.check_owner(backend)?;
+        Ok(true)
+    }
+
+    /// Check that the layout file names the bushy layout. Return false when
+    /// there is no layout file.
+    fn check_layout(&self) -> Result<bool> {
+        if !self.dir.exists(LAYOUT_FILE)? {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        self.dir.read_file(LAYOUT_FILE)?.read_to_string(&mut text)?;
+        if text.trim() != LAYOUT {
+            return Err(ZoeError::Format(format!(
+                "blob layout {:?}: only {LAYOUT:?} is supported",
+                text.trim()
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Write an intent file for each commit of `blobs`: the oids of its
+    /// blobs by the tid of the commit. The caller then removes the commits
+    /// from the store, and the next writer open removes the blob files
+    /// (`open`). `backend` gives the rows that stay.
+    ///
+    /// The call first checks the directory. A directory without a layout
+    /// file is not the blob directory of these commits: `MissingBlobDir`.
+    ///
+    /// The store is not open, so `blobs/tmp/` can hold the leftovers of a
+    /// crash. They stay for the next writer open: before a fold, only that
+    /// open knows which blob files the log still names.
+    pub(crate) fn intend_drop(
+        &self,
+        backend: &dyn Backend,
+        blobs: &BTreeMap<Tid, Vec<Oid>>,
+    ) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        if !self.check_dir(backend)? {
+            return Err(ZoeError::MissingBlobDir {
+                path: self.dir.path(BLOB_DIR),
+            });
+        }
+        self.skip_temp_names()?;
+        for (&tid, oids) in blobs {
+            self.intend_removal(tid, oids)?;
+        }
+        Ok(())
+    }
+
+    /// Start the numbers of the new temporary files after each number that
+    /// a name in `blobs/tmp/` has.
+    fn skip_temp_names(&self) -> Result<()> {
+        if !self.dir.exists(TMP_DIR)? {
+            return Ok(());
+        }
+        let names = self.dir.list_entries(TMP_DIR)?;
+        let last = names.iter().filter_map(|name| temp_number(name)).max();
+        if let Some(last) = last {
+            let next = last.saturating_add(1);
+            self.waiting.next_temp.fetch_max(next, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Fail with `MissingBlobDir` when `backend` has blob records and the

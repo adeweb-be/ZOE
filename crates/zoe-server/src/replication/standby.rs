@@ -31,9 +31,19 @@
 //!
 //! **A new copy.** The leader answers `copy` when a pack removed what the
 //! standby misses. Then the task closes the store and puts an empty standby
-//! in its place (`Store::renew_standby`). This happens only after that
-//! answer, and only to a store that has the row `standby`. After an apply
-//! that failed, the task opens the store again.
+//! of the same leader in its place (`Opens::Copies`). After an apply that
+//! failed, the task opens the store again.
+//!
+//! **The return of an old leader** (section 5). A store that led stays
+//! closed until a leader answers its `hello`, because an open publishes
+//! commits that no standby confirmed. `terms::next_step` then gives the
+//! step: a cut of the store, a new copy, or a stop. A stop changes nothing.
+//! The task tells the reason and asks again, so it goes on once a person
+//! moved the store away.
+//!
+//! **The role of the server** (`role`) follows each stream through a `Seat`,
+//! and asks for the lead there. When it ends the task, the task gives its
+//! open store back, for a promotion or for the stop of the server.
 //!
 //! No core call runs on a thread of the runtime. The code reaches its
 //! tasks, its threads and the time only through `Runtime`, and its network
@@ -42,21 +52,25 @@
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use zoe_client::TlsOptions;
 use zoe_client::runtime::Stream;
-use zoe_core::{Apply, FORMAT_NAME, Item, Packs, SWEEP_INTERVAL, Store, Streamed, Tid, ZoeError};
+use zoe_core::{
+    Apply, FORMAT_NAME, Item, Packs, SWEEP_INTERVAL, Standing, Store, Streamed, Term, Tid, ZoeError,
+};
 use zoe_vectors::follower::{self, Put};
 
 use super::lag::Lag;
-use super::message::{Follows, Hello, VERSION};
+use super::leading::Word;
+use super::message::{Follows, Hello, Refusal, VERSION};
+use super::port::{Port, standing};
 use super::reader::{self, Confirms, Part, Reader};
-use crate::protocol::metrics::Exported;
+use super::terms::{Step, last_term, next_step};
 use crate::protocol::scrub::Scrubber;
 use crate::protocol::{NamedStorage, Pool, Stopping, stop_catalogs};
 use crate::runtime::{BoxFuture, Runtime, block_on};
@@ -86,13 +100,154 @@ const HELD_PAUSE: Duration = Duration::from_millis(10);
 /// Opens a stream of bytes to the peer.
 pub(crate) type Dial = Arc<dyn Fn() -> BoxFuture<Result<Box<dyn Stream>, String>> + Send + Sync>;
 
-/// Opens the store of the storage again. With `true`, puts an empty standby
-/// in its place first.
-pub(crate) type Open = Arc<dyn Fn(bool) -> Result<Opened, String> + Send + Sync>;
+/// How a server opens the store of a storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Opens {
+    /// As it is: a standby, an empty store that becomes one, or a store that
+    /// a person promotes.
+    Kept,
+    /// As an empty standby, in the place of the store.
+    Copies,
+    /// As the store of a leader in this term. The store gets the term when
+    /// its last one is lower. It waits for its standby.
+    Leads { term: u64 },
+}
+
+/// The stores of a server, by the number of their storage. Each call blocks.
+pub(crate) trait Stores: Send + Sync + 'static {
+    /// Return the state of the closed store, or `None` when no store exists.
+    fn standing(&self, n: usize) -> Result<Option<Standing>, String>;
+
+    /// Cut the closed store after `after`, for the leader with `terms`
+    /// (`Store::cut`).
+    fn cut(&self, n: usize, after: Tid, terms: &[Term]) -> Result<(), String>;
+
+    /// Open the store.
+    fn open(&self, n: usize, how: Opens) -> Result<Opened, String>;
+
+    /// Tell a person what the server does with the store.
+    fn shows(&self, n: usize, shown: Shown);
+}
+
+/// What a server does with a store while it does not lead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// The store follows the peer.
+    Standby,
+    /// The server waits, for this reason.
+    Waiting(String),
+    /// The store cannot follow the peer without a person, for this reason.
+    Stopped(String),
+}
+
+/// How far the stream of a standby is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// No stream, for this reason.
+    Apart(String),
+    /// The store takes the state of its leader.
+    Reads,
+    /// The store holds each commit of its leader soon after it.
+    Live,
+}
+
+/// What the role of a server and the task of a standby tell each other.
+pub(crate) struct Seat {
+    stage: watch::Sender<Stage>,
+    /// The number of times that the role asked for the lead.
+    wants: watch::Sender<u64>,
+    /// The answer to the last ask: the word of the leader, or why the stream
+    /// ended without one.
+    word: watch::Sender<Option<Result<Word, String>>>,
+    /// The time of the last message of the leader.
+    heard: Mutex<Option<Duration>>,
+}
+
+impl Seat {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stage: watch::Sender::new(Stage::Apart("no stream started yet".to_owned())),
+            wants: watch::Sender::new(0),
+            word: watch::Sender::new(None),
+            heard: Mutex::new(None),
+        })
+    }
+
+    /// Return how far the stream is.
+    pub(crate) fn stage(&self) -> Stage {
+        self.stage.borrow().clone()
+    }
+
+    /// Return the time of the last message of the leader on the clock of
+    /// `Runtime`.
+    pub(crate) fn contact(&self) -> Option<Duration> {
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn heard(&self, now: Duration) {
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    }
+
+    /// Mark that the stream got to `stage`. A stream that is not live takes
+    /// no ask, so each ask without an answer fails.
+    fn reaches(&self, stage: Stage) {
+        if *self.stage.borrow() == stage {
+            return;
+        }
+        let lost = match &stage {
+            Stage::Apart(reason) => Some(reason.clone()),
+            Stage::Reads => Some("the leader gives its state again".to_owned()),
+            Stage::Live => None,
+        };
+        self.stage.send_replace(stage);
+        if let Some(lost) = lost {
+            self.says(Err(lost));
+        }
+    }
+
+    /// Give `word` to an ask that has no answer yet.
+    fn says(&self, word: Result<Word, String>) {
+        self.word.send_if_modified(|said| {
+            let first = said.is_none();
+            if first {
+                *said = Some(word);
+            }
+            first
+        });
+    }
+
+    /// Ask the leader for the lead. `word` gives its answer.
+    pub(crate) fn asks_lead(&self) {
+        self.word.send_replace(None);
+        self.wants.send_modify(|wants| *wants += 1);
+        let stage = self.stage();
+        if stage != Stage::Live {
+            self.says(Err("the server is not in sync with its leader".to_owned()));
+        }
+    }
+
+    /// Wait for the answer to the last ask. The error says why the stream
+    /// ended without one.
+    pub(crate) async fn word(&self) -> Result<Word, String> {
+        let mut word = self.word.subscribe();
+        let said = word.wait_for(Option::is_some).await;
+        // The seat holds the sender.
+        let said = said.ok().and_then(|said| said.clone());
+        said.unwrap_or_else(|| Err("the task of the standby ended".to_owned()))
+    }
+
+    /// Wait until the role asked more than `asked` times. Return the number.
+    async fn wanted(&self, asked: u64) -> u64 {
+        let mut wants = self.wants.subscribe();
+        let wanted = wants.wait_for(|&wants| wants > asked).await;
+        // The seat holds the sender.
+        wanted.map_or(asked, |wants| *wants)
+    }
+}
 
 /// Return the dial of production. Each try resolves the host of `address`
-/// again, and tries each address that it has. It also reads the files of
-/// `tls` again.
+/// again, and tries each address that it has, `reader::TRY` for each. It
+/// also reads the files of `tls` again.
 pub(crate) fn dial(address: String, tls: Option<TlsOptions>) -> Dial {
     Arc::new(move || {
         let (address, tls) = (address.clone(), tls.clone());
@@ -100,7 +255,7 @@ pub(crate) fn dial(address: String, tls: Option<TlsOptions>) -> Dial {
             let resolve = move || reader::endpoints(&address, tls.as_ref());
             let endpoints = tokio::task::spawn_blocking(resolve).await;
             let endpoints = endpoints.map_err(|error| error.to_string())??;
-            reader::connect(&endpoints).await
+            reader::connect(&endpoints, reader::TRY).await
         })
     })
 }
@@ -127,23 +282,50 @@ impl Opened {
         }
     }
 
-    /// What the admin port reads for the metrics of the storage.
-    pub(crate) fn exported(&self) -> Exported {
-        self.storage.exported()
+    /// The storage.
+    pub(crate) fn storage(&self) -> &Arc<NamedStorage> {
+        &self.storage
     }
 
-    /// Stop what runs beside the store, wait until nothing holds the store,
-    /// and close it.
-    pub(crate) fn close(self, runtime: &dyn Runtime) {
+    /// End what runs beside the store for a standby, and wait until nothing
+    /// else holds the storage. A pack and a round of the sweep end after
+    /// their step. The store stays open.
+    pub(crate) async fn rests(&self, runtime: &dyn Runtime) {
+        self.signal();
+        while Arc::strong_count(&self.storage) > 1 {
+            runtime.sleep(HELD_PAUSE).await;
+        }
+    }
+
+    /// Return the storage for a server that leads. `rests` comes first for a
+    /// store that followed.
+    pub(crate) fn leads(self) -> Arc<NamedStorage> {
+        self.signal();
+        self.storage
+    }
+
+    fn signal(&self) {
         self.close.send_replace(true);
         self.storage.store().pack_waker().wake();
         if let Some(scrubber) = &self.scrubber {
             scrubber.signal();
         }
-        stop_catalogs(std::slice::from_ref(&self.storage));
-        let storage = sole(self.storage, runtime);
-        drop(sole(storage.into_store(), runtime));
     }
+
+    /// Stop what runs beside the store, wait until nothing holds the store,
+    /// and close it.
+    pub(crate) fn close(self, runtime: &dyn Runtime) {
+        self.signal();
+        close(self.storage, runtime);
+    }
+}
+
+/// Stop the catalog mirrors of `storage`, wait until nothing else holds its
+/// store, and close it.
+pub(super) fn close(storage: Arc<NamedStorage>, runtime: &dyn Runtime) {
+    stop_catalogs(std::slice::from_ref(&storage));
+    let storage = sole(storage, runtime);
+    drop(sole(storage.into_store(), runtime));
 }
 
 /// Wait until nothing else holds `shared`, and return what it holds.
@@ -222,14 +404,19 @@ struct Queued {
 /// A storage of a standby.
 pub(crate) struct Standby {
     pub(crate) name: String,
+    /// The number of the storage.
+    pub(crate) n: usize,
     /// The address of the peer, for the log.
     pub(crate) peer: String,
     pub(crate) dial: Dial,
-    pub(crate) open: Open,
+    pub(crate) stores: Arc<dyn Stores>,
+    pub(crate) port: Arc<Port>,
+    pub(crate) seat: Arc<Seat>,
     pub(crate) runtime: Arc<dyn Runtime>,
     /// `THREADS` threads for each storage.
     pub(crate) pool: Pool,
-    pub(crate) stopping: Stopping,
+    /// The end of the task.
+    pub(crate) ending: Stopping,
 }
 
 impl Standby {
@@ -237,40 +424,142 @@ impl Standby {
     /// close and the next open of the store.
     pub(crate) const THREADS: usize = 4;
 
-    /// Follow the leader with the store of `opened` until the server stops.
-    /// Then close the store.
-    pub(crate) async fn run(self, mut opened: Opened) {
+    /// Follow the leader until `ending`. `opened` is the open store of a
+    /// standby, or `None` for a closed store. Return the store when it is
+    /// open at the end. Nothing else holds it then.
+    pub(crate) async fn run(self, mut opened: Option<Opened>) -> Option<Opened> {
         let mut tries = Tries::new();
-        let mut stopping = self.stopping.clone();
+        let mut copies = false;
+        let mut ending = self.ending.clone();
         loop {
+            let open = match opened.take() {
+                Some(open) => open,
+                None => self.opens(copies, &mut tries).await?,
+            };
+            self.stores.shows(self.n, Shown::Standby);
             let (packs, asked) = mpsc::unbounded_channel();
             let renews = tokio::select! {
                 biased;
-                () = stopping.wait() => None,
-                renews = self.follow(&opened.storage, &packs, &mut tries) => Some(renews),
-                never = self.pack(&opened, asked) => match never {},
-                never = self.sweep(&opened) => match never {},
+                () = ending.wait() => None,
+                renews = self.follow(&open.storage, &packs, &mut tries) => Some(renews),
+                never = self.pack(&open, asked) => match never {},
+                never = self.sweep(&open) => match never {},
             };
-            let runtime = Arc::clone(&self.runtime);
-            let close = move || opened.close(&*runtime);
-            self.pool.run(&*self.runtime, close).await;
             let Some(renews) = renews else {
-                return;
+                open.rests(&*self.runtime).await;
+                return Some(open);
             };
-            opened = loop {
-                let open = Arc::clone(&self.open);
-                let next = self.pool.run(&*self.runtime, move || open(renews)).await;
-                match next.unwrap_or_else(|| Err("the open of the store panicked".to_owned())) {
-                    Ok(next) => break next,
-                    Err(error) => tries.failed(&self, error),
-                }
-                tokio::select! {
-                    biased;
-                    () = stopping.wait() => return,
-                    () = tries.pause(&*self.runtime) => {}
-                }
-            };
+            self.apart("the store opens again");
+            let runtime = Arc::clone(&self.runtime);
+            let close = move || open.close(&*runtime);
+            self.pool.run(&*self.runtime, close).await;
+            copies = renews;
         }
+    }
+
+    /// Run `work` on the stores of the server on a thread.
+    async fn on_stores<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&dyn Stores, usize) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (stores, n) = (Arc::clone(&self.stores), self.n);
+        let done = self.pool.run(&*self.runtime, move || work(&*stores, n));
+        let panicked = || Err("the work on the store panicked".to_owned());
+        done.await.unwrap_or_else(panicked)
+    }
+
+    /// Open the closed store, with an empty standby in its place when
+    /// `copies` says so. Try again until it is open. Return `None` when the
+    /// task ends first. No work on the store runs then.
+    async fn opens(&self, mut copies: bool, tries: &mut Tries) -> Option<Opened> {
+        let mut ending = self.ending.clone();
+        loop {
+            // The next try reads what the last one left.
+            let how = match std::mem::take(&mut copies) {
+                true => Ok(Opens::Copies),
+                false => self.returns().await,
+            };
+            let opened = match how {
+                Ok(_) if ending.is_set() => return None,
+                Ok(how) => self.on_stores(move |stores, n| stores.open(n, how)).await,
+                Err(reason) => Err(reason),
+            };
+            match opened {
+                Ok(opened) => {
+                    self.port.opened(self.n, opened.storage.store());
+                    return Some(opened);
+                }
+                Err(reason) => tries.failed(self, reason),
+            }
+            tokio::select! {
+                biased;
+                () = ending.wait() => return None,
+                () = tries.pause(&*self.runtime) => {}
+            }
+        }
+    }
+
+    /// Return how to open the closed store so that it can follow. A store
+    /// that led asks the leader first, and does the step of
+    /// `terms::next_step`.
+    async fn returns(&self) -> Result<Opens, String> {
+        let own = self.on_stores(|stores, n| stores.standing(n)).await?;
+        self.port.closed(self.n, own.clone());
+        let Some(own) = own.filter(led) else {
+            return Ok(Opens::Kept);
+        };
+        let started = async {
+            let stream = (self.dial)().await?;
+            let hello = hello(self.name.clone(), &own);
+            let runtime = Arc::clone(&self.runtime);
+            let (_, _, welcome) = Reader::start(stream, hello, runtime).await?;
+            Ok::<_, String>(welcome)
+        };
+        let mut ending = self.ending.clone();
+        let welcome = tokio::select! {
+            biased;
+            () = ending.wait() => return Err("the server changes its role".to_owned()),
+            welcome = started => welcome?,
+        };
+        if let Follows::Refused(refusal) = &welcome.follows {
+            return Err(self.refused(refusal));
+        }
+        match next_step(&own, &welcome) {
+            Step::Follow => Ok(Opens::Kept),
+            Step::Copy => Ok(Opens::Copies),
+            Step::Stop(reason) => Err(self.stopped(reason)),
+            Step::Cut(after) => {
+                tracing::warn!(
+                    storage = self.name.as_str(),
+                    peer = self.peer.as_str(),
+                    last_tid = own.last.repr().as_str(),
+                    cut_after = after.repr().as_str(),
+                    "the store led before its peer: it becomes a standby, and the commits after \
+                     cut_after go. No client saw them"
+                );
+                let cut = move |stores: &dyn Stores, n| stores.cut(n, after, &welcome.terms);
+                self.on_stores(cut).await?;
+                Ok(Opens::Kept)
+            }
+        }
+    }
+
+    /// Take a refusal of the leader. Return its text.
+    fn refused(&self, refusal: &Refusal) -> String {
+        // These servers can change their role.
+        self.stores
+            .shows(self.n, Shown::Waiting(refusal.text.clone()));
+        reader::refused(refusal)
+    }
+
+    /// Tell that a store that led cannot follow, for `reason`.
+    fn stopped(&self, reason: String) -> String {
+        self.stores.shows(self.n, Shown::Stopped(reason.clone()));
+        reason
+    }
+
+    fn apart(&self, reason: &str) {
+        self.seat.reaches(Stage::Apart(reason.to_owned()));
     }
 
     /// Follow the leader until the store must open again. Return true when
@@ -297,6 +586,7 @@ impl Standby {
                 Lost::Leader(reason) => (reason, false),
                 Lost::Store(reason) => (reason, true),
             };
+            self.apart(&reason);
             tries.failed(self, reason);
             tries.pause(&*self.runtime).await;
             if opens {
@@ -326,16 +616,23 @@ impl Standby {
     ) -> Result<Infallible, Lost> {
         let stream = (self.dial)().await.map_err(Lost::Leader)?;
         let name = self.name.clone();
-        let hello = move |storage: &NamedStorage| hello(name, storage.store());
+        let hello = move |storage: &NamedStorage| hello(name, &standing(storage.store()));
         let hello = self.on_store(storage, hello).await?;
         let started = Reader::start(stream, hello, Arc::clone(&self.runtime)).await;
         let (reader, confirms, welcome) = started.map_err(Lost::Leader)?;
-        let copies = match welcome.follows {
-            Follows::Follow => false,
-            Follows::Copy => true,
-            Follows::Cut(_) | Follows::Refused(_) => {
-                let reason = "the leader gives no stream that this build follows";
-                return Err(Lost::Leader(reason.to_owned()));
+        if let Follows::Refused(refusal) = &welcome.follows {
+            return Err(Lost::Leader(reader::refused(refusal)));
+        }
+        let answer = welcome.clone();
+        let step = move |storage: &NamedStorage| next_step(&standing(storage.store()), &answer);
+        let copies = match self.on_store(storage, step).await? {
+            Step::Follow => false,
+            Step::Copy => true,
+            Step::Stop(reason) => return Err(Lost::Leader(reason)),
+            // Only a store that led cuts, and it is closed.
+            Step::Cut(_) => {
+                let reason = "the store of the server is no standby";
+                return Err(Lost::Store(reason.to_owned()));
             }
         };
         let identity = welcome.identity.ok_or_else(|| {
@@ -344,7 +641,6 @@ impl Standby {
         let start = move |storage: &NamedStorage| {
             let store = storage.store();
             if copies && store.last_transaction() != Tid::ZERO {
-                store.may_follow(identity, &welcome.terms)?;
                 return Ok(None);
             }
             let apply = store.follow(identity, &welcome.terms, welcome.watermark)?;
@@ -361,8 +657,9 @@ impl Standby {
             "the standby reads the stream of its leader"
         );
         lag.leader(welcome.last);
+        self.seat.reaches(Stage::Reads);
         let (sender, queue) = mpsc::unbounded_channel();
-        let mut read = pin!(read(reader, sender, lag));
+        let mut read = pin!(read(reader, sender, lag, &self.seat, &*self.runtime));
         let mut applied = pin!(self.apply(storage, apply, queue, confirms, packs, tries));
         let reason = tokio::select! {
             biased;
@@ -388,11 +685,28 @@ impl Standby {
         tries: &mut Tries,
     ) -> Result<(), Lost> {
         let mut whole = false;
-        while let Some(first) = queue.recv().await {
+        let mut asked = *self.seat.wants.borrow();
+        loop {
+            let first = tokio::select! {
+                biased;
+                first = queue.recv() => first,
+                now = self.seat.wanted(asked), if whole => {
+                    asked = now;
+                    // The end of the connection shows in the read.
+                    let _ = confirms.lead().await;
+                    continue;
+                }
+            };
+            let Some(first) = first else {
+                break;
+            };
             let mut parts = vec![first];
             while let Ok(next) = queue.try_recv() {
                 parts.push(next);
             }
+            let words =
+                |queued: &mut Queued| matches!(queued.part, Part::Yours(_) | Part::Stays(_));
+            let words: Vec<_> = parts.extract_if(.., words).collect();
             // The store syncs a blob file with its transaction only.
             let last = parts.iter().rev();
             let number = last
@@ -409,9 +723,19 @@ impl Standby {
                 // `run` holds the receiver.
                 let _ = packs.send(pack);
             }
+            // The store holds each transaction before the answer now.
+            for queued in words {
+                match queued.part {
+                    Part::Yours(last) => self.seat.says(Ok(Word::Yours(last))),
+                    Part::Stays(reason) => self.seat.says(Ok(Word::Stays(reason))),
+                    _ => {}
+                }
+            }
             if !apply.is_live() {
+                self.seat.reaches(Stage::Reads);
                 continue;
             }
+            self.seat.reaches(Stage::Live);
             if !std::mem::replace(&mut whole, true) {
                 *tries = Tries::new();
                 tracing::info!(
@@ -472,24 +796,36 @@ impl Standby {
     }
 }
 
+/// Tell if a server led the store `own`, or can have led it. Such a store
+/// can hold commits that no client saw and that no other server has.
+pub(super) fn led(own: &Standing) -> bool {
+    own.standby.is_none() && (own.last != Tid::ZERO || !own.terms.is_empty())
+}
+
 /// Return the `hello` of the standby `store` of the storage `name`.
-fn hello(name: String, store: &Store) -> Hello {
-    let last = store.last_transaction();
+pub(super) fn hello(name: String, store: &Standing) -> Hello {
     Hello {
         version: VERSION,
         format: String::from_utf8_lossy(FORMAT_NAME).into_owned(),
         storage: name,
         // An empty store takes the identity of its leader.
-        identity: (last != Tid::ZERO).then(|| store.identity()),
-        term: store.terms().last().map_or(0, |term| term.term),
-        last,
+        identity: (store.last != Tid::ZERO).then_some(store.identity),
+        term: last_term(&store.terms),
+        last: store.last,
         standby: true,
+        asks: false,
     }
 }
 
 /// Read the parts of the stream into `queue` until the stream ends. Return
 /// why it ended.
-async fn read(mut reader: Reader, queue: UnboundedSender<Queued>, lag: &Lag) -> String {
+async fn read(
+    mut reader: Reader,
+    queue: UnboundedSender<Queued>,
+    lag: &Lag,
+    seat: &Seat,
+    runtime: &dyn Runtime,
+) -> String {
     let room = Arc::new(Semaphore::new(QUEUE));
     loop {
         let part = match reader.next().await {
@@ -497,6 +833,7 @@ async fn read(mut reader: Reader, queue: UnboundedSender<Queued>, lag: &Lag) -> 
             Err(reason) => return reason,
         };
         lag.heard();
+        seat.heard(runtime.now());
         if let Part::Beat(last) = part {
             lag.leader(last);
             continue;
@@ -523,7 +860,7 @@ fn weight(part: &Part) -> (u64, usize) {
     match part {
         Part::Blob { bytes, .. } => (0, bytes.len()),
         Part::Streamed(part) => (u64::from(matches!(part, Streamed::Commit(_))), part.size()),
-        Part::Beat(_) => (0, 0),
+        Part::Beat(_) | Part::Yours(_) | Part::Stays(_) => (0, 0),
     }
 }
 
@@ -563,7 +900,7 @@ fn take(storage: &NamedStorage, apply: &mut Apply, parts: Vec<Queued>) -> Result
                 }
                 ready.push(part);
             }
-            Part::Beat(_) => {}
+            Part::Beat(_) | Part::Yours(_) | Part::Stays(_) => {}
         }
     }
     packs.extend(store.apply(apply, ready)?);
@@ -782,8 +1119,27 @@ mod tests {
         stop_catalogs(&[Arc::new(link.leader), Arc::new(link.standby)]);
     }
 
-    /// The task sweeps the store while it has no leader. Its stop closes the
-    /// store.
+    /// A server without a store that the task can open again.
+    struct NoStores;
+
+    impl Stores for NoStores {
+        fn standing(&self, _: usize) -> Result<Option<Standing>, String> {
+            Ok(None)
+        }
+
+        fn cut(&self, _: usize, _: Tid, _: &[Term]) -> Result<(), String> {
+            Err("no cut".to_owned())
+        }
+
+        fn open(&self, _: usize, _: Opens) -> Result<Opened, String> {
+            Err("no open".to_owned())
+        }
+
+        fn shows(&self, _: usize, _: Shown) {}
+    }
+
+    /// The task sweeps the store while it has no leader. Its end gives the
+    /// store back.
     #[tokio::test]
     async fn a_standby_sweeps_its_store_until_the_stop() {
         let dir = fresh_dir("standby-sweep");
@@ -803,17 +1159,20 @@ mod tests {
 
         let store = Arc::downgrade(store);
         let clock = Clock::new();
-        let (stop, stopping) = Stopping::new();
+        let (stop, ending) = Stopping::new();
         let standby = Standby {
             name: "1".to_owned(),
+            n: 0,
             peer: "no peer".to_owned(),
             dial: Arc::new(|| Box::pin(std::future::pending())),
-            open: Arc::new(|_| Err("no open".to_owned())),
+            stores: Arc::new(NoStores),
+            port: Port::new(["1".to_owned()]),
+            seat: Seat::new(),
             runtime: Arc::new(clock.clone()),
             pool: Pool::new(NonZeroUsize::new(Standby::THREADS).unwrap()),
-            stopping,
+            ending,
         };
-        let task = tokio::spawn(standby.run(Opened::new(storage, None)));
+        let task = tokio::spawn(standby.run(Some(Opened::new(storage, None))));
         let swept = async {
             while store.upgrade().is_none_or(|store| keys(&store) > 0) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -821,7 +1180,11 @@ mod tests {
         };
         clock.pass(SWEEP_INTERVAL, swept).await;
         stop.send(true).unwrap();
-        clock.pass(HELD_PAUSE, task).await.unwrap();
+        let opened = clock.pass(HELD_PAUSE, task).await.unwrap();
+        // The task gives its store back.
+        let opened = opened.expect("the store was open");
+        assert_eq!(Arc::strong_count(opened.storage()), 1);
+        opened.close(&clock);
         assert!(store.upgrade().is_none(), "the store is still open");
     }
 }

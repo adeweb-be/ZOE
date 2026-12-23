@@ -16,7 +16,7 @@ use super::failures::AcceptFailures;
 use super::listener::{Tasks, spawn_counted};
 use crate::protocol::Stopping;
 use crate::protocol::newcomer::{self, Newcomer, Newcomers};
-use crate::replication::{self, Leader, Security};
+use crate::replication::{self, Port, Security};
 use crate::runtime::{Runtime, Tokio};
 use crate::tls::Tls;
 
@@ -24,7 +24,7 @@ use crate::tls::Tls;
 /// the listener.
 pub(super) async fn accept(
     listener: TcpListener,
-    leader: Arc<Leader>,
+    port: Arc<Port>,
     tls: Option<Arc<Tls>>,
     mut stopping: Stopping,
     tasks: Arc<Tasks>,
@@ -57,7 +57,7 @@ pub(super) async fn accept(
         let connection = serve(
             stream,
             peer,
-            Arc::clone(&leader),
+            Arc::clone(&port),
             tls.clone(),
             newcomer,
             stopping.clone(),
@@ -71,7 +71,7 @@ pub(super) async fn accept(
 async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
-    leader: Arc<Leader>,
+    port: Arc<Port>,
     tls: Option<Arc<Tls>>,
     newcomer: Newcomer,
     mut stopping: Stopping,
@@ -84,7 +84,7 @@ async fn serve(
             stream,
             peer,
             Security::Plain,
-            leader,
+            port,
             newcomer,
             stopping,
             Arc::new(Tokio),
@@ -109,7 +109,7 @@ async fn serve(
                 stream,
                 peer,
                 Security::Tls { read_only },
-                leader,
+                port,
                 newcomer,
                 stopping,
                 Arc::new(Tokio),

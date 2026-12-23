@@ -197,11 +197,13 @@ The mode does not survive a restart: a server that starts serves every storage. 
 
 ## A leader and its standby
 
-A second server can follow the first one and keep a second copy of its stores (ADR 0075). The first server is the leader: it serves the clients, and a commit waits until the second one holds it too. The second one is its standby.
+A second server can follow the first one and keep a second copy of its stores (ADR 0075). The first server is the leader: it serves the clients, and a commit waits until the second one holds it too. The second one is its standby. When the leader is gone, a person promotes the standby with one command, and the clients find it by themselves.
 
-**What is not built yet.** No command turns the standby into a leader, and its store does not open for writes without `--peer`. So keep your [backups](backup-restore.md).
+**What a pair does not do.** No standby takes the lead by itself: two hosts have no referee, so only a person can know that the other one is stopped. A standby serves no reads and no backup. A pair does not replace your [backups](backup-restore.md): a wrong write reaches both stores.
 
-Give each server a [replication port](../reference/protocol.md#the-replication-port), and the address of the replication port of the other one. Start the server that holds the stores first:
+### Make a pair
+
+You need two hosts, and a server that runs on the first one or a new store. Give each server a [replication port](../reference/protocol.md#the-replication-port), and the address of the replication port of the other one. Use fixed ports. Both servers have the same options, with the addresses changed:
 
 ```sh
 zoe serve --path var/zoe --listen 192.0.2.10:8100 --admin-listen 127.0.0.1:8101 \
@@ -209,19 +211,44 @@ zoe serve --path var/zoe --listen 192.0.2.10:8100 --admin-listen 127.0.0.1:8101 
   --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem --peer-tls-ca server-ca.pem
 ```
 
-Start the standby on the other host with an empty store and the same options, with the addresses changed. It writes:
+1. Start the second server with an empty directory. It creates its stores and waits for a leader. It writes:
 
-```text
-admin 127.0.0.1:8101
-standby 192.0.2.10:8102
-```
+   ```text
+   admin 127.0.0.1:8101
+   standby 192.0.2.10:8102
+   ```
 
-- **The role comes from the stores.** A server whose stores are empty, or are the stores of a standby, follows its peer. Another server leads. It does not ask its peer first, so never start two servers with `--peer` on two copies of one store: both would lead. Two servers whose stores are all empty wait for each other: start the first one once without `--peer`, and commit.
+2. Restart the first server with the new options. It asks its peer, and leads, because it holds the stores. It opens its port after `--replication-timeout` at the latest, and goes on alone while the second server copies the stores.
+3. Wait for `zoe_replication_in_sync` 1 on the first server. From then on, each commit waits for the standby.
+4. Give each client [both addresses](clients.md#two-servers). An instance needs a restart for that.
+
+When both directories are new, no server leads by itself: run `zoe admin promote --admin 127.0.0.1:8101` on one of them.
+
+- **A copy that you make yourself.** For a large store, you can stop the first server and copy its directories to the second host. Then start the first server alone and wait until it takes clients. Start the second one after that: it follows from its last transaction. Never start the two copies at the same time before that: each would wait for the other, or both would lead when they do not reach each other.
 - **The storages.** Each storage of the standby follows the storage of the same name. A server has one role for all of them.
 - **The certificate.** With `--tls-cert`, the standby shows its own certificate to its leader. So the CA of `--tls-client-ca` of the leader must sign it too. A certificate of `--tls-read-only-client-ca` is enough for a backup only: the leader refuses such a standby.
+- **Qdrant.** With `--vector-backend qdrant`, give each server its own `--qdrant-prefix` when both use one Qdrant.
 - A fork, `--read-only` and `--shared-blob-dir` do not go with `--peer`.
 
-Give the replication port TLS and a client CA. Whoever connects as the standby can read the stores, and can confirm a commit that no other server holds.
+Give the replication port TLS and a client CA. Whoever connects as the standby can read the stores, can confirm a commit that no other server holds, and can make the leader close its clients.
+
+### Who leads after a start
+
+A server with a peer asks its peer before it opens its stores. The first line that holds counts:
+
+| The stores of the server | The peer | The server |
+| --- | --- | --- |
+| are those of a standby, or are all empty | any | follows, and never leads without a promotion |
+| never had a peer | does not answer, or is empty | leads |
+| never had a peer | holds stores that never had a peer | waits: a person must name the leader |
+| led before | does not answer | waits |
+| led before | was promoted since | follows it (see [The old leader comes back](#the-old-leader-comes-back)) |
+| led before | is its standby, or is empty | leads |
+| led before | led in the same term | waits |
+
+So after a power cut of both hosts, the old leader waits until the other host is up, and then leads. When the other host does not come back, promote the server that waits, with `--leader-is-stopped`.
+
+A server that waits serves no client. `/healthz` gives 200 and `/readyz` gives 503, both with the line `1: waiting: ` and the reason. It asks its peer again every 2 seconds.
 
 ### A commit waits for the standby
 
@@ -236,7 +263,7 @@ It does this for all its storages at once, also when only one of them lost its s
 
 **When the standby is back**, it copies what it misses. The leader waits for its confirmations again before it removes the row. An INFO line says so, and the metric is 1.
 
-**The start.** The leader opens its ports for the clients when the standby holds the whole store, or after `--replication-timeout`. Until then, `/readyz` gives 503. A leader that acknowledged alone before its stop does so at once at its next start.
+**The start.** The leader opens its ports for the clients when the standby holds the whole store, or after `--replication-timeout`. Until then, `/readyz` gives 503. A leader that acknowledged alone before its stop does so at once when it leads again.
 
 **A stop and a drain** wait for the last confirmations, a stop inside `--shutdown-timeout` and a drain inside `--timeout`. A commit that nobody confirmed by then gets no reply. It stays in the store, and waits for the standby again at the next start.
 
@@ -250,13 +277,82 @@ A larger `--replication-timeout` holds the site longer when the standby stops. A
 
 ### A standby
 
-- **The ports.** The standby opens its admin port only. `/healthz` gives 200, and `/readyz` gives 503, both with the line `1: standby`. Use `/healthz` for a liveness probe. The feed and the admin calls give 503 with the code `standby`.
+- **The ports.** The standby opens its admin port and its replication port. It holds the addresses of its ZEO port and of its MCP listener, and refuses each connection there. `/healthz` gives 200, and `/readyz` gives 503, both with the line `1: standby`. Use `/healthz` for a liveness probe. The feed and the admin calls give 503 with the code `standby`, except `zoe admin promote`.
 - **A pack** of the leader runs on the standby after it, with the option `--pack-gc` of the leader. Give both servers the same options. A server that was away during a pack asks its own `--pack-gc`.
 - **A standby that was away** follows from its last transaction. When a pack of the leader removed what it misses, it drops its store and copies the store of the leader again. The log says so at WARN. The copy needs the time and the network of the whole store.
 - **Its work.** The standby keeps its own catalog mirrors, text indexes and vector indexes, so it needs the memory of the leader. It removes the expired keys and the read messages itself, so its clock must be right. It embeds nothing: the vectors come from the leader. With Qdrant, give each server its own `--qdrant-prefix`, or both write the same collections.
 - **Encryption.** Each store has its own key, and an encrypted leader needs TLS on the port. When only the standby is encrypted, it holds no vectors.
 
 [Monitoring](monitoring.md#the-lag-of-a-standby) gives the metrics of the lag.
+
+### Change the leader
+
+`zoe admin promote` makes a server lead. Run it against the server that must lead, not against the leader:
+
+```sh
+zoe admin promote --admin 127.0.0.1:8101
+```
+
+It prints the new term and the last transaction of each storage before it, and exits with 0 when the server takes clients:
+
+```json
+{"storages":[{"last_tid":"0x03f1a2b3c4d5e6f7","storage":"1"}],"term":2}
+```
+
+**The leader runs.** The command loses nothing. The leader takes no new transaction, and lets the voted ones end, for its `--shutdown-timeout` at most. It waits until the standby holds its last commit, closes its clients, and becomes the standby. The clients connect to the new leader within a few seconds. An open transaction that did not vote fails, and its request runs again.
+
+**To upgrade both servers:**
+
+1. Look for `zoe_replication_in_sync` 1 on the leader.
+2. Upgrade and restart the standby. When this takes longer than `--replication-timeout`, the leader goes on alone meanwhile. Upgrade the standby first: a build follows a leader of the version before it.
+3. Wait for `zoe_replication_in_sync` 1 on the leader again.
+4. Run `zoe admin promote` against the standby.
+5. Upgrade and restart the old leader, which is the standby now. Wait for `zoe_replication_in_sync` 1 on the new leader.
+
+**The leader is gone.** The command fails, and its message gives the time of the last contact and the last transaction of each storage. The other server can still run and acknowledge commits alone, when only the network between the two hosts is broken. So first look at that server:
+
+1. Make sure that it is stopped: stop the service, or turn the host off. Keep it from starting again by itself until the new leader runs.
+2. Promote the standby:
+
+   ```sh
+   zoe admin promote --admin 127.0.0.1:8101 --leader-is-stopped
+   ```
+
+The server serves the clients at once. It acknowledges alone until a standby is in sync, so bring the second server back soon. The new leader holds each commit that a client saw, unless the old one acknowledged alone before it stopped: its log then has the line `the server acknowledges the commits alone`.
+
+Never say `--leader-is-stopped` of a server that runs. The two servers would then both take commits, and one of them loses its own at the end.
+
+### The old leader comes back
+
+Start the old server with the same options. It asks its peer, sees that it was replaced, and follows:
+
+- **Its last commits were confirmed.** It goes on from there.
+- **It holds commits that no standby confirmed.** No client got a reply for them. The server removes them and follows, or copies the whole store when it cannot remove them alone. The log says so at WARN.
+- **It acknowledged alone before it stopped.** Clients saw commits that the new leader does not have. The server changes nothing and serves no client. `/healthz` has the line `1: stopped: ` and the reason, and the log has it too. The process keeps running, so that a service manager does not start it again and again.
+
+For the last case, choose which commits to keep:
+
+- **Those of the new leader**: stop the old server, move its directories away, and start it with empty ones. It copies the stores. Keep the old directories: `zoe convert`, `zoe export` and Loupe read what is only there.
+- **Those of the old server**: stop the new leader first. Then promote the old one with `--leader-is-stopped`, and start the other one with empty directories. The commits since the failover are then only in the directories that you moved away.
+
+### When a promotion is refused
+
+The command exits with 1, and its message has a code and the reason:
+
+| Code | What to do |
+| --- | --- |
+| `leads` | Nothing: the server leads. |
+| `no_answer` | Look at the leader. When it is stopped, add `--leader-is-stopped`. |
+| `leader_answers` | The other server runs. When it leads, run the command without `--leader-is-stopped`. When it changes its role now, run the same command again. When its store does not open, stop that server, then add `--leader-is-stopped`. |
+| `not_in_sync` | The leader runs, and this server does not hold all its commits. Wait for `zoe_replication_in_sync` 1 on the leader. |
+| `not_whole` | A copy or a catch-up stopped in its middle. Only the leader can end it: start the leader. Without the leader, [restore](backup-restore.md) the last backup. |
+| `leader_stays` | The leader could not give the lead away, and goes on. The message gives the reason, such as a storage in maintenance mode or a transaction that did not end. Run the command again. |
+| `behind` | Both servers are standbys, and the other one holds more. Promote the other one. |
+| `identity` | The peer holds another store. Look at `--peer` and at the directories. |
+| `busy`, `stopping` | A server changes its role or stops. Run the command again. |
+| `failed` | The message gives the error of the store. |
+
+When the connection breaks in the middle of a switchover, both servers can be standbys, and none leads. Run `zoe admin promote` on one of them. When the other one holds more, the command names it.
 
 ## Stop
 

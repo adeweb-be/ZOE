@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream};
+use tokio::sync::watch;
 use zoe_client::liveness;
 
 use super::Address;
@@ -157,9 +158,20 @@ fn bind_unix(path: &Path) -> io::Result<(UnixListener, Option<SocketFile>)> {
     Ok((listener, file))
 }
 
-/// Listen on `addr`. The socket takes SO_REUSEADDR, so a restarted server
-/// binds the same port at once.
+/// Listen on `addr`.
 pub(super) fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    listen(reserve(addr)?)
+}
+
+/// Listen on the address of `socket`.
+pub(super) fn listen(socket: TcpSocket) -> io::Result<TcpListener> {
+    socket.listen(1024)
+}
+
+/// Take the address `addr`, and refuse each connection until `listen`. The
+/// socket takes SO_REUSEADDR, so a restarted server binds the same port at
+/// once.
+pub(super) fn reserve(addr: SocketAddr) -> io::Result<TcpSocket> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -167,7 +179,7 @@ pub(super) fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
     };
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
-    socket.listen(1024)
+    Ok(socket)
 }
 
 /// Accept clients until `stopping` tells that the server stops. Then drop
@@ -263,18 +275,20 @@ pub(super) async fn accept(
 
 /// Spawn `connection` on tokio, and count it in `tasks` while it runs. The
 /// count starts before the spawn, so a stop waits for the connection. A
-/// drain that drops the task of the connection through `stopping` drops
-/// it as the stop of the runtime does.
+/// drain that drops the task of the connection through `stopping`, and
+/// `Tasks::drop_all`, drop it as the stop of the runtime does.
 pub(super) fn spawn_counted(
     tasks: &Arc<Tasks>,
     stopping: Stopping,
     connection: impl Future<Output = ()> + Send + 'static,
 ) {
     let running = tasks.start();
+    let mut dropped = tasks.dropped.subscribe();
     tokio::spawn(async move {
         tokio::select! {
             biased;
             () = stopping.dropped() => {}
+            Ok(_) = dropped.wait_for(|dropped| *dropped) => {}
             () = connection => {}
         }
         drop(running);
@@ -333,6 +347,8 @@ async fn serve_tls(
 pub(super) struct Tasks {
     running: Mutex<usize>,
     ended: Condvar,
+    /// True once each connection must drop.
+    dropped: watch::Sender<bool>,
 }
 
 /// The mark of a task that runs. Its drop counts the end of the task. When
@@ -354,6 +370,11 @@ impl Tasks {
             .wait_timeout_while(self.lock(), timeout, |running| *running > 0)
             .unwrap_or_else(PoisonError::into_inner);
         *running
+    }
+
+    /// Drop the task of each connection.
+    pub(super) fn drop_all(&self) {
+        self.dropped.send_replace(true);
     }
 
     fn lock(&self) -> MutexGuard<'_, usize> {

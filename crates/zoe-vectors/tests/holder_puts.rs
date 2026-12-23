@@ -13,10 +13,15 @@
 //! - A put of another provider drops the index, and the backend outside the
 //!   process does not drop its vectors. The process ends before the load
 //!   after the pass.
+//! - A cut removes the last commits of the store of an old leader, then the
+//!   store gets later commits. The index holds the vectors of a commit that
+//!   went, in its file or in the backend outside the process.
 //!
 //! Each text is one passage. The vectors are directions in the plane, so a
 //! search with the vector of a put gives its text the score 1.
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -25,8 +30,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zoe_core::testing::fresh_dir;
-use zoe_core::{Flavour, Oid, Passage, Store, Tid, VectorEncoding};
-use zoe_vectors::builtin::{Builtin, Settings, Way};
+use zoe_core::{Flavour, Oid, Options, Passage, Store, Term, Tid, VectorEncoding, WriteLog};
+use zoe_vectors::builtin::{Builtin, Settings, Way, file};
 use zoe_vectors::index::external::{External, Head, LabelsOf};
 use zoe_vectors::index::{
     Hints, Hit, Holder, HolderConfig, HolderHooks, IndexCounts, IndexError, IndexId, Opener,
@@ -562,4 +567,79 @@ fn a_backend_whose_drop_failed_gives_the_vectors_of_the_new_provider_alone() {
     wait_hit(&store, &holder, 3, recut(3), "the next open");
     holder.stop();
     assert_eq!(outside.drops.load(Ordering::SeqCst), drops);
+}
+
+/// Copy the files of `from` to the new directory `to`.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_index_with_a_commit_that_a_cut_removed_is_built_again() {
+    let _watch = watchdog();
+    for outside in [None, Some(Outside::new(None))] {
+        let dir = fresh_dir("vectors-cut");
+        let (old, copy) = (dir.path().join("old"), dir.path().join("copy"));
+        // The commits stay in the log, so a cut can remove them.
+        let options = Options {
+            open_standby: true,
+            write_log: WriteLog {
+                fold_bytes: 1 << 40,
+                fold_age: Duration::from_secs(3600),
+                backlog_bytes: 1 << 41,
+                ..WriteLog::default()
+            },
+            ..Options::default()
+        };
+        let store = Arc::new(Store::open_with(&old, options.clone()).unwrap());
+        commit(&store, NAMESPACE, POLICY);
+        pass_ended(&store, POLICY);
+        let kept = texts(&store, 1..=2);
+        put(&store, 1, kept, vector(1));
+        put(&store, 2, kept, vector(2));
+        let lost = texts(&store, 3..=3);
+        put(&store, 3, lost, vector(3));
+        let holder = start(&store, &old, HolderHooks::default(), outside.as_ref());
+        wait_hit(&store, &holder, 3, vector(3), "the old leader");
+        holder.stop();
+        // The copy is what a kill of the old leader leaves.
+        store.sync().unwrap();
+        copy_tree(&old, &copy);
+        let in_file = file::path(&copy, CATALOG, INDEX, MODEL).exists();
+        assert_eq!(in_file, outside.is_none());
+
+        let before = Tid(kept);
+        Store::cut(&copy, &options, before, &[Term { term: 1, before }]).unwrap();
+        let store = Arc::new(Store::open_with(&copy, options).unwrap());
+        store.promote(2).unwrap();
+        let later = texts(&store, 4..=4);
+        assert!(lost < later);
+        put(&store, 4, later, vector(4));
+        let holder = start(&store, &copy, HolderHooks::default(), outside.as_ref());
+        wait_hit(&store, &holder, 4, vector(4), "the new commit");
+        let answer = holder
+            .search(&Query {
+                catalog: CATALOG,
+                index: None,
+                model: None,
+                vector: &vector(3),
+                want: Want { k: 10, passages: 1 },
+                prefilter: Prefilter::All,
+                hints: Hints::default(),
+                before: later + 1,
+            })
+            .unwrap();
+        let rids: BTreeSet<i32> = answer.hits.iter().map(|hit| hit.rid).collect();
+        assert_eq!(rids, BTreeSet::from([1, 2, 4]));
+        holder.stop();
+    }
 }

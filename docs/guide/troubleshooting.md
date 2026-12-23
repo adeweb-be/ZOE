@@ -271,6 +271,9 @@ A server with `--peer` waited `--replication-timeout` for its standby. The line 
 | Body | Cause | Fix |
 | --- | --- | --- |
 | `starting` | the stores still open. An open after a crash repairs the database file and takes longer. With `--peer`, the server also waits for its standby, `--replication-timeout` at most. | Wait. Give the startup probe time. |
+| `NAME: standby` | the server is the standby of a pair. | Nothing: send the clients to both servers. Without a leader, [promote](server.md#change-the-leader) it. |
+| `NAME: waiting: REASON` | a server with `--peer` led before, and cannot know if it was replaced: the peer does not answer, or both servers led. | Start the other server. When it does not come back, promote this one with `--leader-is-stopped` (see [Who leads after a start](server.md#who-leads-after-a-start)). |
+| `NAME: stopped: REASON` | the store cannot follow the new leader without a loss, or it does not open. | Read the reason (see [The old leader comes back](server.md#the-old-leader-comes-back)). |
 | `stopping` | the server got SIGTERM or SIGINT | Nothing: the readiness probe keeps the clients away during the stop. |
 | `NAME: draining` | a `zoe admin drain` of the storage runs | Wait for its report. |
 | `NAME: drained` | the storage is in maintenance mode | Resume it: `zoe admin resume --admin HOST:PORT --storage-name NAME` (see [Maintenance mode](server.md#maintenance-mode)). |

@@ -24,7 +24,7 @@ On an address that is not loopback, the port checks no `Host`, because it does n
 | Path | 200 when | 503 when |
 | --- | --- | --- |
 | `/healthz` | every store is open | the stores still open |
-| `/readyz` | every store is open and ready | the stores still open; the server stops; a storage drains or is drained; the lock table of a store held entries at the open; the server is [a standby](server.md#a-standby) |
+| `/readyz` | every store is open and ready | the stores still open; the server stops; a storage drains or is drained; the lock table of a store held entries at the open; the server is [a standby](server.md#a-standby), or waits for its peer |
 | `/metrics` | every store is open | the stores still open |
 
 The body of `/healthz` has one line for each storage, such as `1: open`, or the line `starting`. During a stop, `/healthz` still answers 200. The body of `/readyz` has one line for each storage, such as `1: ready`, or the line `starting` or `stopping`. A storage in [maintenance mode](server.md#maintenance-mode) answers `NAME: draining`, then `NAME: drained`. A store whose lock table held entries at the open answers `NAME: not ready: the lock table held entries at the open`; see [Troubleshooting](troubleshooting.md#readyz-answers-not-ready).
@@ -56,7 +56,7 @@ A server with `--peer` gives these metrics (see [A standby](server.md#a-standby)
 
 | Metric | Watch for |
 | --- | --- |
-| `zoe_replication_role` | a pair with no server at 1, or with two |
+| `zoe_replication_role` | a pair with no server at 1, or with two. A server that waits for its peer gives no sample |
 | `zoe_replication_last_message_seconds` | a time more than a few seconds ago: the standby lost its leader, which sends a message once a second |
 | `zoe_replication_leader_tid`, `zoe_replication_applied_tid` | two tids that stay different: the standby does not hold the last commits. Prometheus keeps about 16 digits of a tid, so compare whether they differ for long, not by how much |
 | `zoe_replication_lag_tids`, `zoe_replication_waiting_bytes` | a number that grows: the disk of the standby is slower than the commits |
@@ -85,6 +85,12 @@ Lines to look for:
 | `the standby is in sync: each commit waits for its confirmation` | the standby of a leader holds each commit again |
 | `the standby holds the store of its leader, and follows its commits` | the copy or the catch-up of [a standby](server.md#a-standby) ended |
 | `the standby does not follow its leader, and tries again` | the line gives the reason, such as a refused connection or another store at the address of the peer. The line comes once for each reason |
+| `the server waits, and serves no client` | a server with a peer cannot know if it may lead. The line gives the reason (see [Who leads after a start](server.md#who-leads-after-a-start)) |
+| `a person promoted the server` | `zoe admin promote` made the server lead |
+| `the server is a standby now, and gives the lead away` | the old leader of a switchover ended its work |
+| `another server leads in a higher term` | the server was replaced: it closed its clients, and follows its peer |
+| `the store led before its peer` | an old leader came back, and removed the commits after `cut_after`, which no client saw |
+| `the peer leads too, in the same term` | two servers lead one store. Stop one of them (see [Change the leader](server.md#change-the-leader)) |
 | `the leader packed what the standby misses: a new copy replaces the store` | the standby was away during a pack, and copies the whole store again |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.

@@ -35,16 +35,26 @@
 //! timeout at the latest. A store that holds the row `solo` is alone at
 //! once, and the other stores of the server too.
 //!
+//! **The lead goes to the standby** (section 6). The standby asks for the
+//! lead on the connection of each storage. The role of the server first ends
+//! the work of its clients. Then `give_away` checks that the standby holds
+//! each commit, and writes the row `standby` into each store, in one piece of
+//! work on the thread of the steps. So no step puts the server alone between
+//! the check and the row. After the row, no step can: a standby takes no row
+//! `solo`. The answer (`Word`) goes to the standby after that.
+//!
 //! The code reaches its tasks, its threads and the time only through
 //! `Runtime`.
 
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
-use zoe_core::{Store, Tid, ZoeError};
+use zoe_core::{Standby as Row, Store, Tid, ZoeError};
 
 use crate::protocol::invalidation::Invalidations;
 use crate::protocol::metrics::Metrics;
@@ -76,6 +86,25 @@ pub(super) enum What {
     Back,
 }
 
+/// The answer to a standby that asked for the lead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// The store is a standby now, and ends at this tid.
+    Yours(Tid),
+    /// The server keeps the lead, for this reason.
+    Stays(String),
+}
+
+/// Why a server does not give the lead away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// The standby lacks something. No store changed, so the server leads.
+    Leads(String),
+    /// A store did not take the row `standby`, and another one can hold it.
+    /// So the server leads no more.
+    Halted(String),
+}
+
 /// A message that waits for its confirmation.
 struct Sent {
     number: u64,
@@ -104,6 +133,10 @@ struct Link {
     confirmed: Tid,
     /// The confirmed end of each sequence that the connection gave.
     ends: HashMap<String, u64>,
+    /// The standby asked for the lead, and has no answer yet.
+    wants_lead: bool,
+    /// The answer that the connection did not write yet.
+    word: Option<Word>,
 }
 
 impl Link {
@@ -194,6 +227,8 @@ pub(crate) struct Confirmations {
     changed: Arc<Notify>,
     /// True while a standby is in sync or the server is alone.
     steady: watch::Sender<bool>,
+    /// Wakes the connection that waits for an answer to its standby.
+    said: Notify,
 }
 
 impl Confirmations {
@@ -232,6 +267,7 @@ impl Confirmations {
             runtime,
             changed,
             steady: watch::Sender::new(false),
+            said: Notify::new(),
         };
         this.look(&mut this.lock());
         this
@@ -314,6 +350,8 @@ impl Confirmations {
                 whole: false,
                 confirmed: last,
                 ends: HashMap::new(),
+                wants_lead: false,
+                word: None,
             });
             self.look(&mut state);
             state.links
@@ -433,6 +471,27 @@ impl Confirmations {
         Ok(())
     }
 
+    /// Return why the standby cannot take the lead: it lacks something that
+    /// a client saw, or that waits.
+    fn lacks(&self, store: &Store) -> Option<&'static str> {
+        let state = self.lock();
+        let holds = |link: &Link| link.whole && link.confirmed >= store.last_committed();
+        if state.row || state.visible.is_none() {
+            Some("the server acknowledges alone")
+        } else if state.link.is_none() {
+            Some("the standby is gone")
+        } else if !state.link.as_ref().is_some_and(holds) || !state.held.is_empty() {
+            Some("the standby did not confirm the last commit in time")
+        } else {
+            None
+        }
+    }
+
+    /// Tell if a standby is connected.
+    fn has_link(&self) -> bool {
+        self.lock().link.is_some()
+    }
+
     fn remove_solo(&self, store: &Store) -> Result<(), ZoeError> {
         store.set_solo(None)?;
         let mut state = self.lock();
@@ -544,6 +603,24 @@ impl Standby {
         put(ready);
     }
 
+    /// Mark that the standby asked for the lead.
+    pub(super) fn asks_lead(&self) {
+        self.change(|link| link.wants_lead = true);
+    }
+
+    /// Wait for the answer to a standby that asked for the lead.
+    pub(super) async fn word(&self) -> Word {
+        loop {
+            let mut said = pin!(self.storage.said.notified());
+            // An answer that comes after this line wakes the wait.
+            said.as_mut().enable();
+            if let Some(word) = self.change(|link| link.word.take()).flatten() {
+                return word;
+            }
+            said.await;
+        }
+    }
+
     /// End the connection.
     pub(super) fn leave(&self) {
         let mut state = self.storage.lock();
@@ -587,34 +664,35 @@ pub(crate) struct Leading {
     changed: Arc<Notify>,
     solo: Mutex<Solo>,
     opened: watch::Sender<bool>,
+    /// True while the server ends its work to give the lead away. `drive`
+    /// takes no step then.
+    gives: AtomicBool,
 }
 
 impl Leading {
     /// The blocking threads of a leader.
     pub(crate) const THREADS: usize = 1;
 
-    /// Return the leader of `storages`, or `None` when none of them waits
-    /// for a standby. `changed` is the one of the confirmations. The leader
+    /// Return the leader of `storages`, which all have their confirmations
+    /// (`NamedStorage::leads`). `changed` is the one of the confirmations. The leader
     /// goes alone when it waits `timeout` for its standby.
     pub(crate) fn new(
         storages: &[Arc<NamedStorage>],
         timeout: Duration,
         runtime: Arc<dyn Runtime>,
         changed: Arc<Notify>,
-    ) -> Option<Arc<Self>> {
-        let storages: Vec<_> = (storages.iter())
-            .filter_map(|storage| storage.confirmations().cloned())
-            .collect();
-        (!storages.is_empty()).then(|| {
-            Arc::new(Self {
-                storages,
-                timeout,
-                runtime,
-                pool: Pool::new(NonZeroUsize::MIN),
-                changed,
-                solo: Mutex::new(Solo::No),
-                opened: watch::Sender::new(false),
-            })
+    ) -> Arc<Self> {
+        let storages = storages.iter();
+        let storages = storages.filter_map(|storage| storage.confirmations().cloned());
+        Arc::new(Self {
+            storages: storages.collect(),
+            timeout,
+            runtime,
+            pool: Pool::new(NonZeroUsize::MIN),
+            changed,
+            solo: Mutex::new(Solo::No),
+            opened: watch::Sender::new(false),
+            gives: AtomicBool::new(false),
         })
     }
 
@@ -636,6 +714,71 @@ impl Leading {
     /// Tell if the standby is in sync in each storage.
     pub(crate) fn in_sync(&self) -> bool {
         (self.storages.iter()).all(|storage| storage.lock().in_sync())
+    }
+
+    /// Tell if a standby is connected to each storage.
+    pub(crate) fn connected(&self) -> bool {
+        self.storages.iter().all(|storage| storage.has_link())
+    }
+
+    /// Tell if no standby is connected to a storage.
+    pub(crate) fn left(&self) -> bool {
+        !self.storages.iter().any(|storage| storage.has_link())
+    }
+
+    /// Tell if the standby of each storage asked for the lead.
+    pub(crate) fn wants_lead(&self) -> bool {
+        self.storages.iter().all(|storage| {
+            let state = storage.lock();
+            state.link.as_ref().is_some_and(|link| link.wants_lead)
+        })
+    }
+
+    /// Take no step of `drive` while the server ends the work of its
+    /// clients. With false, take them again.
+    pub(crate) fn gives(&self, gives: bool) {
+        self.gives.store(gives, Ordering::Relaxed);
+    }
+
+    /// Write the row `standby` into each store, when the standby holds each
+    /// commit of each storage, and return the last tid of each store. The
+    /// caller ended the work of the clients, so no commit comes meanwhile.
+    pub(crate) async fn give_away(&self) -> Result<Vec<Tid>, Kept> {
+        let storages = self.storages.clone();
+        let work = move || {
+            let mut stores = Vec::with_capacity(storages.len());
+            for storage in &storages {
+                let failed = |why: &str| format!("storage {}: {why}", storage.name);
+                let store = storage.store.upgrade();
+                let store = store.ok_or_else(|| Kept::Halted(failed("the store closed")))?;
+                if let Some(why) = storage.lacks(&store) {
+                    return Err(Kept::Leads(failed(why)));
+                }
+                stores.push((storage.name.clone(), store));
+            }
+            let mut last = Vec::with_capacity(stores.len());
+            for (name, store) in stores {
+                let row = store.set_standby(Row::Complete, store.identity(), &store.terms());
+                row.map_err(|error| Kept::Halted(format!("storage {name}: {error}")))?;
+                last.push(store.last_transaction());
+            }
+            Ok(last)
+        };
+        let done = self.pool.run(&*self.runtime, work).await;
+        done.unwrap_or_else(|| Err(Kept::Halted("the thread of the step ended".to_owned())))
+    }
+
+    /// Answer the standby of each storage that asked for the lead. `word`
+    /// gives the answer for the storage of that number.
+    pub(crate) fn answer(&self, word: impl Fn(usize) -> Word) {
+        for (n, storage) in self.storages.iter().enumerate() {
+            if let Some(link) = storage.lock().link.as_mut()
+                && std::mem::take(&mut link.wants_lead)
+            {
+                link.word = Some(word(n));
+            }
+            storage.said.notify_waiters();
+        }
     }
 
     /// Return why the server cannot wait longer for its standby, and the
@@ -760,6 +903,9 @@ impl Leading {
 
     /// Take the step that is due, if any.
     async fn step(&self) -> Result<(), String> {
+        if self.gives.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let solo = self.solo();
         if solo == Solo::Alone {
             if self.near() {
@@ -857,10 +1003,11 @@ mod tests {
             let store = Arc::clone(store);
             let named =
                 NamedStorage::new(&n.to_string(), Path::new("store"), store, Queues::DEFAULT);
-            Arc::new(named.leads(Arc::clone(&runtime), Arc::clone(&changed)))
+            named.leads(Arc::clone(&runtime), Arc::clone(&changed));
+            Arc::new(named)
         });
         let named: Vec<_> = named.collect();
-        let leading = Leading::new(&named, TIMEOUT, runtime, changed).unwrap();
+        let leading = Leading::new(&named, TIMEOUT, runtime, changed);
         let sides = stores.iter().zip(&leading.storages);
         let sides = sides.map(|(store, confirmations)| Side {
             store: Arc::clone(store),

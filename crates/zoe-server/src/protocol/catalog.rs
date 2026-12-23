@@ -35,6 +35,7 @@
 //! index: a vector clause gives `Unsupported`.
 
 use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use std::time::Duration;
@@ -76,11 +77,14 @@ impl fmt::Debug for CatalogConfig {
 /// The host of the mirrors of one store. It holds no share of the store.
 pub(crate) struct Catalog {
     config: Config,
+    /// The follower of the vectors does not start with the mirrors.
+    follower_waits: AtomicBool,
     store: Weak<Store>,
     /// True for an encrypted store, which has no text index (ADR 0065,
     /// section 10).
     encrypted: bool,
-    /// Held while the mirrors start, so they start once.
+    /// Held while the mirrors or their follower of the vectors start, so
+    /// they start once.
     starting: Mutex<()>,
     /// The counters of the mirrors, from the start of the host.
     counters: Arc<Counters>,
@@ -91,6 +95,7 @@ impl Catalog {
     /// mirror.
     pub(crate) fn new(store: &Arc<Store>, config: Config) -> Self {
         Self {
+            follower_waits: AtomicBool::new(config.follower_waits),
             config,
             store: Arc::downgrade(store),
             encrypted: store.is_encrypted(),
@@ -131,13 +136,28 @@ impl Catalog {
         let mirrors = Arc::new(Mirrors::start_counting(
             open,
             hub.published().0,
-            self.config.clone(),
+            Config {
+                follower_waits: self.follower_waits.load(Ordering::Relaxed),
+                ..self.config.clone()
+            },
             Arc::clone(&self.counters),
         ));
         hub.follow(Arc::clone(&mirrors));
         // A commit that the hub published between the start and the follow
         // reaches the mirrors here.
         mirrors.committed(hub.published().0);
+    }
+
+    /// Start the follower of the vectors of a store whose follower waits
+    /// (`Config::follower_waits`): the server leads now. Mirrors that start
+    /// later start theirs too. The hub publishes nothing during the call.
+    pub(crate) fn start_follower(&self, hub: &Invalidations) {
+        let _starting = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.follower_waits.swap(false, Ordering::Relaxed)
+            && let Some(mirrors) = hub.follower()
+        {
+            mirrors.start_follower(hub.published().0);
+        }
     }
 
     /// Tell the thread of the mirrors and their builds to stop. Do not

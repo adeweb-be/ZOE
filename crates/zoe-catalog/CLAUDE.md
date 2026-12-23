@@ -76,6 +76,7 @@ The catalog mirror keeps the indexes of each registered ZCatalog of a store in m
 - Each change of a state calls `Signal::publish`. Else a query waits until the end of the pass.
 - Each way out of `follow` reaches `commit_due`. After a stop, no writer commits: the stop can cut a batch.
 - Only `Refused::Unfit` builds an index again. A lack of memory or of file descriptors is `Refused::Check`, which keeps the directory. The type of an error decides, never its text.
+- An open of an index checks `Store::has_passed` for its tid. A cut can remove the last commits of a store, and later commits then pass that tid.
 - Only a new tid resets the `Retry` of an index. An open that works does not prove that the next commit does.
 - The log line of a panic leaves its message out, because it can hold a text.
 - Only the process that holds the lock of the store writes `text/`. A read-only open uses `ReadOnly`.

@@ -6,12 +6,14 @@
 //! consumers` lists every consumer of the outbox of a storage (ADR 0064,
 //! section 5). `zoe admin clients` lists the registered connections of a
 //! storage, and `zoe admin locks` the locks of its voted transactions
-//! (ADR 0062, amendment of the clients and the lock table).
+//! (ADR 0062, amendment of the clients and the lock table). `zoe admin
+//! promote` makes a server with a peer lead (ADR 0075, section 6).
 //!
 //! The command sends `POST /admin/NAME`, or `GET /admin/NAME` for a read,
 //! to the admin port, and prints the JSON object of the reply on stdout,
 //! byte for byte as the server sent it. A drain waits for its reply
-//! without a bound of time: the server bounds the drain. A reply other
+//! without a bound of time: the server bounds the drain. So does a
+//! promotion. A reply other
 //! than 200 ends the command with 1, and its message names the error of
 //! the reply.
 //!
@@ -66,6 +68,12 @@ enum AdminCommand {
     /// List the locks of the voted transactions of a storage, in oid
     /// order, each with its mode and its holder.
     Locks(StorageTarget),
+    /// Make a standby lead, and print its new term and the last tid of each
+    /// storage before that term. The leader ends its transactions and gives
+    /// the lead away, so no commit is lost. A leader that does not answer
+    /// makes the command fail, except with --leader-is-stopped. On one of two
+    /// new servers, the command names the first leader.
+    Promote(PromoteArgs),
 }
 
 /// The server and the storage of a call.
@@ -136,6 +144,21 @@ struct AcknowledgeArgs {
     tid: Tid,
 }
 
+/// The options of `zoe admin promote`.
+#[derive(Debug, Args)]
+struct PromoteArgs {
+    /// The address of the admin port of the server that must lead, as
+    /// HOST:PORT.
+    #[arg(long, env = "ZOE_ADMIN", value_name = "HOST:PORT", value_parser = admin_address)]
+    admin: String,
+
+    /// Lead also when the leader does not answer. Look at the leader first:
+    /// one that still runs can acknowledge commits alone, and those do not
+    /// come over.
+    #[arg(long)]
+    leader_is_stopped: bool,
+}
+
 /// The options of `zoe admin drain`.
 #[derive(Debug, Args)]
 struct DrainArgs {
@@ -168,6 +191,14 @@ fn target(command: &AdminCommand) -> (String, &str) {
         AdminCommand::Consumers(target) => return read("consumers", target),
         AdminCommand::Clients(target) => return read("clients", target),
         AdminCommand::Locks(target) => return read("locks", target),
+        AdminCommand::Promote(args) => {
+            let query = if args.leader_is_stopped {
+                "?leader-is-stopped=yes"
+            } else {
+                ""
+            };
+            return (format!("/admin/promote{query}"), &args.admin);
+        }
     };
     let mut parameters = Vec::new();
     if let Some(storage) = &target.storage_name {
@@ -220,7 +251,8 @@ fn method(command: &AdminCommand) -> &'static str {
         | AdminCommand::Resume(_)
         | AdminCommand::Subscribe(_)
         | AdminCommand::Acknowledge(_)
-        | AdminCommand::Unsubscribe(_) => "POST",
+        | AdminCommand::Unsubscribe(_)
+        | AdminCommand::Promote(_) => "POST",
     }
 }
 
@@ -356,6 +388,21 @@ mod tests {
             Command::try_parse_from(std::iter::once("admin").chain(args.iter().copied()))?;
         let (path, admin) = target(&command.command);
         Ok((path, admin.to_owned()))
+    }
+
+    #[test]
+    fn a_promotion_names_no_storage_and_gives_the_word_of_the_person() {
+        let promote = ["promote", "--admin", "host:1"];
+        let (path, admin) = parsed(&promote).unwrap();
+        assert_eq!(
+            (path.as_str(), admin.as_str()),
+            ("/admin/promote", "host:1")
+        );
+        let stopped = [&promote[..], &["--leader-is-stopped"]].concat();
+        let (path, _) = parsed(&stopped).unwrap();
+        assert_eq!(path, "/admin/promote?leader-is-stopped=yes");
+        let storage = [&promote[..], &["--storage-name", "1"]].concat();
+        assert!(parsed(&storage).is_err());
     }
 
     #[test]

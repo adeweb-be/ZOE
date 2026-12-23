@@ -11,8 +11,8 @@
 //!   that serves.
 //! - A standby that misses what a pack removed starts a new copy. Its old
 //!   blob files go.
-//! - A standby opens only its admin port. `/healthz` gives 200 and
-//!   `/readyz` gives 503, and both say `standby`.
+//! - A standby takes no client. `/healthz` gives 200 and `/readyz` gives
+//!   503, and both say `standby`.
 //! - Another store at the peer leaves the standby as it is.
 //! - A server has one role: a standby beside a store that leads is refused.
 //!   So is a store of a standby without a peer.
@@ -342,7 +342,7 @@ fn a_new_copy_replaces_a_standby_that_a_pack_left_behind() {
 }
 
 #[test]
-fn a_standby_answers_on_its_admin_port_only() {
+fn a_standby_takes_no_client_and_says_so_on_its_admin_port() {
     let dir = fresh_dir("standby-admin");
     let pair = Pair::new(&dir);
     let leader = pair.lead();

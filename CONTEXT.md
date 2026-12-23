@@ -388,6 +388,14 @@ _Avoid_: replica, slave, follower (the follower of the vectors embeds texts)
 The number of a leadership, which goes up by one at each promotion; it tells an old leader that it was replaced.
 _Avoid_: epoch (that is the number of a use of a segment), generation
 
+**Promotion**:
+The step that makes a server of a pair the leader of a new term; on a host, a person asks for it with `zoe admin promote`.
+_Avoid_: election (that is the decision of the Lease), activation
+
+**Switchover**:
+A promotion with the consent of the leader, which then becomes the standby; it loses nothing. A failover is a promotion without a leader that answers.
+_Avoid_: handover, swap
+
 **Confirmed**:
 Said of a commit that the standby made durable in its own store; the leader publishes no other commit, unless it is solo.
 _Avoid_: acknowledged (that is the reply to the client), synced

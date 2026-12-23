@@ -302,6 +302,8 @@ impl Drop for Lead<'_> {
 /// without an error. An error of the write leaves the sequencer empty, and
 /// a store that halted before the batch stays halted.
 fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
+    // An error halts the store, so each member fails below.
+    let _ = store.leave_pair();
     let mut sequencer = lock_with_room(store, &batch);
     let Some(start) = sequencer.take() else {
         return batch
