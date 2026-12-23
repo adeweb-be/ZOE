@@ -698,6 +698,9 @@ fn a_server_without_a_peer_has_a_read_port_too() {
     let args = ["--path", s(&dir), "--read-listen", &listen];
     let mut server = Server::start(&args, &[]);
     let mut writer = server.client("1");
+    wait_until("the read port", || {
+        TcpStream::connect_timeout(&read, TIMEOUT).is_ok()
+    });
     let mut reader = Conn::open_with(read, "1", true, EXTENSIONS);
     let (_, serial) = load(&mut reader, OBJECT).unwrap();
     let tid = commit(&mut writer, 1, &[(OBJECT, serial, record(b"1"))]).unwrap();

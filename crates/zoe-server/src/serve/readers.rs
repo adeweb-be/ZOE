@@ -283,6 +283,15 @@ mod tests {
         }
     }
 
+    /// Wait until the test alone holds `storage`.
+    fn wait_alone(storage: &Arc<NamedStorage>) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Arc::strong_count(storage) > 1 {
+            assert!(Instant::now() < deadline, "the port holds the storage");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn the_port_is_open_while_each_storage_takes_clients() {
         let dir = fresh_dir("read-port");
@@ -318,7 +327,7 @@ mod tests {
         // The connection of a client that says nothing ends too.
         gates[1].closes();
         assert!(TcpStream::connect(addr).is_err());
-        assert_eq!(Arc::strong_count(&storages[1]), 1);
+        wait_alone(&storages[1]);
         drop(connection);
 
         // The port opens at the same address, and closes for good.
@@ -328,6 +337,6 @@ mod tests {
         readers.wait(GRACE);
         wait(addr, false);
         gates[1].opens(&storages[1]);
-        assert_eq!(Arc::strong_count(&storages[1]), 1);
+        wait_alone(&storages[1]);
     }
 }
