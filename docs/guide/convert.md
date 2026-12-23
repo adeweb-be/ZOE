@@ -55,6 +55,8 @@ Converted var/filestorage/Data.fs into the store var/zoe
 
 `zodbconvert`, and each other tool that calls `copyTransactionsFrom`, keeps the last pack of the source too, in both directions, for a `<zoe>` section and for a client of `zoe serve`. The target refuses the undo of each transaction that the source refuses. A copy into `<zoe>` writes the time of that pack at its end, or when an error stops it. So when the process of the copy was killed, start the copy again into a new store. Do not pack the target during a copy.
 
+A server with `--peer` refuses the copy of a packed storage: the copy fails at its first transaction at or before the last pack. Copy into a server without a peer, or with `zoe convert`. Then [give the server its peer](server.md#a-leader-and-its-standby): the standby copies the store with its last pack.
+
 ## Guards
 
 The command checks its input before it writes anything:

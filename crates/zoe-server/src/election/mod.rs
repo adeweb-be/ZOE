@@ -28,6 +28,8 @@ use serde_json::Value as Json;
 use crate::runtime::BoxFuture;
 
 pub(crate) use driver::{Election, Elects, Named};
+#[cfg(feature = "sim")]
+pub(crate) use kubernetes::REQUEST_TIMEOUT;
 pub(crate) use rules::{Facts, LEASE_DURATION, Order, Role, Solo, StandbyRow};
 
 /// What the leader writes in the Lease.

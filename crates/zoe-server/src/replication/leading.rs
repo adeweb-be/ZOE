@@ -27,10 +27,14 @@
 //!    the row goes.
 //!
 //! On a host, `drive` takes these steps by itself. With an election, the
-//! rules of the Lease give each step (`role::elected`), because the Lease must
-//! say that no standby is in sync before step 2. A crash between two
-//! steps leaves the row `solo` in each store whose commits the standby can
-//! lack.
+//! rules of the Lease give each step (`role::elected`): the Lease says that
+//! no standby is in sync before step 1, and names the standby only after
+//! step 4. A crash between two steps leaves the row `solo` in each store
+//! whose commits the standby can lack.
+//!
+//! **A silent standby.** The standby confirms each `beat` too, so an idle
+//! leader knows that its standby still follows (`silent`). Only the rules of
+//! the Lease use it. `drive` goes alone only when something waits.
 //!
 //! **The start.** The server opens its ports for the clients when the
 //! standby is in sync or the server is alone (`opened`), so after the
@@ -125,6 +129,9 @@ struct Link {
     number: u64,
     /// The last number that the standby confirmed.
     answered: u64,
+    /// The time from which the standby owes an answer. `None` when it
+    /// confirmed the last message.
+    owes: Option<Duration>,
     /// The end of the last write.
     wrote: Duration,
     /// The last transaction that the connection wrote.
@@ -347,6 +354,7 @@ impl Confirmations {
                 sent: VecDeque::new(),
                 number: 0,
                 answered: 0,
+                owes: None,
                 wrote: self.runtime.now(),
                 given: last,
                 whole: false,
@@ -453,10 +461,15 @@ impl Confirmations {
     }
 
     fn wait_for_standby(&self, store: &Store) -> Result<(), ZoeError> {
-        let last = store.await_standby()?;
-        // A commit after `last` can be on its way to the hub, which had no
-        // limit. The standby must hold it too.
-        let last = self.hub.hold(last);
+        // The hub stops first. So it publishes no commit that the store
+        // hides, and a client reads what an invalidation names.
+        self.hub.hold(Tid::ZERO);
+        let waits = store.await_standby();
+        // A failure leaves the store alone, and the hub too. A client can
+        // see each commit up to `last` already, so it waits for nothing. One
+        // of them can still be on its way to the hub.
+        self.hub.allow(*waits.as_ref().unwrap_or(&Tid::MAX));
+        let last = waits?;
         let confirmed = {
             let mut state = self.lock();
             state.visible = Some(last);
@@ -531,8 +544,10 @@ impl Standby {
     /// Mark the start of the write of the message `number`, which ends
     /// `what`.
     pub(super) fn writes(&self, number: u64, what: Option<What>) {
+        let now = self.storage.runtime.now();
         self.change(|link| {
             link.number = number;
+            link.owes.get_or_insert(now);
             if let Some(what) = what {
                 let at = None;
                 link.sent.push_back(Sent { number, what, at });
@@ -576,8 +591,10 @@ impl Standby {
     /// Take the confirmation of each message up to `number`. Return false
     /// for a number that the connection did not write.
     pub(super) fn confirm(&self, number: u64) -> bool {
+        let now = self.storage.runtime.now();
         let known = self.change(|link| {
             link.answered = link.answered.max(number.min(link.number));
+            link.owes = (link.answered < link.number).then_some(now);
             number <= link.number
         });
         self.settle();
@@ -800,6 +817,19 @@ impl Leading {
             storage.waits(&store).map(|(time, _)| time)
         });
         waits.max().unwrap_or_default()
+    }
+
+    /// Return the longest time that a connected standby owes an answer, or
+    /// zero. The leader writes a `beat` each second, so an idle leader has an
+    /// answer each second too.
+    pub(crate) fn silent(&self) -> Duration {
+        let now = self.runtime.now();
+        let owes = self.storages.iter().filter_map(|storage| {
+            let state = storage.lock();
+            state.link.as_ref().and_then(|link| link.owes)
+        });
+        let silent = owes.map(|since| now.saturating_sub(since)).max();
+        silent.unwrap_or_default()
     }
 
     /// Tell if a store waits for no standby.
@@ -1147,6 +1177,70 @@ mod tests {
         wire.commit(fourth);
         wire.confirm();
         assert_eq!(side.published(), fourth);
+    }
+
+    /// Return true when the store shows each commit that the hub published.
+    fn shows_what_it_published(side: &Side) -> bool {
+        let published = side.published();
+        side.store.last_transaction() >= published
+    }
+
+    #[test]
+    fn the_store_shows_each_commit_that_goes_out_during_the_way_back() {
+        const COMMITS: usize = 2000;
+        let clock = Clock::new();
+        let (_leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let confirmations = &side.confirmations;
+        confirmations.write_solo(&side.store).unwrap();
+        confirmations.go_alone(&side.store).unwrap();
+        let last = std::thread::scope(|scope| {
+            let commits = scope.spawn(|| {
+                let mut last = Tid::ZERO;
+                for _ in 0..COMMITS {
+                    last = side.commit();
+                    assert!(shows_what_it_published(side), "a client reads an old state");
+                }
+                last
+            });
+            while !commits.is_finished() {
+                confirmations.wait_for_standby(&side.store).unwrap();
+                assert!(shows_what_it_published(side), "a client reads an old state");
+                confirmations.go_alone(&side.store).unwrap();
+            }
+            commits.join().unwrap()
+        });
+        assert_eq!(
+            (side.published(), side.store.last_transaction()),
+            (last, last)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_server_does_not_go_alone_when_its_standby_is_silent() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let mut wire = Wire::whole(&sides[0], Tid::ZERO);
+        leading.step().await.unwrap();
+        clock.advance(TIMEOUT);
+        assert_eq!(leading.silent(), Duration::ZERO, "the standby owes nothing");
+        // The beats of an idle leader.
+        for _ in 0..2 {
+            wire.number += 1;
+            wire.standby.writes(wire.number, None);
+            clock.advance(TIMEOUT);
+        }
+        assert_eq!(leading.silent(), 2 * TIMEOUT);
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::No);
+        // An answer to the first beat shows that the standby still follows.
+        assert!(wire.standby.confirm(wire.number - 1));
+        assert_eq!(leading.silent(), Duration::ZERO);
+        clock.advance(LOOK);
+        assert_eq!(leading.silent(), LOOK);
+        wire.confirm();
+        clock.advance(LOOK);
+        assert_eq!(leading.silent(), Duration::ZERO);
     }
 
     #[tokio::test]

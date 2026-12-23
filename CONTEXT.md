@@ -400,6 +400,10 @@ _Avoid_: handover, swap
 Said of a commit that the standby made durable in its own store; the leader publishes no other commit, unless it is solo.
 _Avoid_: acknowledged (that is the reply to the client), synced
 
+**Read port**:
+The port of `--read-listen`, for clients that only read; on a standby, it shows the commits that the leader published.
+_Avoid_: replica port, read replica
+
 **Solo**:
 The state of a leader that publishes commits without a standby that confirms them.
 _Avoid_: degraded, alone

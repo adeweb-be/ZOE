@@ -294,9 +294,55 @@ A leader that cannot end its transactions in the time of a drain keeps the lead,
 - **The order of a promotion** by the Lease: say at the replication port that the server takes the lead, ask the peer, take the Lease, stop the stream, write the new term. Section 6 stops the stream first. The Lease comes first, so that a server that does not get it goes on as a standby. A commit that the standby confirms between the two steps is in its store, so the promotion keeps it. A server that does not get the Lease within 5 seconds goes back, waits a moment and tries again.
 - **A leader that starts** takes the same steps, because the peer can take the Lease at that moment. A peer that says that it leads, or that it changes its role, stops them.
 - **A leader that closed its clients**, because it had neither its standby nor the Lease, keeps its stores and its replication port open. It opens the ports of its clients again when its standby confirms, or when it wrote the Lease. It asks its peer every 2 seconds, so it follows a peer that leads by now, also while the API server is away.
+- **The order to solo and back.** Section 4 gives the order of a pair without an election. With an election, a store has the row `solo` only while the Lease says that no standby is in sync:
+  1. To solo: the leader writes the Lease without a standby. When it knows that this write landed, it writes the row `solo` into each store. Then it publishes the waiting commits and goes on alone.
+  2. Back: the leader waits for the confirmations again. When the standby is in sync, it removes the row from each store. Then it names the standby in the Lease.
+
+  A write of the Lease that got no answer counts as one that can still name a standby, until the leader sees a newer Lease. With the order of section 4, a leader that lost its standby and the API server could have the row while the Lease named its standby. The standby then led, and the old leader stopped for a person because of commits that no client saw.
+- **A crash between two of these steps** leaves a Lease without a standby. So only the same leader leads next, and it goes on alone at once. When the crash comes before the first write of the Lease lands, or after the last one, the standby can lead, and the store of the old leader has no row. It cuts what nobody confirmed, and follows.
+- **A row `solo` beside a Lease that names a standby** has two causes left: a person wrote the name of the standby, or the store took commits outside its pair (amendment ZOE-607). In both cases clients saw commits that the standby can lack, so the row stays, also when the leader steps down.
+- **A leader on a dead connection.** A proxy can keep the connection of a standby that is gone. No commit waits on an idle leader, so nothing would tell it that it has neither its standby nor the Lease. So a standby in sync confirms each `beat` too, with the same `confirm`: each message before it is durable. A leader with an election closes its clients when a message has no answer for `--replication-timeout` and when it did not write the Lease for that time. With the Lease, or without an election, a silent standby changes nothing until a commit or a sequence waits.
 - **A server that cannot open its stores to lead** takes no Lease for 10 seconds. The Lease ends before that, so its standby can take it.
 
 ## Amendment (ZOE-609): what "equal" means after a pack
 
 - **A pack that stopped in its middle** can leave rows on the leader that the standby removed at the same watermark. Both stores answer each read at or after the watermark alike. The next pack at a later tid removes the rest.
 - **A standby that was away during a pack** packs later than its leader, after the later commits, so its pack sees more. An object that the leader collected and that a later commit writes or links again keeps its old revision on the standby. A transaction row without a record that a consumer passed since then goes on the standby and stays on the leader. All these rows are at or before the pack watermark, and the next pack removes them on both.
+
+## Amendment (ZOE-611): the reads from both servers
+
+`--read-listen` opens the read port, on a server that leads and on a standby. A server without a peer can have one too. The port speaks the ZEO protocol, and each client there registers read-only.
+
+**What a reader of the standby sees.** The standby holds a commit before its leader publishes it. So its store hides each commit until a `beat` gave its tid, as the store of a leader hides a commit until its standby confirmed it. The hub of the standby holds the invalidation back until then. The two bounds that the calls of a leader have hold for the calls of a standby, and no call has a rule of its own.
+
+- **The beats and the commits have one order.** The standby applies both in the order of the stream. The store shows a commit first, then the hub publishes it: a client can read what an invalidation names.
+- **The leader also sends a `beat` to its standby after each publication.** No message changes. With one `beat` a second, a client that knows the last commit of a dead leader is ahead of the standby for up to a second. A stock client then drops the address of the standby until it loses every other one.
+- **A call that names a tid** (`loadSerial`, `sendBlob` and the derivations) finds nothing at a tid that is not published, on a leader too. The store gives the record at the exact serial of a commit that waits, because a vote needs it, so the server checks the tid of the call.
+
+**A write that cannot wait for a `beat`.** A catch-up, a new copy, and a batch that finds no room in the log go into the tables, and the tables hide nothing. The connections of the read port close before such a write. The port opens again when the store is whole and the leader published each commit that it holds. So readers lose their connection for a moment, and never see a commit too early. The same happens to a standby that connects again and misses at least one commit.
+
+**A closed read port refuses each connection at the level of TCP.** The server holds the address and does not listen. A stock client tries such an address again after a second or two. It drops an address that takes the connection and then fails the check of the cache.
+
+**Through a change of the leader.**
+
+- A promotion keeps the open store of the standby and the connections of the read port. The store shows the commits that waited, and the hub publishes them with their invalidations. The later ones come from the clients of the new leader.
+- The old leader of a switchover closes its store and opens it again as a standby, so its readers connect again. So do those of an old leader that returns. It cuts only commits that no client saw, so their caches stay good.
+- **A client can know a commit that only one server had**: the old leader was alone, and a person promoted the other one. `getInvalidations` cannot name what such a commit wrote. So a server whose store has a term gives nil for a tid that has no transaction in the store, and the client verifies its whole cache. The same happens after a pack that removed the transaction of that tid.
+
+**A pack of the standby** waits until its clients see the tid of the pack. A client that reads at an older tid would lose the revisions that it reads.
+
+**One port for all the storages.** The port is open when each storage can show its commits. A copy of one storage closes the readers of the others too.
+
+**Known limits.**
+
+- A standby that starts without its leader keeps its read port closed: no `beat` tells it what the leader published. A promotion opens it.
+- A leader that dies between a publication and its `beat` leaves the standby one commit behind its clients. The native client asks again, and a stock client can refuse the standby until the promotion.
+- No bound of staleness: a standby that lost its leader shows its last published commit for as long as nobody promotes it.
+- The feed, the MCP listener and the admin calls stay closed on a standby.
+
+## Amendment (ZOE-619): faults of a leader with a standby
+
+- **A server with a peer refuses the copy of a transaction with the status `p`**, as a copy of a packed storage sends it. Such a commit raises the pack watermark after it. The watermark would wait for the confirmation of the commit while no other write can run, and no message of the stream carries it. So the operator copies the storage first, then gives the server its peer.
+- **The store shows each commit that a client heard of**, also at the moment when the leader starts to wait for its standby again.
+- **Only the peer tells a higher term.** The server refuses the question of a peer with a read-only client certificate, as it refuses such a standby. The term of a backup counts for nothing. Else a certificate for backups could stop the leader.
+- **No resume ends the maintenance mode of a switchover.** `zoe admin resume` fails until the server gave its lead away or keeps it. A commit after the row `standby` would be in no other store. When the server keeps its lead, a mode that an operator asked for stays.

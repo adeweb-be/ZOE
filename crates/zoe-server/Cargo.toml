@@ -44,7 +44,7 @@ onnx = ["zoe-vectors/onnx"]
 fuzz = ["serve"]
 # The deterministic simulator `zoe_server::sim`. Only the dev-dependency
 # below turns it on, so only test builds have it.
-sim = ["serve", "dep:redb"]
+sim = ["serve", "dep:redb", "zoe-core/testing"]
 
 [[bin]]
 name = "zoe"

@@ -11,13 +11,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::net::{TcpListener, TcpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use zoe_core::{Standby, Standing, Store, Term, Tid, ZoeError};
 
 use super::clients::{Clients, Ports};
-use super::listener::{Listener, listen, reserve};
+use super::listener::{Listener, Reserved};
 use super::{Address, Builder, Error, ServeOptions, StorageOptions, open_store, open_writer};
 use crate::admin::Health;
 use crate::protocol::NamedStorage;
@@ -26,31 +25,6 @@ use crate::tls::Tls;
 
 #[cfg(test)]
 mod tests;
-
-/// A TCP address that the server listens on while it leads.
-struct Reserved {
-    address: SocketAddr,
-    /// The socket that holds the address until the server leads.
-    socket: Option<TcpSocket>,
-}
-
-impl Reserved {
-    fn new(address: SocketAddr) -> io::Result<Self> {
-        let socket = reserve(address)?;
-        Ok(Self {
-            address: socket.local_addr()?,
-            socket: Some(socket),
-        })
-    }
-
-    fn listen(&mut self) -> io::Result<TcpListener> {
-        let socket = match self.socket.take() {
-            Some(socket) => socket,
-            None => reserve(self.address)?,
-        };
-        listen(socket)
-    }
-}
 
 /// The ZEO port of a server with a peer.
 enum Zeo {
@@ -87,14 +61,14 @@ impl Addresses {
     /// The address of the ZEO port, with the port that it took.
     pub(super) fn zeo(&self) -> Address {
         match &self.zeo {
-            Zeo::Tcp(reserved) => Address::Tcp(reserved.address),
+            Zeo::Tcp(reserved) => Address::Tcp(reserved.address()),
             Zeo::Unix(path) => Address::Unix(path.clone()),
         }
     }
 
     /// The address of the MCP listener, with the port that it took.
     pub(super) fn mcp(&self) -> Option<SocketAddr> {
-        self.mcp.as_ref().map(|reserved| reserved.address)
+        self.mcp.as_ref().map(Reserved::address)
     }
 
     /// Listen on each address. The call runs in the context of a runtime.
@@ -106,7 +80,7 @@ impl Addresses {
             Zeo::Unix(_) => Listener::bind(&address).map_err(failed)?,
         };
         let mcp = self.mcp.as_mut().map(|reserved| {
-            let addr = reserved.address;
+            let addr = reserved.address();
             let failed = |error| Error::McpListen(addr, error);
             Ok((reserved.listen().map_err(failed)?, addr))
         });

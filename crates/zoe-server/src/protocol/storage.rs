@@ -15,17 +15,16 @@ use zoe_vectors::follower::Put;
 
 use super::catalog::Catalog;
 use super::compress::Compressor;
-use super::invalidation::{Commit, Invalidations, Others};
+use super::invalidation::Invalidations;
 use super::metrics::{Exported, Metrics};
 use super::pipeline::{DOWNLOADS, Places, Pool, TRANSACTIONS};
 use super::resolution::ResolutionLog;
-use super::sending::Sending;
 use super::session;
 use super::session::maintenance::Maintenance;
 use super::status::{self, Stats};
 use crate::conflicts::ConflictLog;
 use crate::defaults;
-use crate::replication::{self, Lag};
+use crate::replication::{self, Gate, Lag, Reads};
 use crate::runtime::Runtime;
 
 /// The bounds of the queues of a storage.
@@ -124,6 +123,9 @@ pub(crate) struct NamedStorage {
     /// The confirmations of the standby, when the server leads a pair (ADR
     /// 0075).
     confirmations: OnceLock<Arc<replication::Confirmations>>,
+    /// The clients of the read port, when the server has one (ADR 0075,
+    /// section 7).
+    reads: Option<Arc<Reads>>,
     /// True when the store is on a `MemVfs` of the simulator, so it has no
     /// directory to measure.
     #[cfg(feature = "sim")]
@@ -168,6 +170,7 @@ impl NamedStorage {
             writes: Places::new(1),
             embedder: None,
             confirmations: OnceLock::new(),
+            reads: None,
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -218,13 +221,27 @@ impl NamedStorage {
         self
     }
 
+    /// Give the storage the read port behind `gate`. A standby then shows a
+    /// commit only after its leader published it.
+    pub(crate) fn reads_at(mut self, gate: Option<Box<dyn Gate>>) -> Self {
+        let last = self.invalidations.published();
+        self.reads = gate.map(|gate| Reads::new(gate, last));
+        self
+    }
+
     /// Publish each commit only after a standby confirmed it, from now on. A
     /// store waits for its standby after an open with
     /// `Options::await_standby`, and a store that a person promoted does not
     /// wait yet. The code of the confirmations runs on `runtime`, and
     /// `changed` gets a permit when the standby is in sync. A storage that
-    /// followed a leader stops to be a standby in the metrics.
+    /// followed a leader stops to be a standby in the metrics, and its read
+    /// port shows each commit that it holds.
     pub(crate) fn leads(&self, runtime: Arc<dyn Runtime>, changed: Arc<Notify>) {
+        if self.metrics.standby.get().is_some()
+            && let Some(reads) = &self.reads
+        {
+            reads.leads(self);
+        }
         self.confirmations.get_or_init(|| {
             Arc::new(replication::Confirmations::new(
                 &self.name,
@@ -356,6 +373,16 @@ impl NamedStorage {
         &self.store
     }
 
+    /// The publication of the commits to the connections.
+    pub(crate) fn hub(&self) -> &Arc<Invalidations> {
+        &self.invalidations
+    }
+
+    /// The clients of the read port, when the server has one.
+    pub(crate) fn reads(&self) -> Option<&Arc<Reads>> {
+        self.reads.as_ref()
+    }
+
     /// Return the store and drop the rest of the storage.
     pub(crate) fn into_store(self) -> Arc<Store> {
         self.store
@@ -367,25 +394,17 @@ impl NamedStorage {
         self.metrics.standby.get_or_init(Lag::default)
     }
 
-    /// Publish the last tid of the store after an apply of a standby, which
-    /// has no client. Start the catalog mirrors when the apply brought the
-    /// first registration key, and hand `vectors`, which the apply wrote, to
-    /// the vector indexes.
+    /// Publish the last tid of the store after an apply of a standby without
+    /// a read port, which has no client. Hand `vectors`, which the apply
+    /// wrote, to the vector indexes.
     pub(crate) fn applied(&self, vectors: Vec<Put>) {
-        let (previous, tid) = (
-            self.invalidations.published(),
-            self.store.last_transaction(),
-        );
-        if tid > previous {
-            self.invalidations.publish(Commit {
-                previous,
-                tid,
-                origin: None,
-                sending: Sending::new(1, 1).0,
-                own: Vec::new(),
-                others: Others::Send(Vec::new()),
-            });
-        }
+        self.invalidations.start_at(self.store.last_transaction());
+        self.hands(vectors);
+    }
+
+    /// Start the catalog mirrors of the store when they do not run and the
+    /// first registration key came. Hand `vectors` to the vector indexes.
+    pub(crate) fn hands(&self, vectors: Vec<Put>) {
         if self.invalidations.follower().is_none() {
             self.start_catalog();
         }
@@ -438,6 +457,8 @@ pub(crate) struct Storages {
     pub(super) places: Places,
     /// The places of the downloads of all the connections.
     pub(super) downloads: Places,
+    /// True for the read port: a client registers read-only only.
+    pub(super) only_reads: bool,
 }
 
 impl Storages {
@@ -454,7 +475,14 @@ impl Storages {
             compressor: Compressor::new(Pool::cores()),
             places: Places::new(TRANSACTIONS),
             downloads: Places::new(DOWNLOADS),
+            only_reads: false,
         }
+    }
+
+    /// Let each client register read-only only.
+    pub(crate) fn only_reads(mut self) -> Self {
+        self.only_reads = true;
+        self
     }
 
     /// Give the transactions `places`.

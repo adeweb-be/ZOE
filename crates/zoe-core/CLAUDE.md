@@ -152,6 +152,7 @@ In `crates/zoe-core/src/`:
 - `Store::go_alone` comes after the row `solo` is durable, and the row goes only after the standby holds each commit up to the tid of `Store::await_standby`.
 - A state of a stream is never older than what its reader holds (`Store::waits_to_fold`): it would take writes from the reader. A live stream also stays live until its commits are confirmed, because a standby confirms nothing between the live part and the end of the next state.
 - A close leaves the commits that wait in the log.
+- A standby with readers waits in the same way (`Store::await_leader`), and `Store::confirm` takes the tid that its leader published. Each write that goes past the log runs `Apply::ends_readers` first: the tables show their commits at once.
 
 ### The object count and the transaction index
 

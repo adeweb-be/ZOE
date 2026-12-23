@@ -10,14 +10,14 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - `main.rs`: the binary. `cli/`: the command line, with a file for each subcommand. `cli/mod.rs` holds the parse, the exit codes, the key options and the read-only opens. `cli/config.rs` (s) reads the file of `zoe serve`, `cli/tail.rs` (s) follows the feed for `zoe mcp`, and `cli/descriptors.rs` (s) raises the limit of open files.
 - `settings.rs`: the settings of a store. `defaults.rs`: the default values that the command and the server share.
-- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `clients.rs` what runs for the clients, `pair.rs` the stores and the ports of a server with a peer, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
+- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `clients.rs` what runs for the clients, `pair.rs` the stores and the ports of a server with a peer, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `readers.rs` the read port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
 - `protocol/` (s): the protocol.
   - The bytes: `frame.rs`, `message.rs`, `method.rs` (the table of the methods), `negotiation.rs` (the extensions), `fuzz.rs` (the entry of the fuzz targets).
   - A connection: `pipeline.rs` (the lanes and the end of the calls), `sending.rs`, `send_queue.rs`, `progress.rs`, `newcomer.rs`, `blob.rs`, `iteration.rs`, `compress.rs`.
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication. `role.rs` moves a server with a peer between its roles, `role/elected.rs` does so with an election, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication, `reads.rs` what the clients of the read port see of a standby. `role.rs` moves a server with a peer between its roles, `role/elected.rs` does so with an election, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `election/` (s): who leads a pair of servers on Kubernetes (ADR 0075). `rules.rs` decides, `kubernetes.rs` is the client of the Lease, and `driver.rs` runs both for `replication/role/elected.rs`. `testing.rs` is a Lease in memory for the tests.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
@@ -97,6 +97,14 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - Only the dev-dependency of this crate on itself turns on `sim`.
 - One seed gives one trace. So the order of a `HashMap` never decides what a frame holds or what wakes first.
 - One thread runs at a time. Never wait in `block_on` while you hold a mutex that another thread takes: the run hangs.
+- In a run of a pair (`sim/pair/`), only the threads of the store run while a thread waits for the fold, and no other thread of the process while one syncs (`Turns::OneWriter`). A new wait of the core without a deadline, under a mutex, needs a place in `executor::one_writer`.
+- The driver of a pair reads the store of a process only when `Executor::is_free` says so, and keeps no strong reference: the standby closes its store only as the sole holder.
+- The servers of a pair run `replication::Role`. `sim/pair/node.rs` is its `Host`, and does the steps of `serve/pair.rs` and `serve/clients.rs`. When one of these changes, change the other.
+- A new event of a pair is a `Step` of `sim/pair/plan.rs`, and a new rule a check of `sim/pair/oracle.rs`. A rule on the leaders is in `opens` of `sim/pair/mod.rs`, which runs when a server opens its ZEO port.
+- The person of a pair says that a leader is stopped only when it is down. A wrong word can give two leaders in one term, so no seed has one.
+- `Pair::elected` runs the pair with an election. `sim/pair/lease.rs` is its API server and its `LeaseStore`. No person helps in such a run: a server that stops with a word fails it. No seed takes the disk of a leader that ran alone.
+- A pause (`Step::Pause`) holds back the tasks and the threads of one process, and its timers and its connections go on. Take the time of a server from its `Runtime` or its `NodeClock`, never from `Shared::now`: its clock can stand still in a pause.
+- A new event, timer or draw of an elected run must not change a run of `Pair::new`: each seed keeps its trace there.
 
 ### Logs and traces
 
@@ -116,10 +124,12 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - `rules.rs` does no I/O and reads no clock. Never compare a time of the Lease with a clock: the clocks of two hosts can differ. A Lease is expired when it did not change for its duration.
 - A leader starts to publish alone only when the Lease names it and no standby. Otherwise a standby can take its place, and commits that a client saw are lost. A leader that is alone stays so while the API server is away and when the Lease is deleted.
+- A store has the row `solo` only while the Lease names no standby. So `WriteSolo` comes after the write of the Lease without a standby, and `RemoveSolo` before the write that names it. With another order, a leader that dies between the two has a row for commits that no client saw, and its store stops for a person.
 - A write of the Lease sends back the whole object of the last read, with its `resourceVersion` and its `uid`. Without the `uid`, a late write brings a deleted Lease back.
 - After the request left, a failure of a write is `Failure::Unknown`, never `NotDone`: the write can still land, and `rules.rs` waits for that.
 - The way to the lead has one order: `Doing::Takes`, the last question to the peer, the write of the Lease, the open of the stores. A server that does not get the Lease leaves `Doing::Takes` within seconds: its peer gets no state from it meanwhile, and waits.
 - With an election, only the orders of `rules.rs` call the steps of `Leading` to solo and back. `Leading::drive` does not run: it goes alone without the Lease.
+- A standby that owes an answer (`Leading::silent`) counts only in `rules.rs`, and only while the leader does not have the Lease. In `drive`, it would put an idle server of a host alone.
 - A wait of `role/elected.rs` that can take longer than a second runs inside `Election::during`, which renews the Lease. Without it, the standby takes the Lease of a leader that opens a large store.
 - A leader that closes its clients keeps its stores and its replication port open: its standby must be able to come back. So it calls `Serving::close`, not `stop`, which ends the followers of the vectors for good.
 
@@ -213,8 +223,12 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - Send the rows `consumers` in one message (`message::rows`). The apply refuses a part of them.
 - `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
 - Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
+- A `beat` goes through the queue of the apply and gets its `confirm` there. A confirmation from the read of the stream would say that messages are durable that still wait. With a read port, the same queue lets one thread at a time show and publish the commits.
 - Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
-- The ports for clients listen only while the server leads. A standby that opens its ZEO port gives old data as current.
+- The ZEO port and the MCP listener listen only while the server leads. A standby that opens its ZEO port gives old data as current.
+- The clients of the read port see a commit only after a `beat` gave its tid. The store shows it first, then the hub publishes it (`Reads`). An invalidation before the store shows the commit lets a client keep an old record as current.
+- The connections of the read port close before the store shows a commit that the leader did not publish, and before a store closes. `Gate::closes` blocks until then, so call it on a thread and without the lock of `Reads`.
+- A call that names a tid checks it with `Session::shows`. The store gives the record at the exact serial of a commit that waits.
 - A store that a failed apply halted opens again before the next stream. A halted store follows nothing.
 
 ### The roles of a pair

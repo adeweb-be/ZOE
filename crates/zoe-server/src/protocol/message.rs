@@ -9,7 +9,8 @@
 //! `reduce_exception` gives them.
 
 use rmpv::Value;
-use zoe_wire::{ERROR, HEARTBEAT, REPLY, TRACEPARENT, msgpack};
+use zoe_core::{Oid, Tid};
+use zoe_wire::{ERROR, HEARTBEAT, REPLY, TRACEPARENT, msgpack, p64};
 
 /// The decode budget for one frame. rmpv spends about two steps on each
 /// level of arrays or maps, so this allows about 60 levels. A deeper frame
@@ -214,6 +215,15 @@ pub(crate) fn error(id: Value, class: &str, args: Value) -> Vec<u8> {
         Value::from(REPLY),
         Value::Array(vec![Value::from(class), args]),
     ]))
+}
+
+/// Encode the invalidation of the commit `tid`, which wrote `oids`.
+pub(crate) fn invalidation(tid: Tid, oids: Vec<Oid>) -> Vec<u8> {
+    let oids = oids.into_iter().map(|oid| p64(oid.0)).collect();
+    notify(
+        "invalidateTransaction",
+        vec![p64(tid.0), Value::Array(oids)],
+    )
 }
 
 /// Encode a call of the server to the client: `method` with `args`. It

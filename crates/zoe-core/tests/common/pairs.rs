@@ -42,7 +42,7 @@ impl Link {
     /// Connect `standby` to `leader`, which holds the last transaction of
     /// the standby.
     pub fn open(leader: &Store, standby: &Store) -> Self {
-        let after = standby.last_transaction();
+        let after = standby.last_committed();
         assert!(
             after == Tid::ZERO || leader.stream_goes_on(after).unwrap(),
             "the standby needs a new copy"

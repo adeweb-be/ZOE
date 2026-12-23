@@ -13,8 +13,10 @@
 //! The command writes the line `listening <address>` to stdout once it
 //! accepts connections, so a port of 0 gives a free port. With
 //! `--admin-listen`, it writes the line `admin <address>` before it, and
-//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`. A
-//! standby writes the line `standby <peer>` in the place of `listening`.
+//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`.
+//! `--replication-listen` and `--read-listen` give the lines `replication`
+//! and `read` in the same way. A standby writes the line `standby <peer>` in
+//! the place of `listening`, and its log gives its other ports.
 //! The logs go to stderr. SIGTERM or SIGINT stops the server: the command
 //! closes the connections and the stores, and exits with 0.
 //! `--shutdown-timeout` bounds its wait for the calls and the connections.
@@ -186,6 +188,18 @@ pub(super) struct ServeArgs {
     /// stream of an encrypted store without --tls-cert.
     #[arg(long, env = "ZOE_REPLICATION_LISTEN", value_name = "HOST:PORT")]
     replication_listen: Option<SocketAddr>,
+
+    /// The address of the read port, as HOST:PORT: a port of the ZEO
+    /// protocol for clients that only read. A write there fails with
+    /// ReadOnlyError. A port of 0 takes a free port. Without it, the server
+    /// opens no read port.
+    ///
+    /// With --peer, the port is open on the standby too. It shows the
+    /// commits that the leader published, and its connections go on when
+    /// the standby takes the lead. The port speaks TLS with --tls-cert, and
+    /// checks the client certificates as the ZEO port does.
+    #[arg(long, env = "ZOE_READ_LISTEN", value_name = "HOST:PORT")]
+    read_listen: Option<SocketAddr>,
 
     /// The replication port of the other server of a pair, as HOST:PORT:
     /// the address of its --replication-listen. HOST is an IP address or a
@@ -1723,6 +1737,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.replication_listen {
         options = options.replication_listen(addr);
     }
+    if let Some(addr) = args.read_listen {
+        options = options.read_listen(addr);
+    }
     if let Some(address) = &args.peer {
         options = options
             .peer(address)
@@ -1778,6 +1795,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         }
         if let Some(replication) = server.replication_addr() {
             writeln!(out, "replication {replication}")?;
+        }
+        if let Some(read) = server.read_addr() {
+            writeln!(out, "read {read}")?;
         }
     }
     server.serve_until_signal(|addr| {
@@ -1925,6 +1945,14 @@ mod tests {
         assert!(with(&["--peer-tls-ca", "ca.pem"]).is_err());
         let args = with(&["--peer", "other:1", "--peer-tls-ca", "ca.pem"]).unwrap();
         assert!(args.peer_tls().is_some());
+    }
+
+    #[test]
+    fn the_read_port_needs_no_peer() {
+        assert_eq!(serve(&[]).unwrap().read_listen, None);
+        let args = serve(&["--read-listen", "127.0.0.1:0"]).unwrap();
+        assert_eq!(args.read_listen, Some("127.0.0.1:0".parse().unwrap()));
+        assert!(serve(&["--read-listen", "a.socket"]).is_err());
     }
 
     #[test]

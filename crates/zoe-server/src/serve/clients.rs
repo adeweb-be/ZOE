@@ -6,7 +6,7 @@
 //! `Clients` leaves nothing that holds a store.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
@@ -20,6 +20,7 @@ use crate::feed::Feeds;
 use crate::protocol::scrub::{self, Scrubber};
 use crate::protocol::{NamedStorage, Pool, Stopping, Storages, sweep};
 use crate::replication::Serving;
+use crate::runtime::Tokio;
 use crate::tls::Tls;
 
 /// The ports of the clients. Each accepts after the open of the stores.
@@ -69,6 +70,8 @@ impl Clients {
         });
         let found: Vec<_> = found.collect();
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
+        // The read port holds no store until it opens.
+        let read: Vec<_> = storages.iter().map(Arc::downgrade).collect();
         let pool = Pool::new(options.pool_threads());
         let storages = Storages::new(storages.to_vec(), options.queues.client);
         let storages = Arc::new(storages.with_pool(pool.clone()));
@@ -100,7 +103,8 @@ impl Clients {
         });
         let feeds = Feeds::new(exported, pool, stopping.clone(), options.feed_connections);
         // The expired keys of the ephemeral namespaces go once a minute.
-        runtime.spawn(sweep::run(sweep::stores(&storages), stopping.clone()));
+        let swept = sweep::stores(&storages);
+        runtime.spawn(sweep::run(swept, stopping.clone(), Arc::new(Tokio)));
         let tasks = Arc::new(Tasks::default());
         // The accept loop counts as a task from now on, so a stop waits for
         // it.
@@ -124,6 +128,11 @@ impl Clients {
             move || {
                 health.feeds(feeds);
                 health.opened(found);
+                for storage in read.iter().filter_map(Weak::upgrade) {
+                    if let Some(reads) = storage.reads() {
+                        reads.opens(&storage);
+                    }
+                }
             }
         };
         if gate.opened.is_some() {

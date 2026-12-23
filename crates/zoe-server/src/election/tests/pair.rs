@@ -265,13 +265,13 @@ async fn a_leader_records_that_it_is_solo_before_it_goes_alone() {
         .edit(|lease| lease["metadata"]["labels"]["test"] = "edited".into());
     a.cut(true);
     world.run(1.5, &mut [&mut a, &mut b]).await;
-    assert_eq!(a.take_orders(), [Order::WriteSolo]);
+    assert!(a.orders.is_empty(), "the Lease still names the standby");
     assert_eq!(world.record(), ("zoe-0", 1, "zoe-1"));
     a.cut(false);
     // The first write meets the edit, and the next one comes a second
     // later.
     world.run(2.5, &mut [&mut a, &mut b]).await;
-    assert_eq!(a.take_orders(), [Order::GoAlone]);
+    assert_eq!(a.take_orders(), [Order::WriteSolo, Order::GoAlone]);
     assert_eq!(world.record(), ("zoe-0", 1, ""));
     // The write kept what a person added.
     let lease = world.api.lease().unwrap();
@@ -285,22 +285,77 @@ async fn a_leader_waits_for_its_standby_before_the_lease_names_it() {
     let mut a = world.start("zoe-0", StandbyRow::Absent, 0);
     world.run(1.0, &mut [&mut a]).await;
     assert_eq!(a.take_orders(), leads_alone(1));
-    // Without the API server, the leader waits for the confirmations, and
-    // keeps the row.
+    // Without the API server, the leader waits for the confirmations. Its
+    // standby is in sync, so the row goes.
     a.cut(true);
     a.confirmed_by(Some("zoe-1"));
     world.run(5.0, &mut [&mut a]).await;
-    assert_eq!(a.take_orders(), [Order::WaitForStandby]);
+    assert_eq!(a.take_orders(), [Order::WaitForStandby, Order::RemoveSolo]);
+    assert_eq!(world.record(), ("zoe-0", 1, ""));
     // The Lease still says that nobody is in sync. So a leader that loses
     // its standby here goes on alone at once.
     a.confirmed_by(None);
     world.run(0.25, &mut [&mut a]).await;
-    assert_eq!(a.take_orders(), [Order::GoAlone]);
+    assert_eq!(a.take_orders(), [Order::WriteSolo, Order::GoAlone]);
     a.cut(false);
     a.confirmed_by(Some("zoe-1"));
     world.run(2.0, &mut [&mut a]).await;
     assert_eq!(a.take_orders(), [Order::WaitForStandby, Order::RemoveSolo]);
     assert_eq!(world.record(), ("zoe-0", 1, "zoe-1"));
+}
+
+#[tokio::test]
+async fn a_leader_keeps_its_row_until_its_standby_holds_the_commits_of_the_time_alone() {
+    let mut world = World::new("row-stays");
+    let mut a = world.start("zoe-0", StandbyRow::Absent, 0);
+    world.run(1.0, &mut [&mut a]).await;
+    a.take_orders();
+    // The standby follows about as fast as the leader publishes.
+    a.confirmed_by(Some("zoe-1"));
+    a.waits(world.now);
+    let decision = a.rules.decide(world.now, &a.facts);
+    assert_eq!(decision.order, Some(Order::WaitForStandby));
+    assert_eq!(decision.request, None);
+    a.obey(Order::WaitForStandby);
+    // It lacks the last commits of the time alone.
+    a.confirmed_by(None);
+    a.near(true);
+    world.run(4.0, &mut [&mut a]).await;
+    assert_eq!(a.take_orders(), [Order::WaitForStandby]);
+    assert_eq!((a.solo(), world.record()), (Solo::Row, ("zoe-0", 1, "")));
+    a.confirmed_by(Some("zoe-1"));
+    world.run(0.25, &mut [&mut a]).await;
+    assert_eq!(a.take_orders(), [Order::RemoveSolo]);
+    assert_eq!(world.record(), ("zoe-0", 1, "zoe-1"));
+}
+
+#[tokio::test]
+async fn a_leader_with_a_silent_standby_closes_its_clients_only_without_the_lease() {
+    let mut world = World::new("silent");
+    let (mut a, mut b) = world.pair().await;
+    // The connection stays, the standby answers nothing, and no commit waits.
+    a.silent_since(Some(world.now));
+    b.hears(false);
+    world.run(30.0, &mut [&mut a, &mut b]).await;
+    assert!(a.orders.is_empty() && b.orders.is_empty());
+    assert_eq!(world.record(), ("zoe-0", 1, "zoe-1"));
+
+    // The last write of the Lease is at most 2 seconds old.
+    a.cut(true);
+    world.run(2.5, &mut [&mut a]).await;
+    assert!(a.orders.is_empty());
+    world.run(3.0, &mut [&mut a]).await;
+    assert_eq!(a.take_orders(), [Order::Close]);
+    // The leader has the Lease again, and nobody took its place.
+    a.cut(false);
+    world.run(2.0, &mut [&mut a]).await;
+    assert_eq!(a.take_orders(), [Order::Open]);
+    assert_eq!(world.record(), ("zoe-0", 1, "zoe-1"));
+
+    a.cut(true);
+    world.run(10.0, &mut [&mut a, &mut b]).await;
+    assert_eq!(a.take_orders(), [Order::Close]);
+    assert_eq!(b.orders, leads_alone(2));
 }
 
 #[tokio::test]
@@ -326,11 +381,12 @@ async fn a_leader_with_neither_its_standby_nor_the_lease_closes_its_clients() {
     world.run(4.5, &mut [&mut a]).await;
     assert!(a.orders.is_empty());
     world.run(30.0, &mut [&mut a]).await;
-    assert_eq!(a.take_orders(), [Order::Close, Order::WriteSolo]);
+    assert_eq!(a.take_orders(), [Order::Close]);
     // The API server is back, and nobody took the Lease.
     world.api.set_mode(Mode::Up);
     world.run(2.0, &mut [&mut a]).await;
-    assert_eq!(a.take_orders(), [Order::GoAlone, Order::Open]);
+    let alone = [Order::WriteSolo, Order::GoAlone, Order::Open];
+    assert_eq!(a.take_orders(), alone);
     assert_eq!(world.record(), ("zoe-0", 1, ""));
 }
 
@@ -341,11 +397,11 @@ async fn a_closed_leader_opens_again_when_its_standby_confirms() {
     world.api.set_mode(Mode::Away);
     a.confirmed_by(None);
     world.run(10.0, &mut [&mut a]).await;
-    assert_eq!(a.take_orders(), [Order::Close, Order::WriteSolo]);
+    assert_eq!(a.take_orders(), [Order::Close]);
     a.confirmed_by(Some("zoe-1"));
     world.run(1.0, &mut [&mut a]).await;
-    // The Lease names the standby since before, so the row can go.
-    assert_eq!(a.take_orders(), [Order::RemoveSolo, Order::Open]);
+    // The Lease names the standby since before, and no store has the row.
+    assert_eq!(a.take_orders(), [Order::Open]);
 }
 
 #[tokio::test]
@@ -359,7 +415,7 @@ async fn a_paused_leader_that_wakes_after_a_promotion_steps_down() {
     // The connections of the leader ended during its pause.
     a.confirmed_by(None);
     world.run(3.0, &mut [&mut a, &mut b]).await;
-    assert_eq!(a.orders, [Order::StepDown { keep_solo: false }]);
+    assert_eq!(a.orders, [Order::StepDown]);
     assert_eq!(a.follows.as_deref(), Some("zoe-1"));
     assert_eq!(world.record(), ("zoe-1", 2, ""));
 }
@@ -379,7 +435,7 @@ async fn a_leader_with_a_wrong_clock_that_wakes_after_a_promotion_steps_down() {
         }
         // It still believes that its standby confirms.
         world.run(3.0, &mut [&mut a, &mut b]).await;
-        assert_eq!(a.orders, [Order::StepDown { keep_solo: false }]);
+        assert_eq!(a.orders, [Order::StepDown]);
         assert_eq!(world.record(), ("zoe-1", 2, ""));
     }
 }
@@ -391,8 +447,9 @@ async fn a_leader_on_its_way_back_waits_for_a_standby_that_is_near() {
     world.run(1.0, &mut [&mut a]).await;
     a.confirmed_by(Some("zoe-1"));
     a.next_write(world.now).await;
-    assert_eq!(a.take_orders()[1..], [Order::WaitForStandby]);
-    // The last commits of the time alone have no confirmation yet.
+    let back = [Order::WaitForStandby, Order::RemoveSolo];
+    assert_eq!(a.take_orders()[1..], back);
+    // The next commits have no confirmation yet.
     a.rules
         .answered(world.now, Err(Failure::NotDone("no connection".to_owned())));
     a.confirmed_by(None);
@@ -400,7 +457,7 @@ async fn a_leader_on_its_way_back_waits_for_a_standby_that_is_near() {
     world.run(4.0, &mut [&mut a]).await;
     assert!(a.orders.is_empty(), "{:?}", a.orders);
     world.run(1.5, &mut [&mut a]).await;
-    assert_eq!(a.take_orders(), [Order::GoAlone]);
+    assert_eq!(a.take_orders(), [Order::WriteSolo, Order::GoAlone]);
 }
 
 #[tokio::test]
@@ -411,12 +468,12 @@ async fn an_isolated_leader_closes_and_steps_down_when_it_is_back() {
     a.confirmed_by(None);
     b.hears(false);
     world.run(20.0, &mut [&mut a, &mut b]).await;
-    assert_eq!(a.take_orders(), [Order::Close, Order::WriteSolo]);
+    // It never went alone, so its stores have no row `solo`.
+    assert_eq!(a.take_orders(), [Order::Close]);
     assert_eq!(b.orders, leads_alone(2));
     a.cut(false);
     world.run(2.0, &mut [&mut a, &mut b]).await;
-    // It never went alone, so its row `solo` says nothing.
-    assert_eq!(a.orders, [Order::StepDown { keep_solo: false }]);
+    assert_eq!(a.orders, [Order::StepDown]);
 }
 
 #[tokio::test]
@@ -455,7 +512,7 @@ async fn a_write_that_lands_late_never_names_a_standby_of_a_leader_that_is_alone
         a.confirmed_by(None);
         world.api.set_mode(Mode::Away);
         world.run(3.0, &mut [&mut a]).await;
-        assert_eq!(a.take_orders(), [Order::WaitForStandby]);
+        assert_eq!(a.take_orders(), [Order::WaitForStandby, Order::RemoveSolo]);
         if before {
             assert_eq!(world.api.land(), [200]);
             assert_eq!(world.record(), ("zoe-0", 1, "zoe-1"));
@@ -570,8 +627,7 @@ async fn a_leader_that_meets_a_higher_term_steps_down() {
     a.take_orders();
     a.facts.peer_term = 2;
     world.run(5.0, &mut [&mut a]).await;
-    // Clients saw commits that no standby holds.
-    assert_eq!(a.orders, [Order::StepDown { keep_solo: true }]);
+    assert_eq!(a.orders, [Order::StepDown]);
 }
 
 #[tokio::test]

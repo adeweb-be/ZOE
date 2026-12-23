@@ -245,6 +245,7 @@ pub(crate) async fn serve<S>(
         number: 0,
         beaten: now,
         published: None,
+        follows: false,
     };
     let (leader, n, _place) = match place {
         Ok(place) => place,
@@ -323,11 +324,11 @@ fn refused(hello: &Hello, security: Security) -> Option<Refusal> {
                 hello.format
             ),
         ))
-    } else if hello.standby && security == (Security::Tls { read_only: true }) {
+    } else if (hello.standby || hello.asks) && security == (Security::Tls { read_only: true }) {
         Some(Refusal::new(
             "read_only",
             "the client certificate of the standby is read-only: the CA of --tls-client-ca must \
-             sign it, because a standby confirms the commits of its leader",
+             sign it, because a standby confirms the commits of its leader, and can replace it",
         ))
     } else {
         None
@@ -392,6 +393,9 @@ struct Connection<S> {
     /// The last published tid of the storage. A connection without a
     /// storage sends no `beat`.
     published: Option<watch::Receiver<Tid>>,
+    /// The reader is a standby. It gets a `beat` after each publication too,
+    /// because its clients see only what the last one gave.
+    follows: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
@@ -430,7 +434,8 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
 
     async fn beat(&mut self) -> Result<(), End> {
         self.beaten = self.runtime.now();
-        let published = self.published.as_ref().map(|last| *last.borrow());
+        let published = self.published.as_mut();
+        let published = published.map(|last| *last.borrow_and_update());
         let Some(last) = published else {
             return Ok(());
         };
@@ -476,6 +481,7 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
                 () = self.stopping.wait() => return Err(End::Stop),
                 end = &mut self.incoming => return Err(end),
                 output = &mut work => return Ok(output),
+                () = moved(&mut self.published), if self.follows => {}
                 () = self.runtime.sleep(BEAT.saturating_sub(since)) => {}
             }
             self.beat().await?;
@@ -618,6 +624,16 @@ fn read_blob(mut reader: BlobReader, oid: Oid, tid: Tid) -> Result<(BlobReader, 
     Ok((reader, bytes))
 }
 
+/// Wait until the storage publishes a tid after the one of the last `beat`.
+async fn moved(published: &mut Option<watch::Receiver<Tid>>) {
+    if let Some(published) = published
+        && published.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 /// Wait for the answer to `standby` when it asks for the lead. Another
 /// reader gets none.
 async fn word(standby: Option<&Standby>) -> Word {
@@ -683,6 +699,7 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                 seat.get_or_init(|| Arc::new(confirmations.join(stream.position())));
             }
             self.connection.send(FromLeader::Welcome(welcome)).await?;
+            self.connection.follows = standby;
             return Ok(Some((stream, woken, share)));
         }
         self.connection.refuse(welcome, peer, false).await;
@@ -847,8 +864,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_certificate_that_can_write_makes_a_standby() {
-        let refusal = |standby, security| {
+    fn only_a_certificate_that_can_write_makes_a_peer() {
+        let refusal = |standby, asks, security| {
             let hello = Hello {
                 version: VERSION,
                 format: String::from_utf8_lossy(FORMAT_NAME).into_owned(),
@@ -857,16 +874,19 @@ mod tests {
                 term: 0,
                 last: Tid::ZERO,
                 standby,
-                asks: false,
+                asks,
             };
             refused(&hello, security).map(|refusal| refusal.code)
         };
         let writer = Security::Tls { read_only: false };
         let reader = Security::Tls { read_only: true };
         for security in [Security::Plain, writer] {
-            assert_eq!(refusal(true, security), None, "{security:?}");
+            assert_eq!(refusal(true, false, security), None, "{security:?}");
+            assert_eq!(refusal(false, true, security), None, "{security:?}");
         }
-        assert_eq!(refusal(true, reader).as_deref(), Some("read_only"));
-        assert_eq!(refusal(false, reader), None, "a backup");
+        let code = Some("read_only");
+        assert_eq!(refusal(true, false, reader).as_deref(), code);
+        assert_eq!(refusal(false, true, reader).as_deref(), code, "a question");
+        assert_eq!(refusal(false, false, reader), None, "a backup");
     }
 }
