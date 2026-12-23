@@ -138,6 +138,8 @@ In `crates/zoe-core/src/`:
 - Only `Options::open_standby` opens a store with the row `standby` for writes. The refusal comes before the open creates `wal/`.
 - The log of a store that is not whole (`Standby::Copying`) does not count: a writer open removes the commits that only the log holds. So fold the log before you write that state on a store whose commits must stay.
 - A cut writes the state "not whole" before it removes a segment, and the blob intents before that write. Another order leaves, after a crash, a leader without a commit that it had, or a blob file without a record.
+- The term, the row `solo` and the end of the row `standby` of a promotion go into one write (`Store::promote_alone`). Another order leaves, after a crash, a leader that waits for a standby that is gone, or a standby with a term that it did not lead.
+- A store with terms that opens for writes outside its pair writes the row `solo` before its first commit (`Store::leave_pair`). A new way to commit goes through it. Else the return of the store cuts commits that a client saw.
 - A new row that a write outside a commit makes, or that names a tid, joins the table of rows in `cut.rs`. Else a cut leaves a row of a commit that is gone.
 - A file beside the store that records a tid asks `Store::has_passed` when it opens. After a cut, the last tid passes the tid of a commit that is gone.
 

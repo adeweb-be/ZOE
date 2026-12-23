@@ -316,9 +316,10 @@ impl ServeOptions {
     /// the host at each connection. Without this call, the server has no
     /// peer.
     ///
-    /// A server whose stores are empty, or are the stores of a standby,
-    /// follows its peer and keeps its ZEO port closed. Another server leads.
-    /// `Server::start` fails with `Error::Peer` for a shared blob directory,
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty, or are the stores of a standby,
+    /// follows. `Server::start` fails with `Error::Peer` for a shared blob directory,
     /// a read-only storage and a fork.
     #[must_use]
     pub fn peer(mut self, address: impl Into<String>) -> Self {

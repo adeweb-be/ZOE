@@ -292,6 +292,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | 410 | `consumer_dropped` | the sweep dropped the named consumer: it fell behind by more than `outbox-max-age` | |
 | 503 | `starting` | the stores are not all open | |
 | 503 | `standby` | the server is a standby: ask its leader | |
+| 503 | `waiting` | the server has a peer, and neither leads nor follows: the message says why | |
 | 503 | `stopping` | the stop signal came, or the store closed | |
 | 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
 | 503 | `unavailable` | the read of the store before the head failed | |
@@ -300,7 +301,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, 503 `standby` on a standby, 503 `stopping` from the stop signal on, also for a drain that waits then, and 503 `unavailable` when the store fails the call. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, 503 `standby` on a standby, 503 `waiting` on a server with a peer that waits, 503 `stopping` from the stop signal on, also for a drain that waits then, and 503 `unavailable` when the store fails the call. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
@@ -311,6 +312,7 @@ POST /admin/unsubscribe?storage=NAME&consumer=NAME HTTP/1.1
 GET /admin/consumers?storage=NAME HTTP/1.1
 GET /admin/clients?storage=NAME HTTP/1.1
 GET /admin/locks?storage=NAME HTTP/1.1
+POST /admin/promote?leader-is-stopped=yes HTTP/1.1
 ```
 
 | Call | Parameters | Reply |
@@ -323,6 +325,7 @@ GET /admin/locks?storage=NAME HTTP/1.1
 | `GET /admin/consumers` | `storage` | `{"consumers": [...]}`: each consumer of the outbox of the storage, the named consumers of the feed with `"topic": ""` and the consumers of each topic, with `topic`, `consumer`, `position`, `state` (`live` or `dropped`), `behind`, the messages or the transactions after its position, up to 10,000, and `oldest`, the tid of the oldest of them, or `null`. The consumers of the topic `zoe.vectors` are the marks of a pass of the vectors, one for each catalog, model and embedding provider, and they go when the pass ends (ADR 0072). `zoe_outbox_behind` shows them too. |
 | `GET /admin/clients` | `storage` | `{"clients": [{"connection", "client", "address", "read_only", "connected", "transaction"}, ...]}`: each registered connection of the storage, in the order of its `register`. `connection` is its number in the storage. `client` is the label of its last `set_client_label`, else the address of its peer, as the log lines name it, and `address` the address of the peer or `null`. `connected` is the time of the `register`, in seconds since the Unix epoch. `transaction` is `null`, or the open transaction: `{"state", "since", "age"}`, with `state` `open`, `voting` while its first vote waits for its locks or takes them, or `voted` once it holds them, `since` the time of `tpc_begin` and `age` the seconds since then. |
 | `GET /admin/locks` | `storage` | `{"locks": [{"oid", "mode", "connection", "client", "since", "age"}, ...], "truncated", "count"}`: the locks of the voted transactions of the storage, in oid order, then in the order of the connections, at most 10,000 of them. `truncated` is true when the voted transactions hold more locks than `locks` lists, and `count` is the number of their locks; a list that is cut is complete for each oid below the oid of its last lock. `mode` is `exclusive` for an exclusive lock of the core: an oid that the transaction writes, an oid that the split merge (ADR 0049) locks for it, or an intent lock that it adopted; `shared` for an oid that it read current. `connection` and `client` name the holder as `GET /admin/clients` names it. `since` is the time at which the vote passed, after its checks and its merges, and `age` the seconds since then. |
+| `POST /admin/promote` | `leader-is-stopped`: `yes`, or `no`, the default | when the server leads and its ports are open, `{"term", "storages": [{"storage", "last_tid"}, ...]}`: the new term, and the last tid of each storage before it. A server that does not take the lead gives 409 with one of the [codes of a promotion](#the-codes-of-a-promotion). It is the one call that a standby and a server that waits take. |
 
 The two reads hold no user, no description and no pickle bytes. They read the table of the clients of the storage, which a vote and a finish change without a lock. `GET /admin/locks` first copies the lock table of the core under its mutex, and lists each lock whose holder is the transaction of a connection in the state `voted`. So it lists every lock of a voted transaction, a lock that the split merge keeps on an oid that it resolves without a record included. The copy delays a vote or a finish by the time of the copy at most, and the reads answer while a vote waits for a lock. A transaction that did not vote holds no lock in the reply, and the intent locks of a connection without an open transaction are not in it. A lock takes about 120 bytes of the reply, and at most about 900 with a label of 200 characters, so a reply stays below 10 MB (ADR 0062, second amendment).
 
@@ -333,13 +336,32 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 {"count":1,"locks":[{"age":0.43,"client":"worker-2","connection":3,"mode":"exclusive","oid":"0x2a","since":1700000000.5}],"truncated":false}
 ```
 
+### The codes of a promotion
+
+`POST /admin/promote` makes a server with a peer lead (ADR 0075, section 6). [Run a server](../guide/server.md#change-the-leader) gives the steps for a person. Each refusal has the status 409, and changes nothing, except `failed`.
+
+| `error` | When |
+| --- | --- |
+| `no_peer` | the server has no `--peer`, so it leads always |
+| `leads` | the server leads already |
+| `not_whole` | the copy or the catch-up of a store did not end |
+| `not_in_sync` | the leader answers, and a storage does not follow it: the message says why |
+| `leader_stays` | the leader keeps the lead: a storage of it is in maintenance mode, it acknowledges alone, or its transactions did not end in its `--shutdown-timeout` |
+| `leader_answers` | the call says `leader-is-stopped`, and the leader answers; or the peer changes its role now |
+| `no_answer` | the leader does not answer. The message gives the time of the last contact and the last tid of each storage. With `leader-is-stopped=yes`, the server leads |
+| `behind` | the peer answers and does not lead, and its store ends later or has a higher term: promote the peer |
+| `identity` | the peer has another store in a storage |
+| `busy` | a store opens or closes now: call again |
+| `failed` | a store did not open, or did not take the new term. The message gives the error. Some stores can have the new term: the next promotion starts a term above it in all |
+| `stopping` | the server stops |
+
 During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
 A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log. `POST /admin/acknowledge` and `POST /admin/unsubscribe` write the store, as `POST /admin/subscribe` does, so a read-only storage refuses them too with 409 `read_only`.
 
 ## The replication port
 
-`--replication-listen HOST:PORT` opens the replication port of `zoe serve` (ADR 0075). A reader gets a whole copy of one storage there, then each new commit. `zoe backup --server` reads the copy, or the transactions after its last dump. A standby, a server with `--peer`, reads the copy and then each commit. A standby opens no replication port of its own. The port takes the TLS options of the ZEO port. It is no ZEO port: it sends nothing before the first message of the reader.
+`--replication-listen HOST:PORT` opens the replication port of `zoe serve` (ADR 0075). A reader gets a whole copy of one storage there, then each new commit. `zoe backup --server` reads the copy, or the transactions after its last dump. A standby, a server with `--peer`, reads the copy and then each commit. A server with `--peer` opens its port at its start, in each role. While it does not lead, it refuses each reader and tells the state of its store. The port takes the TLS options of the ZEO port. It is no ZEO port: it sends nothing before the first message of the reader.
 
 A frame is a 4-byte big-endian length and a payload, as on the ZEO port, and a payload is one msgpack value. An oid and a tid are 8 bytes, big-endian. Bytes are bin, and a name is str.
 
@@ -349,27 +371,30 @@ The reader sends an array: the kind, then the values.
 
 | Message of the reader | Values |
 | --- | --- |
-| `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil, as from a standby with an empty store; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup |
+| `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil, as from a standby with an empty store; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup; `asks`, true for a server that wants the state of the store and no stream. Without the key, it is false |
 | `confirm` | the number of the last message that the reader made durable. A standby sends the first one when its store holds the whole state. It confirms each commit up to that message: the leader of a pair then publishes them. A number that the server did not send closes the connection. The server ignores the `confirm` of another reader |
+| `lead` | none. A standby in sync asks for the lead. The server answers with `yours` or `stays`. From another reader, it closes the connection |
 
 Each message of the server is the array `[number, [kind, values...]]`. The numbers start at 1 and go up by one.
 
 | Message of the server | Values |
 | --- | --- |
-| `welcome`, the first message | a map: `version`; `identity`; `terms`, an array of `[term, last tid before it]`; `last`, the last tid of the store that the standby confirmed, or the last tid of a server without a peer; `watermark`, its pack watermark; `encrypted`, a boolean; `follows`, what comes next (below) |
+| `welcome`, the first message | a map: `version`; `identity`; `terms`, an array of `[term, last tid before it]`; `last`, the last tid of the store that the standby confirmed, or the last tid of a server without a peer; `watermark`, its pack watermark; `encrypted`, a boolean; `standby`, the row `standby` of the store: nil, `copying` or `complete`; `solo`, the row `solo`: nil or a tid; `follows`, what comes next (below). A refusal gives the state of the store too, when the server read it: `identity` is nil when it did not, or when the server has no store |
 | `blob` | the oid, the tid, the offset, the bytes: a part of a blob. The parts come in order, before the record of the blob. An empty blob has no part |
 | `transaction` | the tid; `[user, description, extension]`, or nil in a later part; the items; true in the last part. A large transaction has several parts, one after the other |
 | `sequence` | the name, and the end: each value that the store gave is below it |
 | `rows` | what the rows belong to; a namespace or nil; a boolean; the tid that the rows are as of; the items. With true, the rows replace each row of that kind, or of that namespace. With false, they add to it |
 | `packed` | the tid of a pack that ended, and true when it collected garbage. It comes after each commit that ended before the pack did. A standby then packs its own store in the same way |
 | `beat` | the last published tid, once a second, also while the server waits |
+| `yours` | a tid. The answer to `lead`: the store of the server is a standby now, and ends at the tid. The reader can lead when it has `yours` for each storage and its store ends at that tid |
+| `stays` | a text for a person. The answer to `lead`: the server keeps the lead |
 
 `follows` is one of these arrays:
 
 | `follows` | What comes next |
 | --- | --- |
 | `["follow"]` | the transactions after `last` of the reader |
-| `["cut", tid]` | the same, after the reader removed its transactions after the tid. This server never sends it |
+| `["cut", tid]` | nothing: the server closes the connection. The reader led before, and holds transactions after the tid that the server does not have. It removes them, and connects again |
 | `["copy"]` | the whole store: the server does not hold the transaction `last` of the reader, or a pack ran after it |
 | `["refused", code, text]` | nothing: the server closes the connection. The text is for a person |
 
@@ -378,13 +403,20 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `version` | the version of the reader is older than the one of the server. A reader reads its own version and the one before it, so the reader upgrades first |
 | `format` | the reader has another format name |
 | `unknown_storage` | the server has no such storage |
-| `busy` | 4 streams of the storage are open |
+| `busy` | 4 streams of the storage are open, or the server opens or closes the store now |
 | `tls` | the store is encrypted, and the connection has no TLS |
 | `identity` | the reader has the identity of another store |
 | `fork` | the store is a fork |
 | `read_only` | the reader says `standby`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate |
+| `term` | the reader says `standby`, and has a higher term: this server was replaced, and stops to lead |
+| `standby` | the server follows its peer |
+| `waiting` | the server asks its peer, or waits for a promotion |
+| `stopping` | the server gives the lead away, or stops |
+| `leads` | the server leads, and the reader only asked (`asks`) |
 
-A reader ignores a key of `hello` and of `welcome` that it does not know.
+A reader ignores a key of `hello` and of `welcome` that it does not know. The keys `asks`, `standby` of `welcome` and `solo` are optional.
+
+A server that does not lead holds the `hello` of a standby for 5 seconds at most while it waits for its own role: the `hello` can be the answer that it waits for. A `hello` with a higher term for the same store tells a leader that it was replaced.
 
 ### The items
 
@@ -434,5 +466,5 @@ On the leader of a pair, a `hello` of the standby confirms each transaction up t
 - **No commit waits for a reader**, but for the standby of a leader: the reply of a commit waits for its confirmation, for `--replication-timeout` at most (see [A leader and its standby](../guide/server.md#a-leader-and-its-standby)). No thread and no lock waits with it. The streams have threads of their own, 4 for each storage, and hold none while they wait for a reader. A stream holds in memory about 1 MiB of parts and their message, or one transaction when it is larger.
 - **A pack** of the storage waits for the end of each copy, until the stream is live. A reader that a pack left behind gets the end of the connection, connects again, and gets `copy`.
 - **During the state**, the database file grows with each commit, because the state comes from one snapshot. A slow reader makes that time long.
-- Any other bytes than a `confirm` after the `hello` end the connection. No other connection ends.
+- Any other bytes than a `confirm` or a `lead` after the `hello` end the connection. No other connection ends.
 - [A host that dies](#a-host-that-dies) ends the connection of its reader within the same bounds as on the ZEO port.

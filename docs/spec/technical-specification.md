@@ -53,7 +53,7 @@ The column "Not built" names each part of the design that does not exist yet. Th
 | Storage core | the redb backend with its write-ahead log; two-phase commit with a lock for each object; checksums and zstd for the records; undo; blobs in a directory; sequences, KV namespaces, derivations, vectors and the outbox; the online [pack](../guide/pack.md), with marks and a retention window; [forks](../guide/forks.md); [encryption at rest](../guide/encryption.md); limits and quotas; the scrub | the append-only log backend, FoundationDB and TiKV; the S3 blob store, with signed URLs and deduplication (F38); the zstd dictionary and delta chains between revisions (N14); asynchronous side-effect writes (F32) |
 | Conflict resolution | the three tiers of merges; shadow mode; the resolution log; the merge policy; early locks | a named native merge of tier 2 |
 | In-process storage | [`zoe.Storage`, `<zoe>` and `zoe://`](../guide/in-process.md); test layers on forks | a read-only open of the core for `read_only=True`; `IMVCCStorage` |
-| Server | [`zoe serve`](../guide/server.md): the ZEO protocol and the ZOE extensions, named storages, read-only stores, TLS, unix sockets, the maintenance mode, the change feed, the replication port, [a standby](../guide/server.md#a-standby) that follows its leader; [health, metrics, logs and traces](../guide/monitoring.md) | the reload of a certificate; a commit that waits for the standby, the promotion of the standby, and reads during a failover (F27); a fork made through the server |
+| Server | [`zoe serve`](../guide/server.md): the ZEO protocol and the ZOE extensions, named storages, read-only stores, TLS, unix sockets, the maintenance mode, the change feed, the replication port, [a pair of servers](../guide/server.md#a-leader-and-its-standby): a standby that confirms each commit, and its promotion by a person; [health, metrics, logs and traces](../guide/monitoring.md) | the reload of a certificate; reads during a failover (F27); a fork made through the server |
 | Native client | [`zoe.zeo.ClientStorage`](../guide/clients.md): the storage API of ZEO's client, a connection pool, the cache in memory or in a file, blobs, TLS, several addresses | the shared cache of a node (F38); call timeouts in `zoe-client`; the awaitables of the async interface, such as `aprefetch`; an encrypted client key (`password-function`); v1 server certificates |
 | `zoe.plone` | the ids of `portal_uidgenerator`; the merge policy from the schemas; `WorkflowHistory` and `PrincipalProperties`; the opt-in [backends](../guide/plone.md#the-backends); `ZoeTextIndex`; `@search` over texts and vectors; the writes-on-GET report | a session data manager |
 | Tools | the [commands of `zoe`](../reference/cli.md): conversion from and to `Data.fs`, verify, scrub, migrate, new identity, rename, export, pack, fork, rekey, backup, restore, feed, admin, index rebuilds, replay | the RelStorage and ZOE-to-ZOE converters (F14); dumps to a bucket, continuous backup with point-in-time recovery (N15) |
@@ -234,7 +234,7 @@ Each table of a store is a *key space*, with its own keys and one kind of value.
 
 **The identity** (ADR 0075). Each store has an identity, 16 random bytes, and its blob directory holds the same one. The creation of a store makes it, and so does `zoe migrate` for a store of an older format. A fork, a restore, a conversion and the revert of a pack make a new one, because the store no longer has the history of the other. A copy of the files keeps it: [`zoe new-identity`](../reference/cli.md#zoe-new-identity) gives the copy its own.
 
-**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. The row `standby` says if the store is whole: it then holds each write of each transaction up to its last tid. Only a whole store can lead. `zoe serve` writes this row on a standby (see "Standby"). The leader of a pair writes the row `solo` before it acknowledges alone (see "A leader and its standby"). No server writes `terms` yet.
+**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. The row `standby` says if the store is whole: it then holds each write of each transaction up to its last tid. Only a whole store can lead. `zoe serve` writes this row on a standby (see "Standby"). The leader of a pair writes the row `solo` before it acknowledges alone (see "A leader and its standby"). A promotion writes the term and the row `solo`, and removes the row `standby`, in one write (`Store::promote_alone`). An open for writes outside the pair holds no commit back. So on a store with a term, the first commit after it writes the row `solo` first, with a sync. A store that never had a peer has no term, and pays nothing.
 
 **The cut of an old leader** (ADR 0075, section 5). `Store::cut` works on a closed store: it removes the commits after a tid that the new leader names, with their blob files, their derivations and their vectors, and makes the store a standby. It refuses, and changes nothing, when the store acknowledged commits alone or when its tables end after that tid. One backend write removes the commits: it marks the standby as not whole, and an open drops the log of such a store. So a crash leaves the old leader with each of its commits, or a standby that ends at that tid. `Store::standing` gives what the two servers compare before that. The text index and the vector indexes check that the store holds the commit of their tid when they open (`Store::has_passed`), and build again otherwise.
 
@@ -783,14 +783,14 @@ With `--peer`, a server whose stores are no standby leads a pair (ADR 0075, sect
 - **One state for the server.** A server leads all its storages or none, and one standby takes over all of them. So one storage without its standby puts each storage alone. The row stays a fact of each store.
 - **A full log.** The commits that wait stay in the write-ahead log. At the bound of the log, a commit waits for room without the sequencer, so the server can still write the row `solo`. The timeout then ends the wait of each commit.
 - **A pack** waits for the standby before it takes its place, because a standby that comes back needs a share of that place.
-- **The start.** The ports for the clients and `/readyz` open when the standby is in sync, or when the server is alone. A store with the row `solo` is alone at its open.
+- **The ports.** The ports for the clients and `/readyz` open when the standby is in sync, or when the server is alone. A store with the row `solo` is alone when its server leads. While a server with a peer does not lead, it holds the addresses of these ports and listens on none.
 - **A stop** closes the replication port after the clients, so the last commits get their confirmation inside `--shutdown-timeout`. A commit without one gets no reply and stays in the log.
 
 [The guide](../guide/server.md#a-leader-and-its-standby) says what to do when a server acknowledges alone.
 
 ### Standby
 
-A server with `--peer` and empty stores, or stores of a standby, follows the replication port of its peer (ADR 0075). It keeps a second store: a copy, then each commit. The leader waits for its confirmations. No server changes its role yet: there is no promotion.
+A server with `--peer` and empty stores, or stores of a standby, follows the replication port of its peer (ADR 0075). It keeps a second store: a copy, then each commit. The leader waits for its confirmations. "The roles of a pair" tells how a server becomes a standby or a leader.
 
 - **Whole or not.** The store records if it holds each write of each transaction up to its last tid. The first copy and a long catch-up go into the store in parts, and the store is not whole before their end. A shorter catch-up, of at most 64 MiB, waits in memory and goes in with one write. So a crash leaves a whole store or one that goes on, and never a store that serves.
 - **One sync for what waits.** The transactions that wait go into the store as one commit batch. Then the standby confirms the last message, unless the store is not whole.
@@ -802,9 +802,24 @@ A server with `--peer` and empty stores, or stores of a standby, follows the rep
 - **A source.** A stopped standby is the source of a backup, a fork, a conversion or an export only when it is whole. Else the command fails and writes nothing.
 - **A new copy.** A standby that misses what a pack of the leader removed starts with an empty store again. This happens only after the leader said so, only to a store with the row `standby`, and only when both stores have one identity. One rename replaces the store.
 - **The refusals.** A fork, `--shared-blob-dir`, a read-only store, another identity, a term that the leader does not hold, another format name and a version of the stream that the build does not read.
-- **The ports.** The standby opens the admin port only. `/healthz` gives 200 and `/readyz` gives 503, both with `standby`, so nothing sends a client there.
+- **The ports.** The standby opens the admin port and the replication port. The replication port refuses each reader, and tells the state of the store. `/healthz` gives 200 and `/readyz` gives 503, both with `standby`, so nothing sends a client there.
 
 The core holds the apply (`zoe-core`, `stream/apply.rs`), and `crates/zoe-server/src/replication/standby.rs` the connection.
+
+### The roles of a pair
+
+A server with `--peer` is in one of four states: it asks its peer, waits, follows or leads (ADR 0075, sections 5 and 6, and its amendments). One task moves it between them, from its start to its stop (`replication/role.rs`). Two tables of pure functions decide: `start.rs` what a server does after the answer of its peer, and `terms.rs` how a store follows a leader.
+
+- **The question.** A server asks before it opens its stores, because an open publishes the commits of the log, also those that no standby confirmed. The replication port of its peer answers in each role with the terms, the last tid and the rows `standby` and `solo`. A `hello` of a standby counts as an answer too.
+- **The first leader** starts the term 1 before its first client. A server leads without an answer only when its stores have no term: nobody can have replaced it. A server whose stores have a term waits for its peer or for a person.
+- **At most one leads.** Of two servers that ask each other, at most one leads by itself. Each other way to two leaders needs a person who says that a server that runs is stopped, or two copies of one store that never met.
+- **A promotion** keeps the open stores of the standby, with their mirrors and their indexes. The term and the row `solo` go into each store in one write, and the ports open at once. The term is one above each term that the two servers know.
+- **A switchover** is a promotion with the consent of the leader. The standby asks for the lead on its stream. The leader ends the work of its clients, waits for the last confirmation, writes the row `standby` into each store with a sync, and only then gives the lead away with its last tid. The standby leads only when each of its stores ends at that tid. So at no time can both stores lead. A lost answer leaves two standbys, and the next promotion takes the later one.
+- **A leader that was replaced** learns it from its peer: while it has no standby, it asks its peer every 2 seconds. A higher term makes it close its clients, without a drain, and return.
+- **The return.** A store that led follows from its last tid, cuts the commits that nobody confirmed (`Store::cut`), or takes a new copy. When it acknowledged commits alone that the new leader lacks, the server changes nothing, serves nobody and says why on its admin port and in its log.
+- **What starts with the lead**: the sweep and the packs of a leader, the follower of the vectors, the feed and the MCP listener. A promotion makes the follower of the vectors look at each text again, and it embeds only the texts without a vector.
+
+[The guide](../guide/server.md#change-the-leader) gives the steps of a switchover, of a failover and of a return.
 
 ### Blob streaming
 
@@ -825,7 +840,7 @@ An S3 blob store (not built) uploads at `tpc_finish`.
 `--admin-listen` opens the admin port, a small HTTP/1.1 server for a supervisor, Prometheus, the change feed and the admin calls. It binds with the ZEO port, before the stores open, so the probes get an answer during a long open. It never speaks ZEO, and it answers until the end of a stop.
 
 - `GET /healthz` tells that every store is open.
-- `GET /readyz` tells that the server can take clients: every store is open and loaded its last tid, no store held a lock after its open, no storage drains or is drained (see "Modes"), and no stop signal came. With Tier 2, the replica must also be caught up.
+- `GET /readyz` tells that the server can take clients: every store is open and loaded its last tid, no store held a lock after its open, no storage drains or is drained (see "Modes"), and no stop signal came. A server with a peer is ready only while it leads.
 
 The port has no authentication and stays plain HTTP, and the feed gives the user and the description of each transaction. So it belongs on a private address, and it refuses the requests of a web page (ADR 0062, third amendment). The streams of the feed have places of their own (`--feed-connections`), so they never hold a probe. [Admin port](../reference/metrics.md#admin-port) gives the bounds, the statuses and the bodies.
 
@@ -1286,7 +1301,7 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 
 ### Tier 2 mechanics
 
-Not built. [ADR 0075](../adr/0075-replication.md) gives the design.
+On a host, a pair of servers is built (see "The roles of a pair"). On Kubernetes, the Lease and the manifests are not built. [ADR 0075](../adr/0075-replication.md) gives the design.
 
 A pair of servers, a leader and a standby, each with its own store. The leader streams every write to the standby. A commit is acknowledged, and visible to the clients, only when it is durable in both stores. So a failover loses no commit that a client saw.
 

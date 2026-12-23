@@ -192,11 +192,11 @@ pub(super) struct ServeArgs {
     /// name, and the server resolves the name at each try. Both servers of
     /// a pair have this option. Without it, the server has no peer.
     ///
-    /// A server whose stores are empty copies the stores of its peer and
-    /// follows it: it is the standby, and keeps its ZEO port closed. A
-    /// server whose stores hold transactions leads, unless they are the
-    /// stores of a standby. Needs --replication-listen. A server with a
-    /// peer refuses --shared-blob-dir, --read-only and a fork.
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty copies the stores of its peer. `zoe
+    /// admin promote` makes the server lead. Needs --replication-listen. A
+    /// server with a peer refuses --shared-blob-dir, --read-only and a fork.
     #[arg(
         long,
         env = "ZOE_PEER",
