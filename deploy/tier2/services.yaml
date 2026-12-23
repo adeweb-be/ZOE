@@ -7,9 +7,9 @@
 # client that tries it goes on to the leader. No Service and no label moves
 # at a failover.
 #
-# The Service publishes a pod before it is ready: the standby copies the
-# stores of the leader before it is ready, and a new leader must get its
-# clients at once.
+# The Service publishes the pods that are not ready. A standby is never
+# ready, and the leader and the clients must find its address: the standby of
+# now is the leader after a failover.
 apiVersion: v1
 kind: Service
 metadata:

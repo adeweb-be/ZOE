@@ -10,8 +10,14 @@
 #
 # The policy needs a network plugin that enforces NetworkPolicy. The
 # kubelet sends the probes from the node of the pod, and the plugin must
-# let that node through. The policy limits no traffic that the pods send:
-# each server must reach the other one, the DNS and the API server.
+# let that node through.
+#
+# The policy limits no traffic that the pods send. Each server must reach
+# the API server, the DNS and the other server. Without the API server, no
+# server starts to lead. Its address and its port differ between clusters,
+# so a rule for them can be wrong, and nothing says so before a failover. In
+# a namespace that denies this traffic by default, add the policy that the
+# guide gives.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -32,7 +38,9 @@ spec:
     - ports:
         - port: zeo
           protocol: TCP
-    # The replication port, for the other server of the pair.
+    # The replication port, for the other server of the pair. Each one
+    # connects to the other one: the standby follows the leader, and a leader
+    # without a standby asks its peer.
     - from:
         - podSelector:
             matchLabels:

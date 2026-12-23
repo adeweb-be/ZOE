@@ -9,13 +9,19 @@ metadata:
     app.kubernetes.io/name: zoe
     app.kubernetes.io/component: server
 spec:
-  # A leader has one standby, so never more than two.
+  # A leader has one standby, so never more than two. A third pod finds no
+  # configuration file and does not start.
   replicas: 2
   # The two pods start at the same time. With OrderedReady, zoe-1 waits
-  # until zoe-0 is ready. After a stop of both, zoe-0 can be the standby,
-  # which waits for its leader zoe-1. An update still replaces one pod, and
-  # waits until it is ready.
+  # until zoe-0 is ready. A standby is never ready, so zoe-1 does not start
+  # when zoe-0 is the standby.
   podManagementPolicy: Parallel
+  # A person deletes each pod to give it a new template: the standby first,
+  # then the leader when the standby is in sync. RollingUpdate cannot do it.
+  # It takes zoe-1 first, also when it leads, and then waits until zoe-1 is
+  # ready, which a standby never is.
+  updateStrategy:
+    type: OnDelete
   serviceName: zoe
   selector:
     matchLabels:
@@ -45,6 +51,7 @@ spec:
       # after it. The grace period must be above it. Else the kubelet sends
       # SIGKILL before the stores close.
       terminationGracePeriodSeconds: 45
+      # Without the links, the pod still gets the address of the API server.
       enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
@@ -87,7 +94,9 @@ spec:
           # /healthz gives 503 while the stores open. An open can take long,
           # for example when it rebuilds the free-space map after a stop
           # that was not clean. The startup probe waits up to one hour for
-          # the open. The liveness probe starts only after it.
+          # the open. The liveness probe starts only after it. /healthz gives
+          # 200 on a standby too, also while it copies the stores of its
+          # leader, so both probes let it live.
           startupProbe:
             httpGet:
               path: /healthz
@@ -102,10 +111,10 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
-          # /readyz gives 503 until the stores are ready, and from SIGTERM
-          # on. A standby is ready when it caught up with its leader. The
-          # Service publishes a pod that is not ready too. An update and the
-          # PodDisruptionBudget wait for the readiness.
+          # /readyz gives 200 on a leader that takes clients, and 503 on a
+          # standby, during the start and from SIGTERM on. So the ready pod is
+          # the leader. No client waits for this probe: the Service publishes
+          # both pods. The PodDisruptionBudget counts it.
           readinessProbe:
             httpGet:
               path: /readyz

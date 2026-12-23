@@ -1,6 +1,7 @@
 # The configuration files of zoe serve, one for each pod of the pair. The
 # StatefulSet mounts them at /etc/zoe, and ZOE_CONFIG names the file of the
-# pod. The two files differ in `peer` only. Change both.
+# pod. The two files differ in `peer` only. The roles change, so change each
+# other setting in both.
 #
 # The image sets ZOE_PATH=/var/lib/zoe and ZOE_LISTEN=0.0.0.0:8100. The
 # volume of the store mounts at /var/lib/zoe. An environment variable wins
@@ -21,11 +22,23 @@ data:
     # it. Never put it on a public address.
     admin-listen = "0.0.0.0:8101"
 
-    # The replication port. The leader streams its stores to the standby
-    # there. Without a client CA, each client of the port can read the
-    # stores. The NetworkPolicy lets only the two servers reach it. The
-    # stream of an encrypted store needs tls-cert and tls-key.
+    # The replication port, for the other server. It is open in each role:
+    # the leader gives its stores and its commits there, and another server
+    # answers what its stores hold.
+    #
+    # The port has no TLS here. It takes the certificate of the ZEO port, so
+    # each ZEO client needs TLS too, and only the site can make the
+    # certificates. The NetworkPolicy is then the one guard of the port. A
+    # pod that gets past it can read the stores, and can confirm a commit
+    # that no other server holds. Set the four keys below when your network
+    # plugin does not enforce NetworkPolicy, or when the nodes share their
+    # network with others. An encrypted store needs them. The guide gives
+    # the names that the certificate needs.
     replication-listen = "0.0.0.0:8103"
+    # tls-cert = "/etc/zoe-tls/tls.crt"
+    # tls-key = "/etc/zoe-tls/tls.key"
+    # tls-client-ca = "/etc/zoe-tls/ca.crt"
+    # peer-tls-ca = "/etc/zoe-tls/ca.crt"
 
     # The replication port of the other server. The first label of the name
     # is the name of the other pod, as the Lease holds it.
@@ -45,6 +58,10 @@ data:
     # The file of zoe-0 explains the keys.
     admin-listen = "0.0.0.0:8101"
     replication-listen = "0.0.0.0:8103"
+    # tls-cert = "/etc/zoe-tls/tls.crt"
+    # tls-key = "/etc/zoe-tls/tls.key"
+    # tls-client-ca = "/etc/zoe-tls/ca.crt"
+    # peer-tls-ca = "/etc/zoe-tls/ca.crt"
     peer = "zoe-0.zoe:8103"
     election = "kubernetes"
     shutdown-timeout = "30s"

@@ -1,5 +1,10 @@
-# A node drain evicts one server at a time. The budget counts the ready
-# pods, so an eviction of the leader waits until the standby is ready.
+# A node drain never evicts the leader, and never stops both servers. Only
+# the leader is ready, and one ready pod must stay. So a drain evicts the
+# standby at once, and waits at the leader. Move the leader yourself: delete
+# its pod while the standby is in sync. The standby takes its place, and the
+# drain goes on.
+#
+# The budget is the same while the StatefulSet has one replica.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,7 +13,7 @@ metadata:
     app.kubernetes.io/name: zoe
     app.kubernetes.io/component: server
 spec:
-  maxUnavailable: 1
+  minAvailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: zoe

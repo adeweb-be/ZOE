@@ -4,25 +4,38 @@
 leader and a standby:
 
 - a `StatefulSet` of two pods on two nodes, each with its own volume, and a
-  configuration file for each pod that names the other one as its peer;
+  configuration file for each pod that names the other one as its peer. A
+  person deletes a pod to update it, because a standby is never ready;
 - a headless `Service` whose DNS gives the address of both pods, also of a
   pod that is not ready, and a second one for the admin port;
 - a `Role` with the rights on one Lease, and its binding to the service
   account of the pods;
-- a `PodDisruptionBudget` that lets a drain evict one server at a time;
-- a `NetworkPolicy` that opens the replication port to the pair only.
+- a `PodDisruptionBudget` that keeps the ready pod, which is the leader;
+- a `NetworkPolicy` that opens the replication port to the pair only, and
+  leaves the way out open: a server that cannot reach the API server never
+  leads.
 
 What the pair shares with Tier 1 stays the same as in `deploy/tier1/`.
 
 Run it with `just deploy check`.
 """
 
+import ast
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 DEPLOY = Path(__file__).resolve().parents[1]
+# The module that lists the options of `zoe serve`. A test of `python/`
+# compares its list with the help of the command.
+OPTIONS = DEPLOY.parent / "python" / "zoedb" / "src" / "zoe" / "serve.py"
+# The keys of the TLS of the replication port, which the files hold as
+# comments.
+TLS = ("tls-cert", "tls-key", "tls-client-ca", "peer-tls-ca")
+# The options of a server with a peer.
+PAIR = {"peer", "peer-tls-ca", "replication-listen"}
 SERVER = {
     "app.kubernetes.io/name": "zoe",
     "app.kubernetes.io/component": "server",
@@ -67,6 +80,17 @@ def configurations():
     return {name: tomllib.loads(data[f"{name}.toml"]) for name in pods()}
 
 
+def options():
+    """The keys that a configuration file of `zoe serve` can have, without
+    those of the embeddings and the vectors."""
+    for node in ast.parse(OPTIONS.read_text()).body:
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "KEYS":
+            return {
+                n.value for n in ast.walk(node.value) if isinstance(n, ast.Constant)
+            }
+    raise LookupError(f"{OPTIONS} has no KEYS")
+
+
 def port_of(address):
     return int(address.rsplit(":", 1)[1])
 
@@ -95,14 +119,30 @@ def test_the_objects():
 def test_the_statefulset_runs_two_servers_that_start_together():
     spec = one("StatefulSet")["spec"]
     assert spec["replicas"] == 2
-    # With OrderedReady, a leader waits for a standby that waits for it.
+    # With OrderedReady, a pod waits for a standby, which is never ready.
     assert spec["podManagementPolicy"] == "Parallel"
-    # The update of one pod waits until the last one is ready.
-    assert spec.get("updateStrategy", {}).get("type", "RollingUpdate") == (
-        "RollingUpdate"
-    )
     assert spec["selector"]["matchLabels"] == SERVER
     assert SERVER.items() <= spec["template"]["metadata"]["labels"].items()
+
+
+def test_no_third_server_starts():
+    # Nothing scales the StatefulSet, and a third pod has no file.
+    assert "HorizontalPodAutoscaler" not in {obj["kind"] for obj in objects()}
+    assert sorted(one("ConfigMap")["data"]) == ["zoe-0.toml", "zoe-1.toml"]
+
+
+def test_an_update_waits_for_a_person():
+    # A standby is never ready, so RollingUpdate stops after one pod.
+    strategy = one("StatefulSet")["spec"]["updateStrategy"]
+    assert strategy == {"type": "OnDelete"}
+
+
+def test_a_standby_lives_although_it_is_not_ready():
+    # /healthz gives 200 on a standby, and /readyz gives 503.
+    for probe in ("startupProbe", "livenessProbe"):
+        assert container()[probe]["httpGet"] == {"path": "/healthz", "port": "admin"}
+    ready = container()["readinessProbe"]["httpGet"]
+    assert ready == {"path": "/readyz", "port": "admin"}
 
 
 def test_the_two_servers_run_on_two_nodes():
@@ -121,8 +161,35 @@ def test_each_pod_reads_a_configuration_of_its_own():
     source = by_name["POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"]
     assert source == "metadata.name"
     assert by_name["ZOE_CONFIG"]["value"] == "/etc/zoe/$(POD_NAME).toml"
-    data = one("ConfigMap")["data"]
-    assert sorted(data) == [f"{name}.toml" for name in pods()]
+    assert sorted(one("ConfigMap")["data"]) == [f"{name}.toml" for name in pods()]
+
+
+def test_the_files_differ_in_the_peer_only():
+    # The roles change, so the two servers have the same settings.
+    first, second = configurations().values()
+    del first["peer"], second["peer"]
+    assert first == second
+
+
+def test_zoe_serve_has_the_options_of_the_files():
+    used = {*configurations()["zoe-0"], *TLS}
+    assert used - PAIR <= options()
+
+
+@pytest.mark.xfail(
+    reason="zoe serve does not have the options of a server with a peer yet",
+    raises=AssertionError,
+    strict=True,
+)
+def test_zoe_serve_has_the_options_of_a_pair():
+    assert options() >= PAIR
+
+
+def test_the_files_name_the_keys_of_tls():
+    # Without TLS, the file says how to turn it on, for both servers.
+    for text in one("ConfigMap")["data"].values():
+        for key in TLS:
+            assert f"# {key} = " in text or f"\n{key} = " in text, key
 
 
 def test_each_server_names_the_other_one_as_its_peer():
@@ -133,10 +200,6 @@ def test_each_server_names_the_other_one_as_its_peer():
         port = port_of(files[name]["replication-listen"])
         assert files[name]["peer"] == f"{other}.{service}:{port}"
         assert files[name]["election"] == "kubernetes"
-    # The roles change, so the two servers have the same settings.
-    for file in files.values():
-        del file["peer"]
-    assert files[first] == files[second]
 
 
 def test_the_ports_are_the_ports_of_the_configuration():
@@ -201,17 +264,16 @@ def test_the_pods_have_the_role():
     assert pod()["serviceAccountName"] == account
 
 
-def test_a_drain_evicts_one_server_at_a_time():
+def test_a_drain_never_evicts_the_leader():
     spec = one("PodDisruptionBudget")["spec"]
-    assert spec["maxUnavailable"] == 1
-    assert spec["selector"]["matchLabels"] == SERVER
+    # Only the leader is ready. `maxUnavailable` would let a drain evict the
+    # leader while the StatefulSet has one replica.
+    assert spec == {"minAvailable": 1, "selector": {"matchLabels": SERVER}}
 
 
 def test_only_the_pair_reaches_the_replication_port():
     spec = one("NetworkPolicy")["spec"]
     assert spec["podSelector"] == {"matchLabels": SERVER}
-    # The servers reach the API server, the DNS and each other.
-    assert spec["policyTypes"] == ["Ingress"]
     sources = {}
     for rule in spec["ingress"]:
         for port in rule["ports"]:
@@ -224,6 +286,17 @@ def test_only_the_pair_reaches_the_replication_port():
     for rule in tier1:
         for port in rule["ports"]:
             assert sources[port["port"]] == rule.get("from")
+
+
+def test_the_servers_reach_the_api_server():
+    # A rule for the traffic that the pods send closes every address that it
+    # does not name. The address of the API server differs between clusters.
+    spec = one("NetworkPolicy")["spec"]
+    assert spec["policyTypes"] == ["Ingress"]
+    assert "egress" not in spec
+    # The pod keeps the credentials of its service account.
+    assert "automountServiceAccountToken" not in pod()
+    assert "automountServiceAccountToken" not in one("ServiceAccount")
 
 
 def test_the_server_runs_as_in_tier_1():

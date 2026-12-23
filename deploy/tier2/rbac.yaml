@@ -1,9 +1,12 @@
 # The service account of the two servers, and its rights: the Lease `zoe`,
 # which decides who leads. The Lease has the name of the StatefulSet.
 #
-# The manifests hold no Lease. The first server that writes it leads. Do not
-# delete it while the pair runs: the Lease is what tells a server that comes
-# back that the other one took its place.
+# The manifests hold no Lease. The first server that writes it leads. The
+# Lease then says which server led last, and the volumes need that answer
+# for as long as they live. With the Lease in this directory, a delete or a
+# replacement of the manifests removes it. An old leader that comes back then
+# can lead with an old state. So the servers make the Lease, and nothing here
+# deletes it. Do not delete it by hand.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -25,11 +28,13 @@ rules:
     resources: ["leases"]
     resourceNames: ["zoe"]
     verbs: ["get", "update"]
-  # Kubernetes cannot limit `create` to a name: the name of a new object is
-  # not known when it checks the right. So a server can also create a Lease
-  # with another name in this namespace, when none exists. It cannot read,
-  # change or delete one. Put the pair in a namespace of its own when
-  # another program there elects a leader with a Lease.
+  # Make the Lease. Kubernetes cannot limit `create` to a name: the name of a
+  # new object is not known when it checks the right. With `resourceNames`,
+  # this rule allows nothing. So a server can also create a Lease with
+  # another name in this namespace, when none exists. It cannot read, change
+  # or delete one, and has no right on another kind of object. When another
+  # program elects a leader with a Lease, put the pair in a namespace of its
+  # own.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["create"]
