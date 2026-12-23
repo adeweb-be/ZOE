@@ -78,30 +78,6 @@ mkdir -p backups/zoe
 mv var/zoe/*.zoedump backups/zoe/
 ```
 
-### The place of the backup directory
-
-Keep the backup directory outside the directory of the store and outside its blob directory. A dump there is lost with the store, and a dump in the blob directory can stop the next start of the instance. The command refuses such a path, also when it already holds dumps. It writes nothing and exits with 1:
-
-```text
-zoe backup: var/zoe/dumps: the path is in /srv/plone/var/zoe, a folder of the open store; pick a path outside it
-```
-
-To keep a chain that is already there, move its dumps, then back up into the new place. The chain stays valid, because a dump holds no path. When the dumps have a directory of their own, move that directory:
-
-```sh
-mkdir -p backups
-mv var/zoe/dumps backups/zoe
-```
-
-When the dumps lie between the files of the store, move only the files with the suffix `.zoedump`. The other files belong to the store:
-
-```sh
-mkdir -p backups/zoe
-mv var/zoe/*.zoedump backups/zoe/
-```
-
-`zoe backup` knows only the blob directory `blobs` in the directory of the store. When yours is in another place, keep the backup directory out of it.
-
 ### Back up a running server
 
 Give the server a [replication port](../reference/protocol.md#the-replication-port), with TLS and a client CA:

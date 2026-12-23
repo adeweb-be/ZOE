@@ -46,6 +46,18 @@ pub(crate) enum Part {
     Packed,
 }
 
+/// Open the connection to `endpoint`, with its TLS handshake.
+async fn connect(endpoint: &Endpoint) -> Result<Box<dyn Stream>, String> {
+    match timeout(CONNECT, endpoint.connect(&Tokio)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(error)) => Err(format!("cannot connect: {error}")),
+        Err(_) => Err(format!(
+            "the connection took more than {} seconds",
+            CONNECT.as_secs()
+        )),
+    }
+}
+
 /// An open stream of a leader.
 pub(crate) struct Reader {
     stream: Box<dyn Stream>,
@@ -54,20 +66,29 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    /// Connect to `endpoint`, send `hello` and return the stream with its
-    /// `welcome`. A `welcome` that refuses the reader is an error, and so
-    /// is a version of the stream that this build does not read.
-    pub(crate) async fn open(endpoint: &Endpoint, hello: Hello) -> Result<(Self, Welcome), String> {
-        let stream = timeout(CONNECT, endpoint.connect(&Tokio))
-            .await
-            .map_err(|_| {
-                format!(
-                    "the connection took more than {} seconds",
-                    CONNECT.as_secs()
-                )
-            })?
-            .map_err(|error| format!("cannot connect: {error}"))?;
-        let mut reader = Self { stream, number: 0 };
+    /// Connect to the first of `endpoints` that takes the connection, send
+    /// `hello` and return the stream with its `welcome`. A `welcome` that
+    /// refuses the reader is an error, and so is a version of the stream
+    /// that this build does not read.
+    ///
+    /// The endpoints are the addresses of one server. A name such as
+    /// `localhost` can resolve to an IPv6 and an IPv4 address, and the
+    /// server listens on one of them only.
+    pub(crate) async fn open(
+        endpoints: &[Endpoint],
+        hello: Hello,
+    ) -> Result<(Self, Welcome), String> {
+        let mut stream = Err("the server has no address".to_owned());
+        for endpoint in endpoints {
+            stream = connect(endpoint).await;
+            if stream.is_ok() {
+                break;
+            }
+        }
+        let mut reader = Self {
+            stream: stream?,
+            number: 0,
+        };
         let hello = FromReader::Hello(hello)
             .frame()
             .map_err(|error| error.to_string())?;
@@ -210,5 +231,35 @@ fn closed(error: &io::Error) -> String {
                                          stream: its log gives the reason"
             .to_owned(),
         _ => format!("the connection to the server failed: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_reader_tries_each_address_of_the_server() {
+        let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = bind().local_addr().unwrap();
+        let server = bind();
+        let endpoints = [nobody, server.local_addr().unwrap()].map(Endpoint::new);
+        // The server closes the connection, so the open fails after the
+        // connection and not in it.
+        let closes = std::thread::spawn(move || drop(server.accept().unwrap()));
+        let hello = Hello {
+            version: VERSION,
+            format: String::new(),
+            storage: "1".to_owned(),
+            identity: None,
+            term: 0,
+            last: Tid::ZERO,
+            standby: false,
+        };
+        let error = Reader::open(&endpoints, hello).await.err().unwrap();
+        assert!(!error.starts_with("cannot connect"), "{error}");
+        closes.join().unwrap();
     }
 }

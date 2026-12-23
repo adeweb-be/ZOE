@@ -103,8 +103,8 @@ pub(super) fn run(args: &BackupArgs, out: &mut dyn Write) -> Result<(), Failure>
     if let Some(server) = &args.server {
         return run_server(args, server, out);
     }
-    // clap requires --path without --server.
-    let path = args.path.as_deref().unwrap_or_else(|| ".".as_ref());
+    let path = args.path.as_deref();
+    let path = path.expect("clap requires --path without --server");
     let options = Options {
         blob_dir: args.blob_dir.clone(),
         ..args.key.options()?
