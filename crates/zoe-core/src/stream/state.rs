@@ -1,7 +1,7 @@
 //! The state of a stream: the rows that have no history, from one snapshot
 //! of the tables.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::{Item, Out, Rows, RowsOf, Streamed, Touched};
@@ -49,13 +49,12 @@ impl Section {
         ])
     }
 
-    /// Return the sections of what the commits `touched` after `position`
-    /// wrote.
-    pub(super) fn touched(touched: &BTreeMap<Tid, Touched>, position: Tid) -> VecDeque<Self> {
+    /// Return the sections of what the commits after `from` wrote, where
+    /// `written` tells what each of them wrote.
+    pub(super) fn touched(written: impl Iterator<Item = Touched>, from: Tid) -> VecDeque<Self> {
         let mut all = Touched::default();
-        for commit in touched.range((Excluded(position), Unbounded)) {
-            let commit = commit.1;
-            all.names.extend(commit.names.iter().cloned());
+        for commit in written {
+            all.names.extend(commit.names);
             all.messages |= commit.messages;
             all.marks |= commit.marks;
         }
@@ -64,7 +63,7 @@ impl Section {
             .map(|(flavour, name)| Self::Namespaces(flavour, Some(name)))
             .collect();
         if all.messages {
-            sections.push_back(Self::Outbox(position));
+            sections.push_back(Self::Outbox(from));
         }
         if all.marks {
             sections.push_back(Self::Marks);

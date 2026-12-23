@@ -288,6 +288,8 @@ pub enum Streamed {
 
 /// The transactions of a stream that come from the tables.
 struct Tables {
+    /// The position at the start of the part.
+    from: Tid,
     /// The transactions of this round.
     round: Option<Transactions>,
     /// The last tid of this round.
@@ -304,9 +306,10 @@ struct Tables {
 }
 
 impl Tables {
-    /// Return the part before its first round.
-    fn new(whole: bool) -> Self {
+    /// Return the part after `from`, before its first round.
+    fn new(from: Tid, whole: bool) -> Self {
         Self {
+            from,
             round: None,
             until: Tid::ZERO,
             given: 0,
@@ -328,11 +331,12 @@ enum Part {
 #[derive(Default)]
 struct Pending {
     sequences: BTreeMap<String, u64>,
-    /// The state of the commits after the position.
+    /// What each commit wrote whose state the stream did not give yet. The
+    /// live part gives it with the commit. The tables part gives it with
+    /// the state after the commits.
     touched: BTreeMap<Tid, Touched>,
     consumers: bool,
-    /// True when notes are lost, or when a commit wrote more than its note
-    /// names. The whole state then follows.
+    /// True when notes are lost. The whole state then follows.
     lost: bool,
     packed: VecDeque<(Tid, bool)>,
     /// The derived rows of the last commit that came from the tables.
@@ -384,7 +388,6 @@ impl Stream {
                     *last = end.max(*last);
                 }
                 Note::Commit(tid, touched) => {
-                    self.pending.lost |= touched.many;
                     self.pending.touched.insert(tid, touched);
                 }
                 Note::Consumers => self.pending.consumers = true,
@@ -403,7 +406,6 @@ impl Stream {
     /// Give `commit`, and move the position to it.
     fn commit(&mut self, commit: Commit, out: &mut Out) -> usize {
         self.position = commit.tid;
-        self.pending.touched.retain(|&tid, _| tid > commit.tid);
         let size = ITEM_FIXED + commit.items.iter().map(Item::size).sum::<usize>();
         out.push(size, Streamed::Commit(commit));
         size
@@ -457,7 +459,7 @@ impl Store {
         Ok(Stream {
             reader: Reader::open(Arc::clone(&self.notes), wake),
             position: after,
-            part: Part::Tables(Box::new(Tables::new(true))),
+            part: Part::Tables(Box::new(Tables::new(after, true))),
             pending: Pending::default(),
         })
     }
@@ -563,23 +565,21 @@ impl Store {
                 return Ok(true);
             }
             if tables.given <= out.most || tables.rounds >= ROUNDS {
-                tables.state = Some(self.state_of(stream, tables.whole)?);
+                tables.state = Some(self.state_of(stream, tables.from, tables.whole)?);
             }
         }
     }
 
     /// Fold the log, and open the state that follows the transactions of
-    /// `stream`: the whole state, or what the commits after its position
-    /// wrote.
-    fn state_of(&self, stream: &mut Stream, mut whole: bool) -> Result<State> {
+    /// `stream`: the whole state, or what the commits after `from` wrote.
+    fn state_of(&self, stream: &mut Stream, from: Tid, mut whole: bool) -> Result<State> {
         loop {
+            // The fold puts each commit into the tables that ended before
+            // it. So the snapshot holds the commits of the notes that are
+            // lost here.
+            stream.take_notes();
+            whole |= std::mem::take(&mut stream.pending.lost);
             self.fold()?;
-            whole |= stream.pending.lost;
-            if whole {
-                // The snapshot holds each write whose note came before.
-                stream.reader.state();
-                stream.pending.lost = false;
-            }
             let tables = self.backend.frozen()?;
             // A batch notes its state under the sequencer after its write.
             // So the notes hold each commit of the snapshot from here.
@@ -588,10 +588,17 @@ impl Store {
             if stream.pending.lost {
                 continue;
             }
-            let sections = if whole {
+            // The commits after the snapshot keep their notes: the live part
+            // can come too late for them.
+            let after = stream
+                .pending
+                .touched
+                .split_off(&Tid(tables.last_tid().0.saturating_add(1)));
+            let written = std::mem::replace(&mut stream.pending.touched, after);
+            let sections = if whole || written.values().any(|touched| touched.many) {
                 Section::whole()
             } else {
-                Section::touched(&stream.pending.touched, stream.position)
+                Section::touched(written.into_values(), from)
             };
             return Ok(State::new(tables, sections));
         }
@@ -703,12 +710,14 @@ impl Store {
                 .logged_commits(stream.position, last, out.most as u64)?
         };
         let Some(commits) = commits else {
-            stream.part = Part::Tables(Box::new(Tables::new(false)));
+            stream.part = Part::Tables(Box::new(Tables::new(stream.position, false)));
             return Ok(());
         };
         for commit in commits {
             stream.commit(commit, out);
         }
+        let given = stream.position;
+        stream.pending.touched.retain(|&tid, _| tid > given);
         if stream.pending.consumers {
             stream.pending.consumers = false;
             let rows = state::consumers(&**self.backend, stream.position)?;

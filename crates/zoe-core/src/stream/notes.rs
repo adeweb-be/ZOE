@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
 
-/// The most notes of the state that the store keeps for its streams.
-const STATE_NOTES: usize = 1 << 10;
+/// The most notes of the state that the store keeps for its streams. A
+/// stream that loses one gives the whole state again, so the bound leaves
+/// room for some seconds of small commits.
+const STATE_NOTES: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
 
 /// The most notes of derived rows that the store keeps for its streams.
 const DERIVED_NOTES: usize = 1 << 14;

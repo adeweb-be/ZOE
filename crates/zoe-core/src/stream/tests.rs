@@ -291,6 +291,63 @@ fn a_direct_batch_gives_the_namespaces_that_it_wrote_again() {
     check(&store, &model);
 }
 
+/// The commits that a stream gives from the tables come in more than one
+/// step and in more than one round. The state after them holds what each of
+/// them wrote.
+#[test]
+fn the_state_after_many_rounds_holds_what_each_commit_wrote() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    commit_with_row(&store, Oid(1), b"first", "other", b"o");
+    drain(&store, &mut stream, &mut model);
+    for n in 0..60u8 {
+        commit(&store, |txn| {
+            txn.store(Oid(10 + u64::from(n)), Tid::ZERO, &[n; 1000])
+                .unwrap();
+            txn.kv_set(Flavour::Durable, &format!("n{}", n % 12), &[n], b"v", None)
+                .unwrap();
+            txn.outbox_put("mail", &[n]).unwrap();
+        });
+        if n % 20 == 0 {
+            store.fold().unwrap();
+        }
+    }
+    store.fold().unwrap();
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(model.messages.len(), 60);
+    check(&store, &model);
+}
+
+#[test]
+fn a_commit_of_many_namespaces_gives_no_state_again_in_the_live_part() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    commit_with_row(&store, Oid(1), b"first", "other", b"o");
+    drain(&store, &mut stream, &mut model);
+    let wide = |value: &[u8]| {
+        commit(&store, |txn| {
+            for n in 0..40u8 {
+                txn.kv_set(Flavour::Durable, &format!("n{n}"), b"k", value, None)
+                    .unwrap();
+            }
+        })
+    };
+    wide(b"1");
+    let parts = drain(&store, &mut stream, &mut model);
+    assert!(
+        parts.iter().all(|part| matches!(part, Streamed::Commit(_))),
+        "{parts:?}"
+    );
+    check(&store, &model);
+    // From the tables, the whole state follows such a commit.
+    wide(b"2");
+    store.fold().unwrap();
+    drain(&store, &mut stream, &mut model);
+    check(&store, &model);
+}
+
 #[test]
 fn a_stream_slower_than_the_fold_goes_back_to_the_tables() {
     let store = store();
