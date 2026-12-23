@@ -416,12 +416,15 @@ impl Role {
     }
 
     /// Take a step that failed for `reason`. The first one ends the server,
-    /// and a later one starts again after a pause.
+    /// and a later one starts again after a pause. The stores are closed.
     async fn failed(&mut self, reason: String) -> Next {
         if self.decided.borrow().is_none() {
             self.decides(Err(reason));
             return Next::End(Vec::new());
         }
+        // A person can promote the peer during the pause. A store that no
+        // read opens has no state, and the peer says what to do then.
+        let _ = self.read().await;
         self.shows(&Shown::Stopped(reason.clone()));
         self.says(&format!("the server serves no client: {reason}"));
         let mut stopping = self.stopping.clone();
@@ -451,6 +454,19 @@ impl Role {
         let count = self.settings.names.len();
         self.on_host(move |host| (0..count).map(|n| host.standing(n)).collect())
             .await
+    }
+
+    /// Read the closed stores, and tell their state to the port. The server
+    /// waits from now on. The step before can have written a term, so the
+    /// port gives no state until the end of the read.
+    async fn read(&self) -> Result<Vec<Option<Standing>>, String> {
+        self.port.forgets();
+        self.port.does(Doing::Waits);
+        let own = self.standings().await?;
+        for (n, standing) in own.iter().enumerate() {
+            self.port.closed(n, standing.clone());
+        }
+        Ok(own)
     }
 
     /// Ask the peer for the state of each of its stores, as the server with
@@ -524,16 +540,12 @@ impl Role {
         if self.stopping.is_set() {
             return Next::End(Vec::new());
         }
-        self.port.does(Doing::Waits);
-        let own = match self.standings().await {
+        let own = match self.read().await {
             Ok(own) => own,
             Err(reason) => return self.failed(reason).await,
         };
         if let Err(reason) = self.fits(&own) {
             return self.failed(reason).await;
-        }
-        for (n, standing) in own.iter().enumerate() {
-            self.port.closed(n, standing.clone());
         }
         if let Some(election) = election {
             return self.ask_the_lease(own, election).await;
@@ -906,6 +918,15 @@ impl Role {
         seat: Option<&Arc<Seat>>,
     ) -> Result<(), Refused> {
         let peer = &self.settings.peer;
+        if answer.role == OPENS {
+            let text = format!(
+                "the peer {peer} answers, and gives no state of its store of the storage {name}: \
+                 it opens or closes the store, or it cannot open it. Run the command again. When \
+                 the answer stays the same, stop that server, then run the command with \
+                 --leader-is-stopped"
+            );
+            return refused("leader_answers", text);
+        }
         if answer.changes() {
             let text =
                 format!("the peer {peer} answers, and changes its role now: run the command again");
@@ -941,7 +962,8 @@ impl Role {
                 format!(
                     "the server {peer} does not lead, and its store of the storage {name} is \
                      later: it ends at {} in the term {}, and the store of this server at {} in \
-                     the term {}. Promote that server",
+                     the term {}. Promote that server. When it cannot lead, stop it, then run \
+                     the command with --leader-is-stopped: its later commits do not come over",
                     answer.last.repr(),
                     answer.held.term,
                     last.repr(),
@@ -1378,7 +1400,7 @@ mod tests {
 
     use std::path::Path;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     use tokio::task::JoinHandle;
     use zoe_client::runtime::Stream;
@@ -1401,7 +1423,17 @@ mod tests {
     const REAL: Duration = Duration::from_millis(10);
 
     /// A server with one store in memory, and with no client.
-    struct Memory(MemVfs);
+    struct Memory {
+        vfs: MemVfs,
+        /// The number of opens that failed. With it, no open works.
+        fails: Option<Arc<AtomicUsize>>,
+    }
+
+    impl From<MemVfs> for Memory {
+        fn from(vfs: MemVfs) -> Self {
+            Self { vfs, fails: None }
+        }
+    }
 
     impl Memory {
         fn options() -> Options {
@@ -1415,7 +1447,7 @@ mod tests {
 
     impl Stores for Memory {
         fn standing(&self, _: usize) -> Result<Option<Standing>, String> {
-            let standing = Store::standing_in(self.0.clone(), &Self::options());
+            let standing = Store::standing_in(self.vfs.clone(), &Self::options());
             standing.map(Some).map_err(|error| error.to_string())
         }
 
@@ -1424,7 +1456,11 @@ mod tests {
         }
 
         fn open(&self, _: usize, _: Opens) -> Result<Opened, String> {
-            let store = Store::open_full(self.0.clone(), SystemClock, Self::options());
+            if let Some(fails) = &self.fails {
+                fails.fetch_add(1, SeqCst);
+                return Err("the store does not open".to_owned());
+            }
+            let store = Store::open_full(self.vfs.clone(), SystemClock, Self::options());
             let store = Arc::new(store.map_err(|error| error.to_string())?);
             let storage = NamedStorage::new("1", Path::new("store"), store, Queues::DEFAULT);
             Ok(Opened::new(storage, None))
@@ -1492,7 +1528,7 @@ mod tests {
     /// `vfs`.
     fn played(vfs: MemVfs, doing: Doing) -> Arc<Port> {
         let port = port();
-        port.closed(0, Memory(vfs).standing(0).unwrap());
+        port.closed(0, Memory::from(vfs).standing(0).unwrap());
         port.does(doing);
         port
     }
@@ -1510,11 +1546,11 @@ mod tests {
     }
 
     impl Server {
-        /// Start the server with the store in `vfs`. `before` runs before
+        /// Start the server with the store of `host`. `before` runs before
         /// each connection to `peer`, with what the port of the server says.
         fn start(
             clock: &Clock,
-            vfs: MemVfs,
+            host: impl Into<Memory>,
             port: Arc<Port>,
             peer: Arc<Port>,
             before: impl Fn(&str) + Send + Sync + 'static,
@@ -1553,7 +1589,7 @@ mod tests {
             let (role, promotions) = Role::new(
                 settings,
                 Arc::new(dial),
-                Arc::new(Memory(vfs)),
+                Arc::new(host.into()),
                 Arc::clone(&port),
                 Arc::new(clock.clone()),
                 stopping,
@@ -1703,6 +1739,43 @@ mod tests {
             // One person alone gets the lead.
             assert_eq!(first.promote().await.unwrap().term, 2);
         }
+        second.stop().await;
+        first.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_store_does_not_open_stops_no_promotion() {
+        let (leader, standby) = pair();
+        let (clock, ports) = (Clock::new(), [port(), port()]);
+        let [one, two] = &ports;
+        let fails = Arc::new(AtomicUsize::new(0));
+        let broken = Memory {
+            vfs: leader,
+            fails: Some(Arc::clone(&fails)),
+        };
+        // The peer gives no state before it starts, so the server waits.
+        let mut first = Server::start(&clock, broken, Arc::clone(one), Arc::clone(two), |_| {});
+        assert_eq!(first.decided().await, Decided::Waits);
+        let mut second = Server::start(&clock, standby, Arc::clone(two), Arc::clone(one), |_| {});
+        assert_eq!(second.decided().await, Decided::Follows);
+        let failed = async {
+            while fails.load(SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        clock.pass(REAL, failed).await;
+        let mut tries = 1;
+        let promoted = loop {
+            match second.promote().await {
+                Ok(promoted) => break promoted,
+                // The server asks and tries to lead for a moment.
+                Err(refused) => assert_eq!(refused.code, "leader_answers"),
+            }
+            assert!(tries < 5, "the server stops each promotion of its peer");
+            tries += 1;
+            clock.pass(REAL, clock.sleep(ASK / 4)).await;
+        };
+        assert_eq!(promoted.term, 2);
         second.stop().await;
         first.stop().await;
     }
