@@ -1,6 +1,6 @@
 # 0075. Replication: a standby that confirms each commit, terms, promotion, the copy of a running store, and ZOE format 7
 
-Status: proposed. Card ZOE-603. It replaces the section "Tier 2 mechanics" of the specification. It adds a format name, a protocol between two servers, and options and admin calls of `zoe serve`. It amends ADR 0056 (what the fold takes), ADR 0030 (a dump of a running store) and ADR 0023 (the identity of a blob directory). The section "Open points" lists what the acceptance decides.
+Status: accepted. The acceptance took the recommendation of each open point. Card ZOE-603. It replaces the section "Tier 2 mechanics" of the specification. It adds a format name, a protocol between two servers, and options and admin calls of `zoe serve`. It amends ADR 0056 (what the fold takes), ADR 0030 (a dump of a running store) and ADR 0023 (the identity of a blob directory). The section "Open points" lists what the acceptance decided.
 
 ## Context
 
@@ -182,7 +182,7 @@ In-process mode has no standby: one process holds the store and its clients.
 
 ## Open points
 
-| Point | Options | Recommendation |
+| Point | Options | Decided |
 | --- | --- | --- |
 | 1. A leader on a host restarts and its peer does not answer | (a) wait for the peer or an operator; (b) lead again when it led before | (a): with (b), a leader that was replaced while it was down brings back an old state without a word |
 | 2. A shared blob directory | (a) refused with a peer; (b) allowed on storage that both servers mount | (a) in this phase: with (b) the directory is a single point of failure, and the cut and the copy need rules of their own |
