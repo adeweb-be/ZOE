@@ -577,6 +577,68 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_after_the_limit_waits_for_a_higher_limit() {
+        let hub = Invalidations::new(Tid(1));
+        let (mut writer, mut other) = (Client::new(&hub, 10), Client::new(&hub, 10));
+        let mut watch = hub.watch();
+        // A limit before the last published tid counts as that tid.
+        assert_eq!(hub.hold(Tid::ZERO), Tid(1));
+        hub.publish(writer.commit(1, 2));
+        hub.publish(other.commit(2, 3));
+        hub.publish(writer.commit(3, 4));
+        assert!(writer.take().is_empty() && other.take().is_empty());
+        assert_eq!(hub.published(), Tid(1));
+        assert!(!watch.has_changed().unwrap());
+
+        hub.allow(Tid(3));
+        assert_eq!(hub.published(), Tid(3));
+        assert_eq!(*watch.borrow_and_update(), Tid(3));
+        assert_eq!(writer.take(), text(&["info 2", "reply 2", "inv 3"]));
+        assert_eq!(other.take(), text(&["inv 2", "info 3", "reply 3"]));
+
+        // A lower limit changes nothing.
+        hub.allow(Tid(2));
+        assert_eq!(hub.published(), Tid(3));
+        // A commit up to the limit goes out at once.
+        hub.allow(Tid(5));
+        assert_eq!(hub.published(), Tid(4));
+        hub.publish(writer.commit(4, 5));
+        assert_eq!(hub.published(), Tid(5));
+        assert_eq!(*watch.borrow_and_update(), Tid(5));
+    }
+
+    #[test]
+    fn a_hub_goes_on_without_a_limit_and_takes_one_again() {
+        let hub = Invalidations::new(Tid(1));
+        let writer = Client::new(&hub, 10);
+        hub.hold(Tid(1));
+        hub.publish(writer.commit(1, 2));
+        hub.allow(Tid::MAX);
+        hub.publish(writer.commit(2, 3));
+        assert_eq!(hub.published(), Tid(3));
+
+        // The commit 4 is in the store, and did not reach the hub yet.
+        assert_eq!(hub.hold(Tid(4)), Tid(4));
+        hub.publish(writer.commit(3, 4));
+        hub.publish(writer.commit(4, 5));
+        assert_eq!(hub.published(), Tid(4));
+    }
+
+    #[test]
+    fn the_start_publishes_the_commits_that_the_open_found() {
+        let hub = Invalidations::new(Tid(2));
+        hub.hold(Tid::ZERO);
+        hub.start_at(Tid(4));
+        assert_eq!(*hub.watch().borrow(), Tid(4));
+        let mut client = Client::new(&hub, 10);
+        assert_eq!(hub.published(), Tid(4));
+        hub.publish(client.commit(4, 5));
+        assert!(client.take().is_empty());
+        hub.allow(Tid(5));
+        assert_eq!(client.take(), text(&["info 5", "reply 5"]));
+    }
+
+    #[test]
     fn the_deepest_queue_is_the_longest_hub_queue_of_one_connection() {
         let hub = Invalidations::new(Tid(0));
         assert_eq!(hub.deepest_queue(), 0);

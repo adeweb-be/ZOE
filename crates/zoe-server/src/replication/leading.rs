@@ -788,3 +788,433 @@ impl Leading {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use zoe_core::testing::{commit, new_oid};
+    use zoe_core::vfs::{CrashImage, MemVfs};
+    use zoe_core::{Options, SystemClock, WriteLog};
+
+    use super::*;
+    use crate::protocol::Queues;
+    use crate::protocol::invalidation::{Commit, Others};
+    use crate::protocol::sending::Sending;
+    use crate::protocol::testing::Clock;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn open(vfs: &MemVfs) -> Arc<Store> {
+        // No fold starts by itself.
+        let write_log = WriteLog {
+            fold_bytes: 1 << 40,
+            fold_age: Duration::from_secs(3600),
+            backlog_bytes: 1 << 41,
+            ..WriteLog::default()
+        };
+        let options = Options {
+            await_standby: true,
+            write_log,
+            ..Options::default()
+        };
+        Arc::new(Store::open_full(vfs.clone(), SystemClock, options).unwrap())
+    }
+
+    /// A storage of the leader.
+    struct Side {
+        store: Arc<Store>,
+        confirmations: Arc<Confirmations>,
+    }
+
+    impl Side {
+        /// Commit an object, and give the commit to the hub as a session
+        /// does. Return its tid.
+        fn commit(&self) -> Tid {
+            let previous = self.store.last_committed();
+            let tid = commit(&self.store, new_oid(&self.store), Tid::ZERO, b"data");
+            self.confirmations.hub.publish(Commit {
+                previous,
+                tid,
+                origin: None,
+                sending: Sending::new(1, 1).0,
+                own: Vec::new(),
+                others: Others::Send(Vec::new()),
+            });
+            tid
+        }
+
+        fn published(&self) -> Tid {
+            self.confirmations.hub.published()
+        }
+    }
+
+    /// Return the leader of `stores` and its storages.
+    fn lead(stores: &[Arc<Store>], clock: &Clock) -> (Arc<Leading>, Vec<Side>) {
+        let changed = Arc::new(Notify::new());
+        let runtime: Arc<dyn Runtime> = Arc::new(clock.clone());
+        let named = stores.iter().enumerate().map(|(n, store)| {
+            let store = Arc::clone(store);
+            let named =
+                NamedStorage::new(&n.to_string(), Path::new("store"), store, Queues::DEFAULT);
+            Arc::new(named.leads(Arc::clone(&runtime), Arc::clone(&changed)))
+        });
+        let named: Vec<_> = named.collect();
+        let leading = Leading::new(&named, TIMEOUT, runtime, changed).unwrap();
+        let sides = stores.iter().zip(&leading.storages);
+        let sides = sides.map(|(store, confirmations)| Side {
+            store: Arc::clone(store),
+            confirmations: Arc::clone(confirmations),
+        });
+        let sides = sides.collect();
+        (leading, sides)
+    }
+
+    /// The connection of a standby that the test plays.
+    struct Wire {
+        standby: Standby,
+        number: u64,
+    }
+
+    impl Wire {
+        fn join(side: &Side, last: Tid) -> Self {
+            Self {
+                standby: side.confirmations.join(last),
+                number: 0,
+            }
+        }
+
+        /// Connect, and confirm the whole state of `side`.
+        fn whole(side: &Side, last: Tid) -> Self {
+            let mut wire = Self::join(side, last);
+            wire.state(side.store.last_transaction());
+            wire.confirm();
+            wire
+        }
+
+        fn write(&mut self, what: What) {
+            self.number += 1;
+            self.standby.writes(self.number, Some(what));
+            self.standby.wrote(self.number);
+        }
+
+        fn state(&mut self, tid: Tid) {
+            self.write(What::State(tid));
+            self.standby.gave(tid);
+        }
+
+        fn commit(&mut self, tid: Tid) {
+            self.write(What::Commit(tid));
+            self.standby.gave(tid);
+        }
+
+        /// Confirm each message.
+        fn confirm(&self) {
+            assert!(self.standby.confirm(self.number));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leader_goes_alone_after_the_timeout_and_waits_for_its_standby_again() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        leading.step().await.unwrap();
+        assert!(!*leading.opened().borrow(), "no standby is in sync yet");
+        let mut wire = Wire::join(side, Tid::ZERO);
+        wire.state(Tid::ZERO);
+        leading.step().await.unwrap();
+        assert!(!*leading.opened().borrow(), "the state waits");
+        wire.confirm();
+        leading.step().await.unwrap();
+        assert!(*leading.opened().borrow());
+
+        // Each commit waits for its confirmation.
+        let first = side.commit();
+        wire.commit(first);
+        clock.advance(TIMEOUT - LOOK);
+        leading.step().await.unwrap();
+        assert_eq!((side.published(), leading.solo()), (Tid::ZERO, Solo::No));
+        wire.confirm();
+        assert_eq!(side.published(), first);
+        assert_eq!(side.store.last_transaction(), first);
+
+        // The standby stops: the row comes before the commit goes out.
+        let second = side.commit();
+        wire.commit(second);
+        clock.advance(TIMEOUT);
+        assert!(leading.late().is_some());
+        leading.write_solo().await.unwrap();
+        assert_eq!(side.store.solo(), Some(first));
+        assert_eq!((side.published(), leading.solo()), (first, Solo::Row));
+        leading.step().await.unwrap();
+        assert_eq!((side.published(), leading.solo()), (second, Solo::Alone));
+        let third = side.commit();
+        assert_eq!(side.published(), third);
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::Alone);
+
+        // The standby is back: the commits wait again before the row goes.
+        wire.commit(third);
+        wire.confirm();
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::Row);
+        assert_eq!(side.store.solo(), Some(first));
+        let fourth = side.commit();
+        assert_eq!(side.published(), third);
+        assert!(leading.in_sync());
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::No);
+        assert_eq!(side.store.solo(), None);
+        wire.commit(fourth);
+        wire.confirm();
+        assert_eq!(side.published(), fourth);
+    }
+
+    #[tokio::test]
+    async fn no_commit_goes_out_alone_without_the_row() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let _wire = Wire::whole(side, Tid::ZERO);
+        let tid = side.commit();
+        leading.go_alone().await.unwrap();
+        assert_eq!(side.published(), Tid::ZERO);
+        leading.write_solo().await.unwrap();
+        leading.go_alone().await.unwrap();
+        assert_eq!(side.published(), tid);
+    }
+
+    #[tokio::test]
+    async fn a_storage_without_its_standby_puts_each_storage_alone() {
+        let clock = Clock::new();
+        let stores = [open(&MemVfs::new()), open(&MemVfs::new())];
+        let (leading, sides) = lead(&stores, &clock);
+        let mut wire = Wire::whole(&sides[0], Tid::ZERO);
+        let tid = sides[0].commit();
+        wire.commit(tid);
+        wire.confirm();
+        leading.step().await.unwrap();
+        assert!(!leading.in_sync() && !*leading.opened().borrow());
+        clock.advance(TIMEOUT);
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::Alone);
+        assert!(*leading.opened().borrow());
+        assert_eq!(stores[0].solo(), Some(tid));
+        assert_eq!(stores[1].solo(), Some(Tid::ZERO));
+
+        // One standby in sync is not enough for the way back.
+        let _wire = Wire::whole(&sides[0], tid);
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::Alone);
+        let _other = Wire::whole(&sides[1], Tid::ZERO);
+        leading.step().await.unwrap();
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::No);
+        assert_eq!((stores[0].solo(), stores[1].solo()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_store_with_the_row_solo_puts_the_server_alone_at_once() {
+        let vfs = MemVfs::new();
+        let store = open(&vfs);
+        store.set_solo(Some(Tid::ZERO)).unwrap();
+        drop(store);
+        let clock = Clock::new();
+        let stores = [open(&MemVfs::new()), open(&vfs)];
+        let (leading, sides) = lead(&stores, &clock);
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::Alone);
+        assert!(*leading.opened().borrow());
+        assert_eq!(stores[0].solo(), Some(Tid::ZERO));
+        for side in &sides {
+            assert_eq!(side.commit(), side.published());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_comes_back_in_time_changes_nothing() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let mut old = Wire::whole(side, Tid::ZERO);
+        leading.step().await.unwrap();
+        // The standby got the commit, and the connection ends before the
+        // confirmation. The next hello confirms the commit.
+        let first = side.commit();
+        old.commit(first);
+        clock.advance(TIMEOUT - LOOK);
+        let mut wire = Wire::join(side, first);
+        assert_eq!(side.published(), first);
+        assert!(!leading.in_sync(), "the standby has no whole state yet");
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::No);
+        wire.state(first);
+        wire.confirm();
+        assert!(leading.in_sync());
+
+        // The end of the old connection does not count any more.
+        let second = side.commit();
+        old.commit(second);
+        old.confirm();
+        drop(old);
+        assert_eq!(side.published(), first);
+        assert!(leading.in_sync());
+        clock.advance(LOOK * 2);
+        leading.step().await.unwrap();
+        assert_eq!((leading.solo(), side.store.solo()), (Solo::No, None));
+        wire.commit(second);
+        wire.confirm();
+        assert_eq!(side.published(), second);
+        // The end of the connection of the standby does.
+        drop(wire);
+        assert!(!leading.in_sync());
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_goes_back_to_the_tables_confirms_with_its_next_state() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let mut wire = Wire::whole(side, Tid::ZERO);
+        let first = side.commit();
+        wire.commit(first);
+        wire.standby.went_back();
+        assert!(leading.in_sync(), "the commit waits before that");
+        wire.confirm();
+        assert_eq!(side.published(), first);
+        assert!(!leading.in_sync());
+        // A transaction of the catch-up has a part of its writes only.
+        let second = side.commit();
+        wire.commit(second);
+        wire.confirm();
+        assert_eq!(side.published(), first);
+        wire.state(second);
+        wire.confirm();
+        assert_eq!(side.published(), second);
+        assert!(leading.in_sync());
+        // A message that the connection did not write has no confirmation.
+        assert!(!wire.standby.confirm(wire.number + 1));
+    }
+
+    #[tokio::test]
+    async fn a_value_of_a_sequence_waits_for_its_block() {
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let (sending, mut replies, _closing) = Sending::new(10, 10);
+        let reply = |name: &str, end: u64| {
+            let room = sending.blocking_room();
+            let frame = format!("{name} {end}").into_bytes();
+            assert!(side.confirmations.reply(name, end, room, frame));
+        };
+        let mut next = || replies.try_recv().map(|frame| frame.to_vec());
+        let mut wire = Wire::whole(side, Tid::ZERO);
+        let block = |name: &str, end: u64| What::Sequence {
+            name: name.to_owned(),
+            end,
+        };
+        reply("ids", 101);
+        wire.write(block("other", 101));
+        wire.confirm();
+        assert_eq!(next(), None);
+        wire.write(block("ids", 101));
+        assert_eq!(next(), None);
+        wire.confirm();
+        assert_eq!(next().as_deref(), Some(&b"ids 101"[..]));
+        reply("ids", 101);
+        assert_eq!(next().as_deref(), Some(&b"ids 101"[..]));
+
+        // A value that waits puts the server alone, as a commit does.
+        reply("ids", 201);
+        leading.step().await.unwrap();
+        clock.advance(TIMEOUT);
+        leading.step().await.unwrap();
+        assert_eq!(leading.solo(), Solo::Alone);
+        assert_eq!(next().as_deref(), Some(&b"ids 201"[..]));
+        reply("ids", 301);
+        assert_eq!(next().as_deref(), Some(&b"ids 301"[..]));
+
+        // The standby must hold the values of the time alone too.
+        leading.wait_for_standby().await.unwrap();
+        wire.write(block("ids", 201));
+        wire.confirm();
+        assert!(!leading.in_sync());
+        wire.write(block("ids", 301));
+        wire.confirm();
+        assert!(leading.in_sync());
+    }
+
+    /// The last of the points `what 0`, `what 1` and so on that the crash
+    /// came after.
+    fn highest(image: &CrashImage, what: &str, points: usize) -> Option<usize> {
+        let mut points = (0..points).rev();
+        points.find(|n| image.is_after(&format!("{what} {n}")))
+    }
+
+    #[tokio::test]
+    async fn a_crash_at_each_step_leaves_the_row_when_a_client_saw_more_than_the_standby() {
+        let first = MemVfs::new();
+        drop(open(&first));
+        let vfs = first.durable_copy();
+        let clock = Clock::new();
+        let (leading, sides) = lead(&[open(&vfs)], &clock);
+        let side = &sides[0];
+        let mut wire = Wire::whole(side, Tid::ZERO);
+        leading.step().await.unwrap();
+        let mut tids = Vec::new();
+        // The points say what a client saw and what the standby holds.
+        let mut commit = || {
+            tids.push(side.commit());
+            tids[tids.len() - 1]
+        };
+        let saw = |n: usize| vfs.mark(&format!("a client saw {n}"));
+        let holds = |n: usize| vfs.mark(&format!("the standby holds {n}"));
+
+        wire.commit(commit());
+        holds(0);
+        wire.confirm();
+        saw(0);
+        wire.commit(commit());
+        clock.advance(TIMEOUT);
+        leading.write_solo().await.unwrap();
+        leading.go_alone().await.unwrap();
+        saw(1);
+        wire.commit(commit());
+        saw(2);
+        side.store.fold().unwrap();
+        holds(2);
+        wire.confirm();
+        leading.wait_for_standby().await.unwrap();
+        wire.commit(commit());
+        assert!(leading.in_sync());
+        leading.remove_solo().await.unwrap();
+        side.store.fold().unwrap();
+        holds(3);
+        wire.confirm();
+        saw(3);
+        assert_eq!(side.published(), tids[3]);
+        let images = vfs.crash_images();
+        drop((wire, leading, sides));
+
+        let mut alone = 0;
+        for image in &images {
+            let store = open(&image.vfs());
+            let saw = highest(image, "a client saw", tids.len());
+            let held = highest(image, "the standby holds", tids.len());
+            if let Some(saw) = saw {
+                assert!(store.last_committed() >= tids[saw], "{image:?}");
+            }
+            if saw > held {
+                assert_eq!(store.solo(), Some(tids[0]), "{image:?}");
+                alone += 1;
+            }
+            // Without the row, no reader sees more than the standby holds.
+            if store.solo().is_none() {
+                let held = held.map_or(Tid::ZERO, |n| tids[n]);
+                assert!(store.last_transaction() <= held, "{image:?}");
+            }
+        }
+        assert!(alone > 0, "no image is from the time alone");
+    }
+}
