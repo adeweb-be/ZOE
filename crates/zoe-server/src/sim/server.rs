@@ -79,7 +79,11 @@ impl SimRuntime {
     }
 
     fn sleep_for(&self, duration: Duration) -> BoxFuture<()> {
-        Box::pin(world::sleep(&self.shared, duration))
+        let process = match self.owner {
+            Owner::Server(generation) => Some(generation),
+            Owner::Client(_) => None,
+        };
+        Box::pin(world::sleep_of(&self.shared, process, duration))
     }
 }
 
@@ -106,7 +110,11 @@ impl Runtime for SimRuntime {
     }
 
     fn now(&self) -> Duration {
-        self.shared.now()
+        let state = self.shared.lock();
+        match self.owner {
+            Owner::Server(generation) => state.clock_of(generation),
+            Owner::Client(_) => state.now,
+        }
     }
 }
 
@@ -276,8 +284,8 @@ pub(crate) fn accept_admin(
 
 /// Return the task that serves the connection `conn` to the replication
 /// port of the server of `generation`, as the replication port of `zoe
-/// serve` starts it at the time `now`. The reader has a name and the end
-/// `stream` of the connection. `port` gives the answer in each role.
+/// serve` starts it at the time `now` of its clock. The reader has a name and
+/// the end `stream` of the connection. `port` gives the answer in each role.
 pub(crate) fn accept_link(
     shared: &Arc<Shared>,
     conn: u64,

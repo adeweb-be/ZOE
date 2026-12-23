@@ -102,6 +102,9 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The servers of a pair run `replication::Role`. `sim/pair/node.rs` is its `Host`, and does the steps of `serve/pair.rs` and `serve/clients.rs`. When one of these changes, change the other.
 - A new event of a pair is a `Step` of `sim/pair/plan.rs`, and a new rule a check of `sim/pair/oracle.rs`. A rule on the leaders is in `opens` of `sim/pair/mod.rs`, which runs when a server opens its ZEO port.
 - The person of a pair says that a leader is stopped only when it is down. A wrong word can give two leaders in one term, so no seed has one.
+- `Pair::elected` runs the pair with an election. `sim/pair/lease.rs` is its API server and its `LeaseStore`. No person helps in such a run: a server that stops with a word fails it. No seed takes the disk of a leader that ran alone.
+- A pause (`Step::Pause`) holds back the tasks and the threads of one process, and its timers and its connections go on. Take the time of a server from its `Runtime` or its `NodeClock`, never from `Shared::now`: its clock can stand still in a pause.
+- A new event, timer or draw of an elected run must not change a run of `Pair::new`: each seed keeps its trace there.
 
 ### Logs and traces
 

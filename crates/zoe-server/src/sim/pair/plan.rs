@@ -2,11 +2,12 @@
 //! the steps of each round.
 //!
 //! The first round has the faults of a pair that keeps its leader (`add`),
-//! and the second one changes the leader (`change`). A step names a server
-//! by its role at the moment at which the step runs (`Who`).
+//! and the second one changes the leader (`change`). The one round of a run
+//! with an election has the faults of `elect`. A step names a server by its
+//! role at the moment at which the step runs (`Who`).
 //!
 //! A new kind of step is a variant of `Step`. `Driver::perform` runs it, and
-//! `round` puts it into the rounds.
+//! `round` or `elected` puts it into the rounds.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -22,6 +23,10 @@ const KINDS: u64 = 12;
 /// The kinds of steps that `change` knows. The second round of the seed `n`
 /// has the kind `n % CHANGES`.
 const CHANGES: u64 = 9;
+
+/// The kinds of steps that `elect` knows. The run of the seed `n` has the kind
+/// `n % ELECTIONS`.
+const ELECTIONS: u64 = 14;
 
 /// The settings of the two stores of a run. Both servers have the same
 /// ones, as ADR 0075 asks.
@@ -105,6 +110,10 @@ pub(super) enum Stage {
     Waits,
     /// It stopped with a word: its store cannot follow the peer.
     Stopped,
+    /// The Lease names it as the leader, and it does not lead yet.
+    Takes,
+    /// It leads, and closed the ports of its clients.
+    Closed,
     /// It copies a store for the first time.
     Copies,
     /// It is not whole, in a catch-up that is too long for one write.
@@ -184,6 +193,34 @@ pub(super) enum Step {
     /// Give the command of a person `commands` times at the same moment, to
     /// the server or, without `who`, to both servers.
     Promote { who: Option<Who>, commands: usize },
+    /// Hold the server back for `length` at the next `at`: no task and no
+    /// thread of it runs, and its connections stay open. With `stands`, its
+    /// monotonic clock stands still meanwhile, else it jumps at the end.
+    Pause {
+        who: Who,
+        at: Moment,
+        length: Duration,
+        stands: bool,
+    },
+    /// Take the API server of the Lease away from the server or, without
+    /// `who`, from both servers.
+    NoLease { who: Option<Who>, length: Duration },
+    /// Let each request for the Lease take up to `way` to the API server, and
+    /// its answer up to `way` back, for `length`.
+    SlowLease { way: Duration, length: Duration },
+    /// Delete the Lease.
+    DeleteLease,
+}
+
+impl Step {
+    /// Tell if the step touches only the Lease and the wall clocks. Then a
+    /// pair in sync keeps its leader.
+    pub(super) fn is_lone(&self) -> bool {
+        matches!(
+            self,
+            Self::NoLease { .. } | Self::SlowLease { .. } | Self::DeleteLease | Self::Clock { .. }
+        )
+    }
 }
 
 /// A step that starts once the clients saw `after` commits of the round
@@ -220,6 +257,26 @@ pub(super) fn round(seed: u64, round: usize, commits: usize, rng: &mut Rng) -> V
         }
     }
     // The sort keeps the order of the steps of one kind.
+    steps.sort_by_key(|planned: &Planned| planned.after);
+    steps.into()
+}
+
+/// Return the steps of the round of `seed` with an election, in their order.
+/// The clients commit about `commits` transactions in it.
+pub(super) fn elected(seed: u64, commits: usize, rng: &mut Rng) -> VecDeque<Planned> {
+    let mut steps = Vec::new();
+    elect(seed % ELECTIONS, commits, rng, &mut steps);
+    // A round in which only the Lease fails stays so.
+    if !steps.iter().all(|planned| planned.step.is_lone()) {
+        if rng.chance(0.4) {
+            let kind = rng.below(ELECTIONS);
+            elect(kind, commits, rng, &mut steps);
+        }
+        if rng.chance(0.4) {
+            let kind = rng.below(KINDS);
+            add(kind, commits, rng, &mut steps);
+        }
+    }
     steps.sort_by_key(|planned: &Planned| planned.after);
     steps.into()
 }
@@ -462,9 +519,207 @@ fn change(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
     }
 }
 
+/// Return a pause of `who`, within `most` steps after it comes to `stage`.
+fn pause(rng: &mut Rng, who: Who, stage: Stage, most: u64, length: Duration) -> Step {
+    Step::Pause {
+        who,
+        at: Moment {
+            stage: Some(stage),
+            steps: rng.below(most),
+        },
+        length,
+        stands: rng.chance(0.5),
+    }
+}
+
+/// Return a jump of the wall clock of `node`, by up to two hours.
+fn clock(rng: &mut Rng, node: usize) -> Step {
+    let off = rng.below(14_400_000) as i64 - 7_200_000;
+    Step::Clock { node, off }
+}
+
+/// Add to `steps` the steps of `kind` for a pair with an election. A Lease
+/// ends 5 seconds after its last renewal, and a server goes on without its
+/// standby after 5 seconds too.
+fn elect(kind: u64, commits: usize, rng: &mut Rng, steps: &mut Vec<Planned>) {
+    let half = commits as u64 / 2;
+    // The first leader acknowledges alone until the other server has its first
+    // copy. Some commits later, most seeds have a standby in sync.
+    let after = 4 + rng.below(half / 2) as usize;
+    let later = after + 4 + rng.below(half) as usize;
+    let mut plan = |after, step| steps.push(Planned { after, step });
+    let leader = Who::Leader;
+    let standby = Who::Standby;
+    let gone = |who, length| Step::NoLease { who, length };
+    let long = rng.between(ms(15_000), ms(60_000));
+    match kind {
+        // The leader fails for longer than its Lease, then the next one does.
+        0 => {
+            for after in [after, later] {
+                let down = rng.between(ms(8_000), ms(20_000));
+                plan(after, stop(rng, leader, Some(Stage::Leads), 100, down));
+            }
+        }
+        // The leader is back at about the end of its Lease.
+        1 => {
+            for after in [after, later] {
+                let down = rng.between(ms(500), ms(8_000));
+                plan(after, stop(rng, leader, Some(Stage::Leads), 100, down));
+            }
+        }
+        // The leader pauses for longer than its Lease, then the next one does.
+        2 => {
+            for after in [after, later] {
+                let length = rng.between(ms(8_000), ms(40_000));
+                plan(after, pause(rng, leader, Stage::Leads, 100, length));
+            }
+        }
+        // Each server pauses for about the time of a Lease.
+        3 => {
+            for (after, who) in [(after, leader), (after + 3, standby), (later, leader)] {
+                let length = rng.between(ms(3_000), ms(8_000));
+                let stage = if who == leader {
+                    Stage::Leads
+                } else {
+                    Stage::Live
+                };
+                plan(after, pause(rng, who, stage, 100, length));
+            }
+        }
+        // Only the API server fails, for both servers or for one of them, and
+        // the wall clocks jump.
+        4 => {
+            plan(after, gone(None, long));
+            plan(after + 2, clock(rng, 0));
+            plan(after + 4, clock(rng, 1));
+        }
+        5 => {
+            let who = if rng.chance(0.5) { leader } else { standby };
+            plan(after, gone(Some(who), long));
+            let way = rng.between(ms(500), ms(4_000));
+            plan(later, Step::SlowLease { way, length: long });
+        }
+        // The leader loses its standby and the API server, which the standby
+        // still has. So the standby takes the lead. The host of the old leader
+        // can start again before it reaches the others: a commit that no
+        // client saw is on its disk then.
+        6 | 7 => {
+            let after = after + 4;
+            plan(after, gone(Some(leader), long));
+            plan(after, cut(long, rng.chance(0.3), None));
+            if kind == 7 {
+                let down = rng.between(ms(500), ms(20_000));
+                plan(after, stop(rng, leader, Some(Stage::Closed), 400, down));
+            }
+        }
+        // Both servers lose each other and the API server.
+        8 => {
+            plan(after, gone(None, long));
+            plan(after, cut(long, rng.chance(0.3), None));
+        }
+        // The leader acknowledges alone, then it fails or pauses. It must come
+        // back itself: its standby lacks commits.
+        9 => {
+            let away = rng.between(ms(12_000), ms(25_000));
+            plan(after, stop(rng, standby, Some(Stage::Live), 20, away));
+            let length = rng.between(ms(1_000), ms(20_000));
+            let fails = if rng.chance(0.5) {
+                stop(rng, leader, Some(Stage::Leads), 100, length)
+            } else {
+                pause(rng, leader, Stage::Leads, 100, length)
+            };
+            plan(after + 6, fails);
+        }
+        // The writes of the Lease land late and out of their order, while the
+        // standby goes and comes back, and the leader fails.
+        10 => {
+            let way = rng.between(ms(1_000), ms(6_000));
+            plan(after, Step::SlowLease { way, length: long });
+            let away = rng.between(ms(5_000), ms(14_000));
+            plan(after, stop(rng, standby, Some(Stage::Live), 50, away));
+            let down = rng.between(ms(500), ms(12_000));
+            plan(later, stop(rng, leader, Some(Stage::Leads), 100, down));
+        }
+        // A person deletes the Lease, and the leader fails or pauses just
+        // after it.
+        11 => {
+            plan(after, Step::DeleteLease);
+            let length = rng.between(ms(500), ms(12_000));
+            let fails = if rng.chance(0.5) {
+                stop(rng, leader, Some(Stage::Leads), 100, length)
+            } else {
+                pause(rng, leader, Stage::Leads, 100, length)
+            };
+            plan(after, fails);
+            plan(later, Step::DeleteLease);
+        }
+        // The next leader fails or pauses between its write of the Lease and
+        // its first client.
+        12 => {
+            let down = rng.between(ms(8_000), ms(30_000));
+            plan(after, stop(rng, leader, Some(Stage::Leads), 100, down));
+            let length = rng.between(ms(500), ms(20_000));
+            let fails = if rng.chance(0.5) {
+                stop(rng, standby, Some(Stage::Takes), 25, length)
+            } else {
+                pause(rng, standby, Stage::Takes, 25, length)
+            };
+            plan(after, fails);
+        }
+        // The wall clocks jump while the leader fails or pauses.
+        _ => {
+            for later in [0, 2, 5, 8] {
+                let node = rng.below(2) as usize;
+                plan(after + later, clock(rng, node));
+            }
+            let length = rng.between(ms(4_000), ms(15_000));
+            let (first, next) = (after + 1, after + 6);
+            plan(first, stop(rng, leader, Some(Stage::Leads), 100, length));
+            plan(next, pause(rng, leader, Stage::Leads, 100, length));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_seeds_with_an_election_have_each_fault_and_no_person() {
+        let steps: Vec<_> = (0..ELECTIONS)
+            .flat_map(|seed| elected(seed, 36, &mut Rng::new(seed)))
+            .map(|planned| planned.step)
+            .collect();
+        let has = |of: &dyn Fn(&Step) -> bool| steps.iter().any(of);
+        assert!(has(&|step| matches!(step, Step::Pause { .. })));
+        assert!(has(&|step| matches!(step, Step::NoLease { who: None, .. })));
+        assert!(has(&|step| matches!(
+            step,
+            Step::NoLease { who: Some(_), .. }
+        )));
+        assert!(has(&|step| matches!(step, Step::SlowLease { .. })));
+        assert!(has(&|step| matches!(step, Step::DeleteLease)));
+        assert!(has(&|step| matches!(step, Step::Clock { .. })));
+        assert!(!has(&|step| matches!(
+            step,
+            Step::Promote { .. }
+                | Step::Stop {
+                    people: Some(_),
+                    ..
+                }
+        )));
+    }
+
+    #[test]
+    fn the_lease_fails_alone_in_some_seeds() {
+        for seed in 0..ELECTIONS {
+            let steps = elected(seed, 36, &mut Rng::new(seed));
+            let lone = steps.iter().all(|planned| planned.step.is_lone());
+            assert_eq!(lone, [4, 5].contains(&seed), "{seed}: {steps:?}");
+            // A step that waits for no commit comes before the first leader.
+            assert!(!lone || steps[0].after > 0, "{seed}: {steps:?}");
+        }
+    }
 
     #[test]
     fn the_first_round_of_the_seeds_has_each_kind() {

@@ -66,6 +66,17 @@ pub(crate) async fn load<T>(
     load: impl Future<Output = Result<(Vec<u8>, Tid), Error>>,
 ) -> Result<(Tid, Option<Vec<u8>>), Outcome<T>> {
     let known = shared.lock().known.get(&oid).copied().unwrap_or(0);
+    load_after(shared, client, oid, known, load).await
+}
+
+/// Load as `load` does. A serial older than `known` is a stale read.
+pub(crate) async fn load_after<T>(
+    shared: &Shared,
+    client: usize,
+    oid: u64,
+    known: u64,
+    load: impl Future<Output = Result<(Vec<u8>, Tid), Error>>,
+) -> Result<(Tid, Option<Vec<u8>>), Outcome<T>> {
     let (serial, data) = match load.await {
         Ok((data, serial)) => (serial, Some(data)),
         Err(Error::Server { class, .. }) if class.ends_with("POSKeyError") => (Tid::ZERO, None),

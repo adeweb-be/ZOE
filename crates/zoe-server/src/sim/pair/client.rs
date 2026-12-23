@@ -8,6 +8,10 @@
 //! - the last tid of a new connection is not before the newest acknowledged
 //!   commit;
 //! - a load gives no serial before one that a client got or committed.
+//!
+//! With an election, a leader that lost its lead can give an old state for a
+//! moment. So only what a client saw in its term or in one before it counts
+//! there (`oracle::Seen::floor`).
 
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
@@ -121,9 +125,9 @@ impl Actor {
             ..Options::default()
         };
         loop {
-            let (newest, times) = {
+            let (before, times) = {
                 let state = self.shared.lock();
-                (state.pair.seen.newest, state.pair.seen.times())
+                (state.pair.seen.newest.clone(), state.pair.seen.times())
             };
             let runtime = Arc::new(SimRuntime::client(&self.shared, self.id));
             let address = SocketAddr::new(ADDR.ip(), ADDR.port() + self.node as u16);
@@ -131,8 +135,12 @@ impl Actor {
                 Ok(client) => {
                     let last = client.last_transaction().0;
                     self.trace(&format!("registers at the tid {last:x}"));
-                    // A person can give up commits during the connect.
-                    let counts = self.shared.lock().pair.seen.times() == times;
+                    let by = self.leader();
+                    let (newest, counts) = {
+                        let seen = &self.shared.lock().pair.seen;
+                        // A person can give up commits during the connect.
+                        (seen.floor(&before, by), seen.times() == times)
+                    };
                     if counts && last < newest {
                         self.fault(format!(
                             "registers at {last:x}, before the acknowledged commit {newest:x}"
@@ -241,27 +249,22 @@ impl Writer {
                 .collect()
         });
         let by = state.pair.served[&self.actor.id];
-        if state.pair.seen.counts(by) {
-            for oid in oids {
-                let known = state.known.entry(oid).or_default();
-                *known = (*known).max(tid.0);
-            }
+        for oid in oids {
+            state.pair.seen.reads(oid, tid.0, by);
         }
-        state.pair.acknowledge(label, tid.0, by);
+        let now = state.now;
+        state.pair.acknowledge(label, tid.0, by, now);
     }
 
     /// Return the current serial of `oid`. No later load of a client may
     /// give an older one.
     async fn serial(&self, client: &Client, oid: u64) -> Result<Tid, Outcome> {
         let shared = &self.actor.shared;
-        let load = client.load(Oid(oid));
-        let (serial, _) = common::load(shared, self.actor.id, oid, load).await?;
         let by = self.actor.leader();
-        let mut state = shared.lock();
-        if state.pair.seen.counts(by) {
-            let known = state.known.entry(oid).or_default();
-            *known = (*known).max(serial.0);
-        }
+        let known = shared.lock().pair.seen.known(oid, by);
+        let load = client.load(Oid(oid));
+        let (serial, _) = common::load_after(shared, self.actor.id, oid, known, load).await?;
+        shared.lock().pair.seen.reads(oid, serial.0, by);
         Ok(serial)
     }
 

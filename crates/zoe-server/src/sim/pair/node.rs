@@ -10,6 +10,9 @@
 //! port is open while the server leads, from the moment at which its
 //! standby is in sync or it acknowledges alone.
 //!
+//! With an election, the server gets its way to the Lease (`lease`). A leader
+//! that closes its clients can then open the ZEO port again.
+//!
 //! The role owns the store, so nothing here keeps it: `World` has a weak
 //! reference. No stop signal comes to a process: the driver kills it.
 
@@ -28,7 +31,7 @@ use super::super::server::{Closer, Closing, SimRuntime};
 use super::super::world::{Owner, Shared, killed};
 use super::super::{SIM_POOL, STORE_PATH};
 use super::plan::Settings;
-use super::{Lead, NODES, Ports, name, opens};
+use super::{Lead, NODES, Ports, lease, name, opens};
 use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Stopping, Storages, sweep};
 use crate::replication::{Host, Opened, Opens, Port, Role, RoleSettings, Serving, Shown, Stores};
 use crate::serve::{DEFAULT_REPLICATION_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT};
@@ -72,7 +75,11 @@ impl Server {
         let runtime = Arc::new(self.runtime().catch_up(held, write));
         let (_, never) = Stopping::new();
         let host = Arc::new(self);
-        let (role, promotions) = Role::new(settings, dial, host, Arc::clone(&port), runtime, never);
+        let (mut role, promotions) =
+            Role::new(settings, dial, host, Arc::clone(&port), runtime, never);
+        if shared.lock().pair.lease.is_some() {
+            role.elects(lease::elects(&shared, node, generation));
+        }
         let decided = role.decided();
         let ended = Arc::clone(&shared);
         let task = async move {
@@ -93,6 +100,7 @@ impl Server {
         NodeClock {
             clock: SimClock(Arc::clone(&self.shared)),
             node: self.node,
+            generation: self.generation,
         }
     }
 
@@ -197,6 +205,9 @@ impl Stores for Server {
         }
         let text = format!("{} shows {shown:?}", name(self.node));
         let stops = matches!(shown, Shown::Stopped(_));
+        if !matches!(shown, Shown::Closed(_)) {
+            server.closed = None;
+        }
         // The text of a stop can change while the server stays stopped.
         let since = match &server.shown {
             Some((Shown::Stopped(_), since)) if stops => *since,
@@ -241,14 +252,20 @@ impl Host for Server {
         let heard = cut(self.node) && !cut((self.node + 1) % NODES) && !alone;
         let server = &mut state.pair.nodes[self.node];
         server.shown = None;
+        // A leader that closed its clients goes on in its term.
+        let closed = server.closed.take().filter(|(of, _)| *of == term);
+        let again = closed.is_some();
         server.lead = Some(Lead {
             term,
             ports: None,
             exported,
-            acked: 0,
+            acked: closed.map_or(0, |(_, acked)| acked),
         });
         if heard && server.words == 0 {
             state.pair.count("a lead by a hello of the peer");
+        }
+        if again {
+            state.pair.count("a leader takes clients again");
         }
         Ok(Box::new(Clients {
             shared: Arc::clone(&self.shared),
@@ -288,12 +305,37 @@ impl Serving for Clients {
         let lead = self.shared.lock().pair.nodes[self.node].lead.take();
         // The drop of the port can take the state.
         drop(lead);
+        self.end();
+    }
+
+    fn close(self: Box<Self>) {
+        let lead = {
+            let mut state = self.shared.lock();
+            let server = &mut state.pair.nodes[self.node];
+            let lead = server.lead.take();
+            // The process can be dead.
+            if let Some(Lead { term, acked, .. }) = &lead {
+                server.closed = Some((*term, *acked));
+                let name = name(self.node);
+                state.trace(format!("{name} closes its clients in the term {term}"));
+                state.pair.count("a leader closes its clients");
+            }
+            lead
+        };
+        drop(lead);
+        self.end();
+    }
+}
+
+impl Clients {
+    /// End the connections of the clients.
+    fn end(self) {
         let Self {
             storages,
             closer,
             runtime,
             ..
-        } = *self;
+        } = self;
         closer.close(&storages, &runtime, DEFAULT_SHUTDOWN_TIMEOUT);
     }
 }
