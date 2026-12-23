@@ -121,6 +121,9 @@ pub enum Error {
     /// The client of the backend `qdrant` of this storage does not open:
     /// its keys, or the file of its API key.
     Qdrant(String, String),
+    /// The server has a peer, and an option or a store that a pair of
+    /// servers refuses.
+    Peer(String),
     /// The embedding provider of this storage does not open: a key file
     /// does not read, or an `https` endpoint finds no certificate.
     Embedding(String, zoe_vectors::Refused),
@@ -162,6 +165,7 @@ impl fmt::Display for Error {
                 "storage {name}: an encrypted store refuses --conflict-log: \
                  a record holds pickles in plain bytes"
             ),
+            Self::Peer(message) => write!(f, "--peer: {message}"),
             Self::Embedding(name, error) => write!(f, "storage {name}: {error}"),
             Self::Qdrant(name, error) => write!(f, "storage {name}: {error}"),
         }
@@ -423,6 +427,12 @@ impl Server {
                 if conflict_log.is_some() && store.is_encrypted() {
                     return Err(Error::SealedConflictLog(storage.name.clone()));
                 }
+                if options.peer.is_some() && store.fork_info().is_some() {
+                    return Err(Error::Peer(format!(
+                        "the store of the storage {} is a fork, which gives no stream",
+                        storage.name
+                    )));
+                }
                 stores.push(StoreHealth {
                     name: storage.name.clone(),
                     no_stale_locks: store.lock_table_is_empty(),
@@ -467,6 +477,13 @@ impl Server {
         if let Err(error) = opened {
             protocol::stop_catalogs(&storages);
             return Err(error);
+        }
+        if let Some(peer) = &options.peer {
+            tracing::warn!(
+                peer = peer.address.as_str(),
+                "the server leads: it does not compare its terms with those of its peer, so \
+                 check that the peer does not lead too"
+            );
         }
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
         health.measured(exported.clone());

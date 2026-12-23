@@ -12,3 +12,13 @@ mod reader;
 
 pub(crate) use backup::{Settings, backup};
 pub(crate) use leader::{Leader, STREAMS, serve};
+
+/// The other server of a pair.
+#[derive(Clone, Debug)]
+pub(crate) struct Peer {
+    /// The address of its replication port, as `HOST:PORT`.
+    pub(crate) address: String,
+    /// The TLS of the connection. The certificate of the peer must be valid
+    /// for the host of `address`.
+    pub(crate) tls: Option<zoe_client::TlsOptions>,
+}
