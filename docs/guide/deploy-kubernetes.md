@@ -2,7 +2,7 @@
 
 Tier 1 is one `zoe serve` as a StatefulSet with one replica, and one volume for the store and its blobs. The Plone instances are ZEO clients of the Service `zoe` on port 8100, with the storage name `1`. The manifests are in [`deploy/tier1/`](https://github.com/adeweb-be/ZOE/tree/main/deploy/tier1) of the repository. `just deploy check` tests them.
 
-Tier 1 has one writer. A reschedule of the pod stops the server for some seconds, and the clients reconnect. There is no Helm chart and no tier with replicas (see [Known issues](known-issues.md#not-built-yet)).
+Tier 1 has one writer. A reschedule of the pod stops the server for some seconds, and the clients reconnect. There is no Helm chart, and the server does not run as a pair with a failover yet (see [Known issues](known-issues.md#not-built-yet)). [Deploy a pair on Kubernetes](deploy-kubernetes-pair.md) describes the manifests of that pair.
 
 ## The objects
 

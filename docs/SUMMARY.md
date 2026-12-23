@@ -17,6 +17,7 @@
 - [Verify and repair](guide/verify-repair.md)
 - [Deploy on a host](guide/deploy-host.md)
 - [Deploy on Kubernetes](guide/deploy-kubernetes.md)
+  - [Deploy a pair on Kubernetes](guide/deploy-kubernetes-pair.md)
 - [Monitoring](guide/monitoring.md)
 - [Loupe](guide/loupe.md)
 - [MCP](guide/mcp.md)

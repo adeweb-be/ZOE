@@ -18,6 +18,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
+- `election/` (s): who leads a pair of servers on Kubernetes (ADR 0075). `rules.rs` decides, `kubernetes.rs` is the client of the Lease. Nothing calls it yet.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
 - `sim/`: the simulator, with the feature `sim`.
@@ -109,6 +110,13 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - A new step of the start that can fail and needs no store (a port, a log file, a key, a provider) comes before the stores open. So its failure creates no store.
 - Start no thread before `block_stop_signals`. A signal that such a thread takes while the handlers are installed is lost, and the server never stops.
 - Give the key options no `env` of clap: a source in the configuration file must win over the variables.
+
+### The election
+
+- `rules.rs` does no I/O and reads no clock. Never compare a time of the Lease with a clock: the clocks of two hosts can differ. A Lease is expired when it did not change for its duration.
+- A leader starts to publish alone only when the Lease names it and no standby. Otherwise a standby can take its place, and commits that a client saw are lost. A leader that is alone stays so while the API server is away and when the Lease is deleted.
+- A write of the Lease sends back the whole object of the last read, with its `resourceVersion` and its `uid`. Without the `uid`, a late write brings a deleted Lease back.
+- After the request left, a failure of a write is `Failure::Unknown`, never `NotDone`: the write can still land, and `rules.rs` waits for that.
 
 ### The admin port
 
