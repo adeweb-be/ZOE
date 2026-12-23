@@ -88,7 +88,7 @@ impl Endpoint {
     /// Open the stream to the server through `runtime`. With TLS, run the
     /// handshake: a failed handshake fails the connection, and the client
     /// never falls back to a stream without TLS.
-    pub(crate) async fn connect(&self, runtime: &dyn Runtime) -> io::Result<Box<dyn Stream>> {
+    pub async fn connect(&self, runtime: &dyn Runtime) -> io::Result<Box<dyn Stream>> {
         let stream = match &self.address {
             Address::Tcp(addr) => runtime.connect(*addr).await?,
             Address::Unix(path) => runtime.connect_unix(path.clone()).await?,

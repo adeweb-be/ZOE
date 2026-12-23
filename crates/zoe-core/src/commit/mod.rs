@@ -333,7 +333,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         extension: &[u8],
     ) -> Result<Self> {
         store.writable()?;
-        check_restore_tid(tid, store.last_transaction())?;
+        check_restore_tid(tid, store.last_committed())?;
         let mut txn = Self::begin(store, user, description, extension);
         txn.tid = Some(tid);
         Ok(txn)

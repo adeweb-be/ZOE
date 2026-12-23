@@ -11,6 +11,11 @@
 //! its record did not change for its duration on this clock. So the wall
 //! clock of no server matters.
 //!
+//! **Two steps to the lead.** A server that can write the Lease first gets
+//! the order [`Order::Take`]: it says at its port that it takes the lead,
+//! and asks its peer after that. It then has `takes` in its facts, and only
+//! then comes the write.
+//!
 //! What keeps the data:
 //!
 //! - Only the server that the Lease names as in sync takes the Lease. So a
@@ -39,15 +44,21 @@ const READ_EVERY: Duration = Duration::from_secs(1);
 /// The time before the next request after a failure.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// The time in which a server that cannot lead takes no Lease. A standby
+/// takes the Lease before its end.
+const REST: Duration = Duration::from_secs(10);
+const _: () = assert!(REST.as_secs() > LEASE_DURATION.as_secs() + READ_EVERY.as_secs());
+
 /// The longest time between two calls of [`Rules::decide`].
 pub(crate) const TICK: Duration = Duration::from_millis(250);
 
 /// What the server knows.
 #[derive(Clone, Debug)]
 pub(crate) struct Facts {
-    /// The last term in the rows `terms` of its stores, and the lowest one
-    /// when they differ. 0 when they have no such row: this server never
-    /// led.
+    /// The last term in the rows `terms` of its stores. When they differ, a
+    /// crash cut the start of a term: the highest one for a server that
+    /// led, the lowest one when a store has the row `standby`. 0 when no
+    /// store has a term: this server never led.
     pub(crate) term: u64,
     /// The highest term that its peer told. 0 when the peer told none.
     pub(crate) peer_term: u64,
@@ -64,12 +75,26 @@ pub(crate) enum Role {
         row: StandbyRow,
         /// It heard its leader in the last seconds.
         hears_leader: bool,
+        /// One of its stores is empty, and its peer did not say that it
+        /// holds nothing there. Its peer can hold what this server lacks, so
+        /// this server cannot lead.
+        blank: bool,
+        /// Its port says that it takes the lead, and it asked its peer after
+        /// that.
+        takes: bool,
     },
     /// It leads, in the term of [`Facts::term`].
     Leading {
-        /// The standby that confirms now. It holds each commit that this
-        /// leader published.
+        /// The standby in sync: it holds each commit that this leader
+        /// published. For a leader that is alone, the standby that confirms
+        /// about as fast as the leader publishes.
         standby: Option<String>,
+        /// A standby is connected and holds a whole state. So it can be in
+        /// sync in a moment.
+        near: bool,
+        /// The time since when something waits for the standby. Zero when
+        /// nothing does.
+        waited: Duration,
         solo: Solo,
         /// Its ZEO port is open.
         open: bool,
@@ -106,6 +131,10 @@ pub(crate) enum Solo {
 /// What the server does next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
+    /// This server can take the Lease now. Say at the port that it takes the
+    /// lead, then ask the peer. When the answer allows it, go on with
+    /// `takes` in the facts.
+    Take,
     /// Lead in this term. Stop the stream. When the term is not in the
     /// stores, the leader starts alone: write the term and the row `solo`
     /// with a sync, in the write that removes the row `standby`, and give
@@ -171,8 +200,8 @@ pub(crate) struct Rules {
     /// names a standby. While the Lease has this version, the write can
     /// still land.
     in_doubt: Option<String>,
-    /// The time since when no standby confirms.
-    lost_since: Option<Duration>,
+    /// The time before which this server takes no Lease.
+    rests_until: Duration,
     /// Clients can have seen commits that no standby holds.
     published_alone: bool,
 }
@@ -193,7 +222,7 @@ impl Rules {
             write_at: Duration::ZERO,
             sent: None,
             in_doubt: None,
-            lost_since: None,
+            rests_until: Duration::ZERO,
             published_alone: true,
         }
     }
@@ -202,14 +231,33 @@ impl Rules {
     /// `facts`.
     pub(crate) fn decide(&mut self, now: Duration, facts: &Facts) -> Decision {
         let (order, request) = match &facts.role {
-            Role::NotLeading { row, hears_leader } => {
-                self.not_leading(now, facts, *row, *hears_leader)
+            Role::NotLeading {
+                row,
+                hears_leader,
+                blank,
+                takes,
+            } => {
+                self.published_alone = true;
+                let (order, request) = self.not_leading(now, facts, *row, *hears_leader, *blank);
+                let leads = matches!(order, Some(Order::Lead { .. }))
+                    || request.as_ref().is_some_and(|r| *r != Request::Read);
+                if leads && !takes {
+                    let can = now >= self.write_at.max(self.rests_until);
+                    (can.then_some(Order::Take), Some(Request::Read))
+                } else {
+                    (order, request)
+                }
             }
             Role::Leading {
                 standby,
+                near,
+                waited,
                 solo,
                 open,
-            } => self.leading(now, facts, standby.as_deref(), *solo, *open),
+            } => {
+                let standby = standby.as_deref().filter(|_| *waited < self.timeout);
+                self.leading(now, facts, standby, (*near, *waited), *solo, *open)
+            }
         };
         let request = request.filter(|request| {
             let at = match request {
@@ -222,6 +270,23 @@ impl Rules {
             self.sent.clone_from(&request);
         }
         Decision { order, request }
+    }
+
+    /// Take no Lease for [`REST`]: this server cannot lead now, so its
+    /// standby gets the time to do it.
+    pub(crate) fn rests(&mut self, now: Duration) {
+        self.wrote = false;
+        self.rests_until = now + REST;
+    }
+
+    /// Return the last Lease of an answer, when it can be the Lease of now.
+    pub(crate) fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref().filter(|_| self.known)
+    }
+
+    /// Tell if an answer said what the Lease is, and no conflict came since.
+    pub(crate) fn known(&self) -> bool {
+        self.known
     }
 
     /// Take the answer to the request of the last decision that had one.
@@ -279,11 +344,11 @@ impl Rules {
         facts: &Facts,
         row: StandbyRow,
         hears_leader: bool,
+        blank: bool,
     ) -> (Option<Order>, Option<Request>) {
-        self.lost_since = None;
-        self.published_alone = true;
-        // A server never leads below the term of its peer.
-        let outranked = facts.peer_term > facts.term;
+        // A server never leads below the term of its peer, and never with a
+        // store that is empty beside the one of its peer.
+        let outranked = blank || facts.peer_term > facts.term;
         if !self.known {
             return (None, Some(Request::Read));
         }
@@ -340,6 +405,7 @@ impl Rules {
         now: Duration,
         facts: &Facts,
         standby: Option<&str>,
+        (near, waited): (bool, Duration),
         solo: Solo,
         open: bool,
     ) -> (Option<Order>, Option<Request>) {
@@ -373,7 +439,6 @@ impl Rules {
         // The standby to write in the Lease, when a write is due.
         let mut write = None;
         let order = if let Some(standby) = standby {
-            self.lost_since = None;
             let named = held
                 .as_ref()
                 .is_some_and(|in_sync| in_sync.as_deref() == Some(standby));
@@ -392,15 +457,16 @@ impl Rules {
                 Solo::No | Solo::Row => (!open).then_some(Order::Open),
             }
         } else {
-            let lost_since = *self.lost_since.get_or_insert(now);
-            let waited = now >= lost_since + self.timeout;
-            let neither = now >= lost_since.max(self.held_at) + self.timeout;
+            let waited = waited >= self.timeout;
+            let neither = waited && now >= self.held_at + self.timeout;
             if alone {
                 if missing {
                     write = Some(None);
                 }
                 match solo {
                     Solo::No => Some(Order::WriteSolo),
+                    // The standby confirms the last commits in a moment.
+                    Solo::Row if near && !waited => None,
                     Solo::Row => Some(Order::GoAlone),
                     Solo::Alone => (!open).then_some(Order::Open),
                 }

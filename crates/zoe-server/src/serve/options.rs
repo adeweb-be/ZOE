@@ -12,8 +12,10 @@ use zoe_core::{Options, StructuralMerges};
 
 use super::Error;
 use crate::defaults;
+use crate::election::Elects;
 use crate::protocol::catalog::CatalogConfig;
 use crate::protocol::{self, Pool, Queues};
+use crate::replication::Peer;
 use crate::settings::StoreSettings;
 use crate::tls::TlsOptions;
 
@@ -22,6 +24,9 @@ use crate::tls::TlsOptions;
 /// default. ZODB warns about a record of more than 16 MiB, and a blob chunk
 /// is less than 64 KiB. So a stock client stays far below this limit.
 pub const DEFAULT_MAX_FRAME_SIZE: NonZeroU32 = NonZeroU32::new(256 << 20).unwrap();
+
+/// The default of `--replication-timeout`: 5 seconds.
+pub const DEFAULT_REPLICATION_TIMEOUT: Duration = whole_seconds(defaults::REPLICATION_TIMEOUT);
 
 /// The default of `--shutdown-timeout`: 30 seconds.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = whole_seconds(defaults::SHUTDOWN_TIMEOUT);
@@ -178,6 +183,16 @@ impl StorageOptions {
     }
 }
 
+/// What decides which server of a pair leads.
+#[derive(Debug, Clone)]
+pub(super) enum Election {
+    /// The Lease of the pod of the server.
+    Kubernetes,
+    /// The Lease of a test.
+    #[cfg(test)]
+    Given(Elects),
+}
+
 /// The settings of a server.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -185,6 +200,10 @@ pub struct ServeOptions {
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
+    pub(super) replication_listen: Option<SocketAddr>,
+    pub(super) peer: Option<Peer>,
+    pub(super) election: Option<Election>,
+    pub(super) replication_timeout: Duration,
     pub(super) mcp_principal: Option<zoe_mcp::Principal>,
     pub(super) mcp_answers_memory: usize,
     pub(super) feed_connections: NonZeroUsize,
@@ -230,6 +249,10 @@ impl ServeOptions {
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
             mcp_listen: None,
+            replication_listen: None,
+            peer: None,
+            election: None,
+            replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             mcp_principal: None,
             mcp_answers_memory: defaults::MCP_ANSWERS_MEMORY,
             feed_connections: defaults::FEED_CONNECTIONS,
@@ -285,6 +308,97 @@ impl ServeOptions {
     #[must_use]
     pub fn mcp_listen(mut self, addr: SocketAddr) -> Self {
         self.mcp_listen = Some(addr);
+        self
+    }
+
+    /// Open the replication port on `addr` (ADR 0075): it gives a whole
+    /// copy of each store, then each later commit, to `zoe backup --server`.
+    /// A port of 0 takes a free port. Without this call, the server opens no
+    /// replication port.
+    ///
+    /// The port speaks TLS with the files of [`ServeOptions::tls`]. It
+    /// refuses the stream of an encrypted store without TLS.
+    #[must_use]
+    pub fn replication_listen(mut self, addr: SocketAddr) -> Self {
+        self.replication_listen = Some(addr);
+        self
+    }
+
+    /// Make the server one of a pair (ADR 0075), whose other server has its
+    /// replication port on `address`, as `HOST:PORT`. The server resolves
+    /// the host at each connection. Without this call, the server has no
+    /// peer.
+    ///
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty, or are the stores of a standby,
+    /// follows. `Server::start` fails with `Error::Peer` for a shared blob directory,
+    /// a read-only storage and a fork.
+    #[must_use]
+    pub fn peer(mut self, address: impl Into<String>) -> Self {
+        self.peer = Some(Peer {
+            address: address.into(),
+            tls: None,
+        });
+        self
+    }
+
+    /// Speak TLS on the connection to the peer. The certificate of the peer
+    /// must be valid for the host of its address. It has no use without
+    /// [`ServeOptions::peer`], which comes first.
+    #[must_use]
+    pub fn peer_tls(mut self, tls: zoe_client::TlsOptions) -> Self {
+        if let Some(peer) = &mut self.peer {
+            peer.tls = Some(tls);
+        }
+        self
+    }
+
+    /// Let a Lease of Kubernetes decide which server of the pair leads (ADR
+    /// 0075, section 6). The standby in sync then takes the place of a
+    /// leader that is gone, and no person promotes a server. The server runs
+    /// in a pod of a StatefulSet, with its name in the environment variable
+    /// `POD_NAME`, and its service account can get, create and update the
+    /// Lease. The first label of the address of the peer is the name of the
+    /// other pod. `Server::start` fails with `Error::Election` without them.
+    /// It has no use without [`ServeOptions::peer`].
+    #[must_use]
+    pub fn kubernetes_election(mut self) -> Self {
+        self.election = Some(Election::Kubernetes);
+        self
+    }
+
+    /// Let the Lease of `elects` decide which server of the pair leads.
+    #[cfg(test)]
+    pub(crate) fn elects(mut self, elects: Elects) -> Self {
+        self.election = Some(Election::Given(elects));
+        self
+    }
+
+    /// Return the election of the server, or `None` when a person promotes
+    /// it. It sends no request.
+    pub(super) fn election(&self) -> Result<Option<Elects>, Error> {
+        let (Some(peer), Some(election)) = (&self.peer, &self.election) else {
+            return Ok(None);
+        };
+        match election {
+            Election::Kubernetes => Elects::on_kubernetes(&peer.address)
+                .map(Some)
+                .map_err(Error::Election),
+            #[cfg(test)]
+            Election::Given(elects) => Ok(Some(elects.clone())),
+        }
+    }
+
+    /// Wait at most `timeout` for the standby of the pair (ADR 0075, section
+    /// 4). When the standby confirms nothing for longer, or no standby is
+    /// connected for longer, the server writes the row `solo` into its
+    /// stores and acknowledges the commits alone, until the standby caught
+    /// up. The default is [`DEFAULT_REPLICATION_TIMEOUT`]. It has no use
+    /// without [`ServeOptions::peer`].
+    #[must_use]
+    pub fn replication_timeout(mut self, timeout: Duration) -> Self {
+        self.replication_timeout = timeout;
         self
     }
 
@@ -599,6 +713,8 @@ impl ServeOptions {
         options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
+        options.await_standby = self.peer.is_some();
+        options.open_standby = self.peer.is_some();
         options
     }
 
@@ -626,6 +742,23 @@ impl ServeOptions {
                     storage.name
                 )));
             }
+        }
+        if self.peer.is_none() {
+            return Ok(());
+        }
+        // ADR 0075, section 10. A fork shows only when its store is open.
+        if self.shared_blob_dir {
+            return Err(Error::Peer(
+                "a server with a peer has no shared blob directory (--shared-blob-dir): the \
+                 clients would mount the directory of one server"
+                    .to_owned(),
+            ));
+        }
+        if let Some(storage) = self.storages.iter().find(|s| self.is_read_only(s)) {
+            return Err(Error::Peer(format!(
+                "the storage {} is read-only: a standby writes what its leader sends",
+                storage.name
+            )));
         }
         Ok(())
     }

@@ -31,7 +31,7 @@ In a Plone process, other C extensions, such as `ExtensionClass`, also turn the 
 A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe verify`, `zoe backup`, `zoe mcp` and Loupe on a store folder each take it. So:
 
 - the tools of the command line and Loupe on a store folder run only while the instance or the server is stopped, or on a copy of the store. Loupe can also connect to a running server, and then takes no lock;
-- `zoe backup` needs the store free: stop the instance or the server for a backup;
+- `zoe backup --path` needs the store free. Behind a server, `zoe backup --server` [reads the running server](backup-restore.md#back-up-a-running-server). In-process, stop the instance for a backup;
 - `read-only true` in `<zoe>` does not let a second process open the store.
 
 ## A copy of the files of a store
@@ -46,6 +46,15 @@ After a process ends without a close, the next open repairs the database file. T
 
 When the host of the server loses its power, a stock ZEO client waits about 15 minutes before it connects again. The native client of `<zoeclient>` needs at most 5 seconds. A setting of the operating system makes the time of the stock client shorter (see [Connect clients](clients.md#a-server-host-that-dies)).
 
+## A pair of servers
+
+- While the leader acknowledges alone, a loss of its host loses the commits that the standby does not hold (see [A commit waits for the standby](server.md#a-commit-waits-for-the-standby)).
+- `zoe admin promote --leader-is-stopped` believes the person. When the other server still runs and nobody reaches it, both servers take commits. At the first contact, one of them stops, and its later commits do not come over.
+- When the connection breaks in the middle of a switchover, both servers can be standbys. Run `zoe admin promote` again on one of them.
+- On Kubernetes, a leader whose store stopped to take commits, for example because its disk is full, keeps the Lease: no failover comes by itself. Its log has the line `the fold of the write-ahead log failed: the store halts`, or its clients get an error for each commit. [Move the leader](deploy-kubernetes.md#move-the-leader).
+- A store whose copy, catch-up or return stopped in its middle cannot lead before it followed its leader to the end.
+- A server that was away when its leader wrote vectors for old texts embeds these texts again after its promotion.
+
 ## The KV namespaces outside ZOE
 
 A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `zodbconvert`, and a copy through the ZODB iterator leave them out: the queue of queued indexing, the locks of edit forms, and the records of a moved registry. See [Plone](plone.md#uninstall) before you leave ZOE.
@@ -54,8 +63,9 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 
 The store and the server:
 
-- a backup of a store that a server holds, a continuous backup, and dumps to a bucket;
-- reads from the standby of a pair, and a backup job in the manifests for Kubernetes;
+- a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
+- a failover without a person on a host: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`. On Kubernetes, [the Lease](deploy-kubernetes.md#who-leads) decides;
+- reads and a backup from the standby of a pair, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;
 - a converter from RelStorage;

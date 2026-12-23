@@ -79,7 +79,14 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 
 ## F. Replication and Kubernetes (Tier 2 and 3)
 
-Not built.
+- **The standby**, each PR: after commits of every kind, a catch-up and a pack, the store of the standby holds what the store of its leader holds. Each crash image of a copy, a catch-up, a live batch and a pack opens as a standby that goes on (`standby.rs` of `zoe-core`). The same between two processes, with kills, and with the indexes (`standby.rs` of `zoe-server`).
+- **The leader**, each PR: no client, feed, consumer or backup sees a commit before the standby confirmed it, or before the row `solo` is durable. The test plays the standby, then runs two servers as a pair, with kills (`leader.rs` of `zoe-server`). Each crash image of the steps to solo and back has the row when a client saw more than the standby (`leading.rs`).
+
+- **The roles**, each PR: the two tables as pure functions, for each pair of stores (`start.rs`, `terms.rs`). Two roles in memory that take the lead at the same moment, by the table or by a promotion (`role.rs`). Two servers change the lead under commits, and after a kill of the leader. An old leader cuts, stops or follows. A leader that was replaced while it ran closes its clients. At the end of each test, the two stores are equal (`pair.rs` of `zoe-server`). A crash image at each step of a promotion and of a cut leads with all its commits, or does not lead (`cut.rs` and `pair_alone.rs` of `zoe-core`).
+- **The election**, each PR: the rules of the Lease with two servers as a model, over HTTP against an API server in the test that can be away, refuse, answer late or not at all (`election/tests` of `zoe-server`). Two roles with their stores and the Lease in memory, a clock for each server, and connections that the test cuts: the pair goes on without the API server, a leader with neither the Lease nor its standby publishes nothing and closes its clients, a paused leader acknowledges nothing after a promotion, a leader that is alone goes on, and an empty server waits (`replication/role/tests/elected.rs`). Two servers with their sockets: the standby in sync takes the place of a leader that stops, and the commit of a client is there (`serve/pair/tests.rs`). No test runs on a cluster.
+- **The clients of a pair**, each PR: the native client and the stock client of ZEO commit during a switchover and after a kill, and no acknowledged commit is missing (`test_native_failover.py`).
+
+The rest is not built.
 
 - Phase 5, the simulator: two servers and their clients with kills, partitions, pauses and wrong clocks at each step of a commit, a copy, a promotion and a return (ADR 0075). No acknowledged commit is lost, and the two stores are equal at the end.
 - Phase 5, a `kind` cluster: a leader killed during a commit, a lost node, a promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.

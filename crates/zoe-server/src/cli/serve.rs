@@ -13,7 +13,8 @@
 //! The command writes the line `listening <address>` to stdout once it
 //! accepts connections, so a port of 0 gives a free port. With
 //! `--admin-listen`, it writes the line `admin <address>` before it, and
-//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`.
+//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`. A
+//! standby writes the line `standby <peer>` in the place of `listening`.
 //! The logs go to stderr. SIGTERM or SIGINT stops the server: the command
 //! closes the connections and the stores, and exits with 0.
 //! `--shutdown-timeout` bounds its wait for the calls and the connections.
@@ -174,6 +175,61 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_MCP_LISTEN", value_name = "HOST:PORT")]
     mcp_listen: Option<SocketAddr>,
 
+    /// The address of the replication port, as HOST:PORT: it gives a whole
+    /// copy of each store, then each later commit, to zoe backup --server.
+    /// A port of 0 takes a free port. Without it, the server opens no
+    /// replication port.
+    ///
+    /// The port speaks TLS with --tls-cert, and checks the client
+    /// certificates as the ZEO port does. Without --tls-client-ca, each
+    /// host that reaches the port can read the stores. The port refuses the
+    /// stream of an encrypted store without --tls-cert.
+    #[arg(long, env = "ZOE_REPLICATION_LISTEN", value_name = "HOST:PORT")]
+    replication_listen: Option<SocketAddr>,
+
+    /// The replication port of the other server of a pair, as HOST:PORT:
+    /// the address of its --replication-listen. HOST is an IP address or a
+    /// name, and the server resolves the name at each try. Both servers of
+    /// a pair have this option. Without it, the server has no peer.
+    ///
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty copies the stores of its peer. `zoe
+    /// admin promote` makes the server lead. Needs --replication-listen. A
+    /// server with a peer refuses --shared-blob-dir, --read-only and a fork.
+    #[arg(
+        long,
+        env = "ZOE_PEER",
+        value_name = "HOST:PORT",
+        value_parser = peer,
+        requires = "replication_listen"
+    )]
+    peer: Option<String>,
+
+    /// The CA certificates that the certificate of the peer must chain to,
+    /// as PEM: a file or a directory. With it or with --tls-cert, the
+    /// connection to the peer speaks TLS, checks the name of the peer and
+    /// sends the certificate of --tls-cert. With --tls-cert alone, it takes
+    /// the CA certificates of the system. Needs --peer.
+    #[arg(long, env = "ZOE_PEER_TLS_CA", value_name = "FILE", requires = "peer")]
+    peer_tls_ca: Option<PathBuf>,
+
+    /// The longest time that the leader of a pair waits for its standby, in
+    /// whole seconds, such as 5, 5s or 1m, 1 or more. The leader publishes a
+    /// commit only after the standby confirmed it. When the standby confirms
+    /// nothing for this time, or no standby is connected for this time, the
+    /// leader writes so into its stores, logs an ERROR line and acknowledges
+    /// the commits alone, until the standby caught up. The ZEO port accepts
+    /// its first client after this time at the latest. Used with --peer.
+    #[arg(
+        long,
+        env = "ZOE_REPLICATION_TIMEOUT",
+        value_name = "SECONDS",
+        default_value = defaults::REPLICATION_TIMEOUT,
+        value_parser = some_seconds
+    )]
+    replication_timeout: Duration,
+
     /// The principal of each session of the MCP listener: the tokens of
     /// allowedRolesAndUsers of one user of the sites, separated by commas,
     /// such as Anonymous or user:ID,Member,Authenticated. Each token is 1
@@ -250,9 +306,16 @@ pub(super) struct ServeArgs {
     /// the namespace of the pod, with the name of its StatefulSet. The
     /// standby takes the place of a leader that is gone, when the Lease
     /// says that it is in sync. The pod gives its name in POD_NAME, and its
-    /// service account can get, create and update the Lease. Without it, a
-    /// person decides, with zoe admin promote. Needs --peer.
-    #[arg(long, env = "ZOE_ELECTION", value_name = "REFEREE", value_enum)]
+    /// service account can get, create and update the Lease. The first
+    /// label of the host of --peer is the name of the other pod. Without
+    /// it, a person decides, with zoe admin promote. Needs --peer.
+    #[arg(
+        long,
+        env = "ZOE_ELECTION",
+        value_name = "REFEREE",
+        value_enum,
+        requires = "peer"
+    )]
     election: Option<Election>,
 
     /// The most transactions that getInvalidations covers. A client that
@@ -832,6 +895,23 @@ impl ServeArgs {
             pack_pause: Some(self.pack_pause),
         }
     }
+
+    /// The TLS of the connection to the peer, or `None` for plain bytes.
+    #[cfg(feature = "serve")]
+    fn peer_tls(&self) -> Option<zoe_client::TlsOptions> {
+        use zoe_client::TlsOptions;
+
+        let tls = match (&self.tls_cert, &self.peer_tls_ca) {
+            (None, None) => return None,
+            (None, Some(ca)) => TlsOptions::without_certificate(Some(ca)),
+            (Some(cert), Some(ca)) => TlsOptions::new(cert, ca),
+            (Some(cert), None) => TlsOptions::system(cert),
+        };
+        Some(match &self.tls_key {
+            Some(key) => tls.key(key),
+            None => tls,
+        })
+    }
 }
 
 /// The keys of the embedding provider of the store of `--path` (ADR 0072,
@@ -1306,13 +1386,6 @@ pub(super) fn configure(
                  --tls-client-ca, because the tools give decoded object state"
             )));
         }
-        if serve.election.is_some() {
-            return Err(usage_error(
-                "--election needs --peer, and this zoe serve has no such option: it cannot be a \
-                 server of a pair"
-                    .to_owned(),
-            ));
-        }
         if shadow(serve) && serve.resolution_log.is_none() {
             return Err(usage_error(
                 "a shadow mode needs --resolution-log: the log is where shadow mode writes what \
@@ -1342,6 +1415,20 @@ pub(super) fn configure(
         }
         if serve.shared_blob_dir {
             check_unshared(&serve.storages).map_err(usage_error)?;
+        }
+        if serve.peer.is_some() && serve.shared_blob_dir {
+            return Err(usage_error(
+                "--peer refuses --shared-blob-dir: the clients would mount the blob directory of \
+                 one server"
+                    .to_owned(),
+            ));
+        }
+        if serve.peer.is_some()
+            && (serve.read_only || serve.storages.iter().any(|storage| storage.read_only))
+        {
+            return Err(usage_error(
+                "--peer refuses --read-only: a standby writes what its leader sends".to_owned(),
+            ));
         }
         if serve.conflict_log.is_some() && names_a_key(&serve.storages) {
             return Err(usage_error(
@@ -1418,6 +1505,27 @@ pub(super) fn configure(
     _args: Vec<std::ffi::OsString>,
 ) -> Result<super::Cli, clap::Error> {
     Ok(cli)
+}
+
+/// Parse a time in whole seconds, 1 or more.
+fn some_seconds(value: &str) -> Result<Duration, String> {
+    let time = whole_seconds(value)?;
+    if time.is_zero() {
+        return Err("the time is 1 second or more".to_owned());
+    }
+    Ok(time)
+}
+
+/// Parse the address of a peer: a host and a port.
+fn peer(value: &str) -> Result<String, String> {
+    let port = value
+        .rsplit_once(':')
+        .filter(|(host, _)| !host.is_empty())
+        .and_then(|(_, port)| port.parse::<u16>().ok());
+    match port {
+        Some(port) if port > 0 => Ok(value.to_owned()),
+        _ => Err("a peer is HOST:PORT, with a port from 1 to 65535".to_owned()),
+    }
 }
 
 /// Return the usage error of `zoe serve` with `message`.
@@ -1508,8 +1616,10 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
 
 /// Serve until SIGTERM or SIGINT, then stop. Write the line
 /// `admin <address>` when the server has an admin port, the line
-/// `mcp <address>` when it has an MCP listener, then the line
-/// `listening <address>`, to `out`. Handle both signals from before the
+/// `mcp <address>` when it has an MCP listener, the line
+/// `replication <address>` when it has a replication port, then the line
+/// `listening <address>`, to `out`. A standby writes the line `admin` and
+/// the line `standby <peer>` only. Handle both signals from before the
 /// start: a signal during the start stops the server when the start ends.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> {
@@ -1610,6 +1720,20 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.mcp_listen {
         options = options.mcp_listen(addr);
     }
+    if let Some(addr) = args.replication_listen {
+        options = options.replication_listen(addr);
+    }
+    if let Some(address) = &args.peer {
+        options = options
+            .peer(address)
+            .replication_timeout(args.replication_timeout);
+        if let Some(tls) = args.peer_tls() {
+            options = options.peer_tls(tls);
+        }
+        if let Some(Election::Kubernetes) = args.election {
+            options = options.kubernetes_election();
+        }
+    }
     if let Some(tokens) = &args.mcp_principal {
         let principal = zoe_mcp::Principal::parse(
             tokens,
@@ -1646,11 +1770,22 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(admin) = server.admin_addr() {
         writeln!(out, "admin {admin}")?;
     }
-    if let Some(mcp) = server.mcp_addr() {
-        writeln!(out, "mcp {mcp}")?;
+    let peer = server.follows().map(str::to_owned);
+    // The log of a standby gives its other ports.
+    if peer.is_none() {
+        if let Some(mcp) = server.mcp_addr() {
+            writeln!(out, "mcp {mcp}")?;
+        }
+        if let Some(replication) = server.replication_addr() {
+            writeln!(out, "replication {replication}")?;
+        }
     }
     server.serve_until_signal(|addr| {
-        writeln!(out, "listening {addr}")?;
+        match peer {
+            // A standby does not listen for clients.
+            Some(peer) => writeln!(out, "standby {peer}")?,
+            None => writeln!(out, "listening {addr}")?,
+        }
         out.flush()
     })?;
     Ok(())
@@ -1753,16 +1888,81 @@ mod tests {
     #[cfg(feature = "serve")]
     #[test]
     fn an_election_without_a_peer_does_not_start() {
-        let line = ["zoe", "serve", "--path", "store", "--election"];
-        let parse = |referee: &str| {
-            let args = line.iter().chain([&referee]).map(std::ffi::OsString::from);
+        let pair = [
+            "--replication-listen",
+            "127.0.0.1:8103",
+            "--peer",
+            "zoe-1.zoe:8103",
+        ];
+        let parse = |referee: &str, pair: &[&str]| {
+            let line = ["zoe", "serve", "--path", "store", "--election", referee];
+            let args = line.iter().chain(pair).map(std::ffi::OsString::from);
             super::super::parse(args.collect::<Vec<_>>())
         };
-        let error = parse("kubernetes").unwrap_err();
+        let error = parse("kubernetes", &[]).unwrap_err();
         assert_eq!(error.exit_code(), 2);
-        assert!(error.to_string().contains("--election needs --peer"));
-        let error = parse("nobody").unwrap_err().to_string();
+        assert!(error.to_string().contains("--peer <HOST:PORT>"), "{error}");
+        assert!(parse("kubernetes", &pair).is_ok());
+        let error = parse("nobody", &pair).unwrap_err().to_string();
         assert!(error.contains("[possible values: kubernetes]"), "{error}");
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_peer_is_a_host_and_a_port_and_needs_a_replication_port() {
+        let listen = ["--replication-listen", "127.0.0.1:0"];
+        let with = |more: &[&str]| serve(&[&listen[..], more].concat());
+        assert_eq!(with(&[]).unwrap().peer, None);
+        for address in ["192.0.2.1:8200", "[::1]:8200", "other.example:8200"] {
+            let args = with(&["--peer", address]).unwrap();
+            assert_eq!(args.peer.as_deref(), Some(address));
+            assert!(args.peer_tls().is_none(), "plain bytes");
+        }
+        for bad in ["other.example", ":8200", "other.example:0", "other:port"] {
+            assert!(with(&["--peer", bad]).is_err(), "{bad:?}");
+        }
+        assert!(serve(&["--peer", "192.0.2.1:8200"]).is_err());
+        assert!(with(&["--peer-tls-ca", "ca.pem"]).is_err());
+        let args = with(&["--peer", "other:1", "--peer-tls-ca", "ca.pem"]).unwrap();
+        assert!(args.peer_tls().is_some());
+    }
+
+    #[test]
+    fn the_replication_timeout_is_5_seconds_by_default_and_at_least_1() {
+        let default = serve(&[]).unwrap().replication_timeout;
+        assert_eq!(default, Duration::from_secs(5));
+        let args = serve(&["--replication-timeout", "1m"]).unwrap();
+        assert_eq!(args.replication_timeout, Duration::from_secs(60));
+        for bad in ["0", "1.5"] {
+            assert!(serve(&["--replication-timeout", bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_peer_refuses_a_shared_blob_directory_and_a_read_only_store() {
+        let line = [
+            "zoe",
+            "serve",
+            "--path",
+            "store",
+            "--replication-listen",
+            "127.0.0.1:0",
+            "--peer",
+            "192.0.2.1:8200",
+        ];
+        let parse = |more: &[&str]| {
+            let args = line.iter().chain(more).map(std::ffi::OsString::from);
+            super::super::parse(args.collect::<Vec<_>>())
+        };
+        assert!(parse(&[]).is_ok());
+        for option in ["--shared-blob-dir", "--read-only"] {
+            let error = parse(&[option]).unwrap_err().to_string();
+            assert!(
+                error.contains("--peer") && error.contains(option),
+                "{error}"
+            );
+        }
     }
 
     #[test]

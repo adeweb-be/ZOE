@@ -3,7 +3,7 @@
 use std::io;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -16,7 +16,8 @@ use crate::error::{Result, ZoeError};
 use crate::fork::{ForkBackend, ForkInfo, ForkLink};
 use crate::format::Compression;
 use crate::format::blob::BLOB_DIR;
-use crate::format::pair::PairRows;
+use crate::format::pair::{PairRows, Standby};
+use crate::format::seal::ROW_LEN;
 use crate::guard::Guardrails;
 use crate::lock::LockManager;
 use crate::merge::StructuralMerges;
@@ -29,7 +30,7 @@ use crate::vfs::{Dir, MemVfs, OsVfs, Vfs};
 use crate::wal::Logged;
 
 /// The name of the database file in the store directory.
-const DATABASE: &str = "zoe.redb";
+pub(crate) const DATABASE: &str = "zoe.redb";
 
 /// The name under which a new database is written before it is renamed.
 const NEW_DATABASE: &str = "zoe.redb.new";
@@ -73,10 +74,14 @@ fn repair_database(path: &Path, cache_size: Option<usize>) -> Result<()> {
 /// database for writes, which repairs it, then fold the log into its tables
 /// slice by slice (ADR 0056, section 14). Write only the database file. A
 /// damaged log fails with `CorruptTxn` after the repair of the database,
-/// and folds nothing.
+/// and folds nothing. The log of a store that is not whole does not count
+/// (`cut::drop_unfolded`), so the call does not fold it.
 fn repair_store(dir: &Path, path: &Path, options: &Options) -> Result<()> {
     let db = open_for_repair(path, options.cache_size)?;
     let backend = RedbBackend::open_for(db, reading(options), Given::of(options))?;
+    if backend.pair_rows()?.standby == Some(Standby::Copying) {
+        return Ok(());
+    }
     crate::wal::fold_into(dir, &backend, options.write_log.slice_bytes)
 }
 
@@ -142,12 +147,12 @@ fn blob_location(blob_dir: &Path) -> Result<(PathBuf, String)> {
 /// The directory that holds the blob directory of a store, and the name of
 /// the blob directory there. `None` keeps the blob files in `blobs` in the
 /// store directory.
-type Relocation = Option<(Box<dyn Dir>, String)>;
+pub(crate) type Relocation = Option<(Box<dyn Dir>, String)>;
 
 /// Return the relocation of the blob directory that `options` gives, with
 /// `open` to open the directory that holds it. Without `blob_dir`, return
 /// `None` and open nothing. `blob_location` checks the path first.
-fn relocation(
+pub(crate) fn relocation(
     options: &Options,
     open: impl FnOnce(PathBuf) -> Result<Box<dyn Dir>>,
 ) -> Result<Relocation> {
@@ -156,6 +161,16 @@ fn relocation(
     };
     let (parent, name) = blob_location(blob_dir)?;
     Ok(Some((open(parent)?, name)))
+}
+
+/// Return the directory that holds the blob directory of the store in
+/// `dir`. The blob store shares `dir` with the store, or gets the place that
+/// `relocated` gives.
+pub(crate) fn blob_dir(dir: &Arc<dyn Dir>, relocated: Relocation) -> Arc<dyn Dir> {
+    match relocated {
+        Some((parent, name)) => Arc::new(blob::Relocated::new(Arc::clone(dir), parent, name)),
+        None => Arc::clone(dir),
+    }
 }
 
 /// Return the absolute path of `path`, with no `..` and with no symbolic
@@ -198,7 +213,7 @@ fn outside_bases(fork: &Path, directories: &[PathBuf]) -> Result<()> {
 /// Return `error`, an error of the open of the store in the folder
 /// `folder`, with the folder in a `WrongKey` that names none (ADR 0065,
 /// section 5).
-fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
+pub(crate) fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
     match error {
         ZoeError::WrongKey {
             store,
@@ -379,6 +394,13 @@ pub struct Options {
     /// else. Every other writer open of a standby fails with `Standby`. A
     /// read-only open does not need it. False by default.
     pub open_standby: bool,
+    /// Hold each commit back until a standby confirms it (ADR 0075, section
+    /// 3): the fold and the readers take a commit only after
+    /// `Store::confirm`. Only a server that leads a pair sets it. The hold
+    /// starts with the open, so a commit that the open finds in the log
+    /// waits too. A store with the row `solo` or with the row `standby`, and
+    /// a read-only open, hold nothing back. False by default.
+    pub await_standby: bool,
     /// The age at which a sweep step drops a consumer of the outbox: a
     /// message after its position, or a commit for a consumer of the
     /// feed, whose tid is older than this (ADR 0064, section 4). The
@@ -474,6 +496,7 @@ impl Default for Options {
             without_key: false,
             damaged_headers: false,
             open_standby: false,
+            await_standby: false,
             outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
@@ -657,10 +680,15 @@ pub struct Store {
     wrapping: Option<WrappingKey>,
     /// The shared state of the outbox (ADR 0064, sections 1 to 5).
     pub(crate) outbox: crate::outbox::State,
+    /// The notes of the writes for the streams of the store (ADR 0075).
+    pub(crate) notes: Arc<crate::stream::Notes>,
     /// The identity of the store and its rows of a pair of servers, as the
     /// tables hold them. A write takes this lock under the commit
     /// sequencer.
     pub(crate) pair: Mutex<PairRows>,
+    /// True from an open outside the pair of the store to its first commit,
+    /// which writes the row `solo` first (`Store::leave_pair`).
+    pub(crate) leaves_pair: AtomicBool,
 }
 
 impl Store {
@@ -754,6 +782,103 @@ impl Store {
         Self::open_overlay(vfs, clock, options, relocated, None, None)
     }
 
+    /// Write the database of an empty store under a temporary name with
+    /// `initialise`, then rename it into its place, over the database that
+    /// is there. The caller syncs the directory.
+    ///
+    /// `initialise` gets the row `encryption`. A store, or an overlay, made
+    /// with a key is encrypted from its creation: the row comes in the write
+    /// of the row `format`, with a data key of its own.
+    fn place_database<V: Vfs>(
+        vfs: &V,
+        key: Option<&WrappingKey>,
+        initialise: impl FnOnce(redb::Database, Option<&[u8; ROW_LEN]>) -> Result<()>,
+    ) -> Result<()> {
+        if vfs.exists(NEW_DATABASE)? {
+            vfs.remove(NEW_DATABASE)?;
+        }
+        let row = match key {
+            Some(key) => Some(crypt::wrap(key, &crypt::DataKey::new()?)?),
+            None => None,
+        };
+        let db = redb::Builder::new()
+            .create_with_backend(vfs.open(NEW_DATABASE)?)
+            .map_err(|e| ZoeError::Backend(Box::new(e)))?;
+        initialise(db, row.as_ref())?;
+        vfs.rename(NEW_DATABASE, DATABASE)?;
+        Ok(())
+    }
+
+    /// Replace the standby in the directory `dir` by an empty one, and open
+    /// it with `options`, as `renew_standby_in` does.
+    pub fn renew_standby(dir: impl AsRef<Path>, options: Options) -> Result<Self> {
+        let vfs = OsVfs::new(dir.as_ref())?;
+        let parent = |parent: PathBuf| Ok(Box::new(OsVfs::unlocked(&parent)?) as Box<dyn Dir>);
+        let relocated = || relocation(&options, parent);
+        Self::renew_parts(vfs, || SystemClock, &options, relocated)
+    }
+
+    /// Replace the standby in `vfs` by an empty one, and open it (ADR 0075,
+    /// sections 2 and 5). The leader said that its stream does not go on
+    /// from the last tid of the standby, so a new copy starts.
+    ///
+    /// The new store keeps the identity and the terms, and its row
+    /// `standby` says that it is not whole. One rename replaces the store,
+    /// so a crash leaves the store of before or an empty standby. The blob
+    /// files go after the rename. A crash can leave some of them: no record
+    /// names them, and the copy writes over those that the leader still
+    /// has.
+    ///
+    /// A store without the row `standby` fails with `Protocol` and stays as
+    /// it is. The directory must hold a store that no process has open.
+    pub fn renew_standby_in<V: Vfs>(
+        vfs: V,
+        clock: impl Clock + Clone + 'static,
+        options: Options,
+    ) -> Result<Self> {
+        Self::renew_parts(vfs, || clock.clone(), &options, || Ok(None))
+    }
+
+    fn renew_parts<V: Vfs, C: Clock + 'static>(
+        vfs: V,
+        clock: impl Fn() -> C,
+        options: &Options,
+        relocated: impl Fn() -> Result<Relocation>,
+    ) -> Result<Self> {
+        // The clones hold the lock of the directory between the two opens.
+        let vfs = Arc::new(vfs);
+        let old = Self::open_parts(Arc::clone(&vfs), clock(), options.clone(), relocated()?)?;
+        if old.standby().is_none() {
+            return Err(ZoeError::Protocol("only a standby starts a new copy"));
+        }
+        let rows = PairRows {
+            identity: old.identity(),
+            terms: old.terms(),
+            standby: Some(Standby::Copying),
+            solo: None,
+        };
+        // An empty store reads each entry of the log as one that the tables
+        // do not hold. So the log goes first, after its fold.
+        old.fold()?;
+        drop(old);
+        crate::wal::remove_segments(&*vfs)?;
+        let key = options.encryption_key.as_ref();
+        Self::place_database(&*vfs, key, |db, row| {
+            RedbBackend::initialise(&db, row)?;
+            let backend = RedbBackend::open(db, key.map_or(Given::Nothing, Given::Key))?;
+            let mut write = backend.begin_write()?;
+            for (row, value) in rows.changes_from(&backend.pair_rows()?) {
+                write.put_pair_row(row, value.as_deref())?;
+            }
+            write.commit()
+        })?;
+        let store = Self::open_parts(vfs, clock(), options.clone(), relocated()?)?;
+        if let Err(error) = store.blobs().remove_all() {
+            tracing::warn!(%error, "some blob files of the replaced standby stay");
+        }
+        Ok(store)
+    }
+
     /// Open the store in `vfs` as `open_parts` does, also when it is a fork
     /// (ADR 0063, section 2).
     ///
@@ -773,32 +898,18 @@ impl Store {
     ) -> Result<Self> {
         crate::wal::check_settings(&options.write_log)?;
         if !vfs.exists(DATABASE)? {
-            if vfs.exists(NEW_DATABASE)? {
-                vfs.remove(NEW_DATABASE)?;
-            }
-            // A store, or an overlay, made with a key is encrypted from its
-            // creation: its row `encryption` comes in the write of the row
-            // `format`, with a data key of its own.
-            let row = match &options.encryption_key {
-                Some(key) => Some(crypt::wrap(key, &crypt::DataKey::new()?)?),
-                None => None,
-            };
-            let db = redb::Builder::new()
-                .create_with_backend(vfs.open(NEW_DATABASE)?)
-                .map_err(|e| ZoeError::Backend(Box::new(e)))?;
-            match &new {
+            let key = options.encryption_key.as_ref();
+            Self::place_database(&vfs, key, |db, row| match &new {
                 Some(new) => RedbBackend::initialise_fork(
                     &db,
                     new.info.tid,
                     new.next_oid,
                     new.count,
                     &new.info,
-                    row.as_ref(),
-                )?,
-                None => RedbBackend::initialise(&db, row.as_ref())?,
-            }
-            drop(db);
-            vfs.rename(NEW_DATABASE, DATABASE)?;
+                    row,
+                ),
+                None => RedbBackend::initialise(&db, row),
+            })?;
         }
         // An earlier open can stop after the rename and before its sync.
         // This sync makes that rename durable. It also covers a new store.
@@ -843,8 +954,13 @@ impl Store {
             .with_compression(options.compression)
             .with_file_len(file_len);
         // The refusal comes before the open creates anything for the log.
-        if !options.open_standby && backend.pair_rows()?.standby.is_some() {
+        let pair = backend.pair_rows()?;
+        if !options.open_standby && pair.standby.is_some() {
             return Err(ZoeError::Standby);
+        }
+        let awaits = options.await_standby && pair.standby.is_none() && pair.solo.is_none();
+        if awaits && backend.fork_rows().is_some() {
+            return Err(ZoeError::Unsupported("a fork has no standby"));
         }
         let link = match (backend.fork_rows().cloned(), given) {
             (None, None) => None,
@@ -876,11 +992,16 @@ impl Store {
         };
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let blob_dir = self::blob_dir(&dir, relocated);
+        if pair.standby == Some(Standby::Copying) {
+            crate::cut::drop_unfolded(&backend, &pair, &*dir, &blob_dir)?;
+        }
         let logged = Logged::open(
             backend,
             Arc::clone(&dir),
             Arc::clone(&clock),
             options.write_log.clone(),
+            awaits,
         )?;
         let next_oid = logged.next_oid();
         let backend: Box<dyn Backend> = match &link {
@@ -892,7 +1013,7 @@ impl Store {
             None => Box::new(logged),
         };
         Self::assemble(
-            backend, next_oid, dir, clock, options, false, relocated, link,
+            backend, next_oid, dir, clock, options, false, blob_dir, link,
         )
     }
 
@@ -988,6 +1109,7 @@ impl Store {
             None => Box::new(backend),
         };
         let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let blob_dir = self::blob_dir(&dir, relocated);
         let store = Self::assemble(
             backend,
             next_oid,
@@ -995,7 +1117,7 @@ impl Store {
             Arc::new(SystemClock),
             options,
             true,
-            relocated,
+            blob_dir,
             link,
         )?;
         Ok((Arc::clone(&store.backend), next_oid))
@@ -1008,7 +1130,8 @@ impl Store {
     /// The fork tid F is the newest tid of the base at or before `at`, or
     /// its last tid without `at`. A base that holds transactions and none
     /// at or before `at` fails with `Fork`, and so does a base packed
-    /// after F. `base_blob_dir` is the blob directory of the base when it
+    /// after F, and a base that is a standby and not whole (ADR 0075).
+    /// `base_blob_dir` is the blob directory of the base when it
     /// is not `blobs` in the folder of the base.
     ///
     /// A `fork` in a directory of the base fails with `Fork`, before the
@@ -1061,6 +1184,13 @@ impl Store {
         let (opened, next_oid) = Self::open_base(&base, base_blob_dir.clone(), given)?;
         let directories = opened.directories(Some(base.clone()), base_blob_dir.clone());
         outside_bases(fork, &directories)?;
+        if opened.pair_rows()?.standby == Some(Standby::Copying) {
+            return Err(ZoeError::Fork(format!(
+                "the base {} is a standby that is not whole: it does not hold each write of its \
+                 leader yet",
+                base.display()
+            )));
+        }
         let last = opened.last_tid();
         let (tid, proof) = crate::fork::fork_point(&**opened, at.unwrap_or(last))?;
         // A pack after the fork tid can have removed the transactions at or
@@ -1318,7 +1448,7 @@ impl Store {
         let backend = RedbBackend::open_migrating(db)?;
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
-        let logged = Logged::open(backend, dir, clock, WriteLog::default())?;
+        let logged = Logged::open(backend, dir, clock, WriteLog::default(), false)?;
         logged.fold(logged.last_tid())?;
         logged.close(true);
         if logged.fold_failed() || logged.backlog_bytes() != 0 {
@@ -1469,6 +1599,7 @@ impl Store {
             None => Box::new(backend),
         };
         let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let blob_dir = self::blob_dir(&dir, relocated);
         let mut store = Self::assemble(
             backend,
             next_oid,
@@ -1476,7 +1607,7 @@ impl Store {
             Arc::new(SystemClock),
             options,
             true,
-            relocated,
+            blob_dir,
             link,
         )?;
         store.repaired = repaired;
@@ -1501,10 +1632,9 @@ impl Store {
     }
 
     /// Make a store from an open backend and the directory that holds its
-    /// lock. The blob store and the staging area share the directory.
-    /// `relocated` puts the blob directory outside it, as `open_full`
-    /// tells: the staging area stays in the store directory. `fork` is the
-    /// base of a fork, whose backend reads it.
+    /// lock. The staging area uses the directory, and so does the blob store
+    /// when `blob_dir` is that directory (`blob_dir`). The store directory is
+    /// held once. `fork` is the base of a fork, whose backend reads it.
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         backend: Box<dyn Backend>,
@@ -1513,12 +1643,16 @@ impl Store {
         clock: Arc<dyn Clock>,
         options: Options,
         read_only: bool,
-        relocated: Relocation,
+        blob_dir: Arc<dyn Dir>,
         fork: Option<ForkLink>,
     ) -> Result<Self> {
         let last_tid = backend.last_tid();
         let frames = backend.frames().clone();
         let pair = backend.pair_rows()?;
+        let leaves_pair = !pair.terms.is_empty()
+            && pair.standby.is_none()
+            && pair.solo.is_none()
+            && !(options.await_standby || read_only || fork.is_some());
         // A store in memory gives its database file a path without a
         // folder.
         let folder = dir
@@ -1530,12 +1664,6 @@ impl Store {
             .blob_dir
             .as_deref()
             .and_then(|path| std::path::absolute(path).ok());
-        // The store directory is held once. The blob store and the staging
-        // area share it.
-        let blob_dir: Arc<dyn Dir> = match relocated {
-            Some((parent, name)) => Arc::new(blob::Relocated::new(Arc::clone(&dir), parent, name)),
-            None => Arc::clone(&dir),
-        };
         let sealed = frames.is_sealed();
         let opened = Arc::new(Opened {
             backend,
@@ -1586,7 +1714,9 @@ impl Store {
             derivations: crate::derivation::Pending::default(),
             wrapping: options.encryption_key,
             outbox: crate::outbox::State::new(options.outbox_max_age),
+            notes: Arc::default(),
             pair: Mutex::new(pair),
+            leaves_pair: AtomicBool::new(leaves_pair),
         })
     }
 
@@ -1880,7 +2010,8 @@ impl Store {
 
     /// Fold every commit that the log holds into the tables, and wait for
     /// the end of that fold (ADR 0056). The commits after the call can
-    /// stay in the log.
+    /// stay in the log, and so does each commit that waits for the
+    /// confirmation of a standby.
     ///
     /// A store with nothing to fold, a read-only store included, returns
     /// at once. A store that halted, or whose fold failed, fails with
@@ -1893,7 +2024,8 @@ impl Store {
             let sequencer = self.lock_sequencer();
             (*sequencer).ok_or(ZoeError::Halted)?
         };
-        self.backend.fold(last.max(self.last_transaction()))
+        let last = last.max(self.last_committed());
+        self.backend.fold(last.min(self.backend.confirmed()))
     }
 
     /// Return the bytes of the backlog: the commits that the log holds and
@@ -1915,7 +2047,8 @@ impl Store {
 
     /// Return the current pickle of `oid` and its serial.
     pub fn load(&self, oid: Oid) -> Result<(Vec<u8>, Tid)> {
-        match self.backend.load_before(oid, Tid::MAX)? {
+        let before = Tid(self.backend.confirmed().0.saturating_add(1));
+        match self.backend.load_before(oid, before)? {
             Some(record) if !record.data.is_empty() => Ok((record.data, record.tid)),
             _ => Err(ZoeError::NotFound { oid }),
         }
@@ -1936,8 +2069,17 @@ impl Store {
         self.compression
     }
 
-    /// Return the tid of the last committed transaction.
+    /// Return the tid of the last committed transaction. A transaction that
+    /// waits for the confirmation of a standby does not count (ADR 0075,
+    /// section 3).
     pub fn last_transaction(&self) -> Tid {
+        self.last_committed().min(self.backend.confirmed())
+    }
+
+    /// Return the tid of the last transaction that the store holds with a
+    /// sync, confirmed or not. The commit path, the stream of a standby and
+    /// the leader read it: no reader gets it.
+    pub fn last_committed(&self) -> Tid {
         self.backend.last_tid()
     }
 
@@ -2250,7 +2392,6 @@ impl std::str::FromStr for Compression {
 pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]

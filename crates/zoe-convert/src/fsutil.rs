@@ -5,10 +5,9 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use zoe_core::Store;
+use zoe_core::{Standby, Store};
 
 use crate::Error;
-#[cfg(feature = "parquet")]
 use crate::blobs::LAYOUT_FILE;
 
 /// The size of the buffer of a blob copy or a blob comparison.
@@ -69,6 +68,15 @@ pub(crate) fn exists(path: &Path) -> Result<bool, Error> {
     }
 }
 
+/// Check that `store` can be a source: it is no standby whose copy or
+/// catch-up did not end. Else fail with `NotWhole`.
+pub(crate) fn whole(store: &Store) -> Result<(), Error> {
+    match store.standby() {
+        Some(Standby::Copying) => Err(Error::NotWhole),
+        _ => Ok(()),
+    }
+}
+
 /// Check that `target`, a file or a directory that a caller is about to
 /// write, is outside each directory of the open store `store`: its folder
 /// and its blob directory, and those of each base below a fork
@@ -94,7 +102,6 @@ pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Re
 /// with `InBlobDir`. A store does not record its blob directory, so a
 /// caller that does not get it finds it so. The check resolves the paths
 /// as `outside_open_store` does. It writes nothing.
-#[cfg(feature = "parquet")]
 pub(crate) fn outside_blob_dirs(target: &Path) -> Result<(), Error> {
     let file = resolved(target)?;
     for folder in file.ancestors().skip(1) {

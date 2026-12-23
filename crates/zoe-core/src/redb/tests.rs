@@ -17,7 +17,7 @@ impl RedbBackend {
     fn database(&self) -> &Database {
         match &self.db {
             Db::ReadWrite(db) => db,
-            Db::ReadOnly(_) => panic!("the store is read-only"),
+            Db::ReadOnly(_) | Db::Frozen(_) => panic!("the store is read-only"),
         }
     }
 }

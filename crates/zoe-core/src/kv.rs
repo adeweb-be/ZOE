@@ -157,17 +157,22 @@ fn refused(flavour: Flavour, row: &[u8], error: FrameError) -> ZoeError {
 }
 
 /// A row of a namespace, read and checked.
-struct Row {
+pub(crate) struct Row {
     /// The expiry of an ephemeral row, in milliseconds since the Unix
     /// epoch. A durable row has none.
-    expiry: Option<u64>,
-    value: Vec<u8>,
+    pub(crate) expiry: Option<u64>,
+    pub(crate) value: Vec<u8>,
 }
 
 /// Decode and check the stored bytes of the row `row` of `flavour`. The
 /// checksum comes first, so a flipped bit in an expiry is a corruption
 /// error, never an expired key.
-fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8], frames: &Frames) -> Result<Row> {
+pub(crate) fn decode_row(
+    flavour: Flavour,
+    row: &[u8],
+    bytes: &[u8],
+    frames: &Frames,
+) -> Result<Row> {
     let frame = frames
         .decode(flavour.space(), row, bytes)
         .map_err(|e| refused(flavour, row, e))?;
@@ -392,6 +397,11 @@ impl Store {
     /// (ADR 0064, sections 3 and 4). It holds the mutex of the outbox that a
     /// subscribe takes, from its first read of the consumers to its commit.
     ///
+    /// The step of a standby drops no consumer: its leader decides that. It
+    /// removes only messages at or before the tid of the consumers that the
+    /// stream gave last (ADR 0075). A consumer of the leader that this store
+    /// does not hold yet can need each later message.
+    ///
     /// A step that follows a write of the derivations commits with a sync
     /// also when it removes nothing, so it makes that write durable (ADR
     /// 0064, section 7). Any other empty step writes nothing.
@@ -413,12 +423,14 @@ impl Store {
         let stepped = (|| {
             let time = self.clock.now();
             // The mutex holds until the commit of the step.
-            let _outbox = outbox.then(|| self.lock_outbox());
-            let (until, stale) = if outbox {
-                let until = self.published();
-                (until, self.stale_consumers(time, until)?)
-            } else {
-                (Tid::ZERO, Vec::new())
+            let guard = outbox.then(|| self.lock_outbox());
+            let (until, stale) = match &guard {
+                Some(consumers) if self.standby().is_some() => (**consumers, Vec::new()),
+                Some(_) => {
+                    let until = self.published();
+                    (until, self.stale_consumers(time, until)?)
+                }
+                None => (Tid::ZERO, Vec::new()),
             };
             let mut write = self.backend.begin_write()?;
             let mut swept = if expiries {
@@ -435,6 +447,11 @@ impl Store {
                 return Ok(swept);
             }
             write.commit()?;
+            // A standby removes the same messages when it gets the consumers
+            // again, also those of a topic without a consumer.
+            if swept.messages > 0 || !swept.dropped.is_empty() {
+                self.note_consumers();
+            }
             Ok(swept)
         })();
         if stepped.is_err() && derived {

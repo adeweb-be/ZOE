@@ -262,3 +262,23 @@ fn the_place_of_a_pod_comes_from_its_variables_and_its_files() {
         assert!(of_pod(&wrong).unwrap_err().contains(name), "{value}");
     }
 }
+
+#[test]
+fn the_address_of_the_peer_names_the_other_pod() {
+    let root = fresh_dir("other");
+    account(&root, Identity::shared(), "token-1");
+    let place = place(&root, "site-zoe-1");
+    for address in ["site-zoe-0.site-zoe:8103", "site-zoe-0:8103"] {
+        assert_eq!(place.other(address).unwrap(), "site-zoe-0", "{address}");
+    }
+    // Its own name, the Service, another StatefulSet and an address.
+    for address in [
+        "site-zoe-1.site-zoe:8103",
+        "site-zoe:8103",
+        "zoe-0.zoe:8103",
+        "10.0.0.7:8103",
+    ] {
+        let error = place.other(address).unwrap_err();
+        assert!(error.contains("--peer"), "{address}: {error}");
+    }
+}

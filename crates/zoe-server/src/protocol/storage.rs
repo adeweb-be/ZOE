@@ -6,22 +6,27 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
-use zoe_core::Store;
+use tokio::sync::{Notify, watch};
+use zoe_core::{Store, Tid};
+use zoe_vectors::follower::Put;
 
 use super::catalog::Catalog;
 use super::compress::Compressor;
-use super::invalidation::Invalidations;
+use super::invalidation::{Commit, Invalidations, Others};
 use super::metrics::{Exported, Metrics};
 use super::pipeline::{DOWNLOADS, Places, Pool, TRANSACTIONS};
 use super::resolution::ResolutionLog;
+use super::sending::Sending;
 use super::session;
 use super::session::maintenance::Maintenance;
 use super::status::{self, Stats};
 use crate::conflicts::ConflictLog;
 use crate::defaults;
+use crate::replication::{self, Lag};
+use crate::runtime::Runtime;
 
 /// The bounds of the queues of a storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +53,15 @@ impl Queues {
         client: defaults::CLIENT_QUEUE_SIZE,
     };
 }
+
+/// What `NamedStorage::replicated` gives.
+pub(crate) type Replicated = (
+    String,
+    Weak<Store>,
+    Arc<Metrics>,
+    watch::Receiver<Tid>,
+    Places,
+);
 
 /// A store that the server serves under a name, with its counters and its
 /// invalidations. All the connections of the store share it.
@@ -93,7 +107,9 @@ pub(crate) struct NamedStorage {
     /// time, so one pack holds a thread and the next ones wait for it. A
     /// pack in its place can still wait for the sweep, which holds the lock
     /// of a pack while it closes the retention windows. That wait has no
-    /// bound in time.
+    /// bound in time. A stream of the replication port holds a share of the
+    /// place while it gives a copy, so a pack waits for the end of the copy
+    /// (ADR 0075, section 2).
     pub(super) packs: Places,
     /// The place of the writes of the clients outside a transaction
     /// (`method::Lane::Write`). The store takes one write at a time, so one
@@ -105,6 +121,9 @@ pub(crate) struct NamedStorage {
     /// The embedding provider of the store, when its keys give one (ADR
     /// 0072).
     pub(super) embedder: Option<Arc<zoe_vectors::Embedder>>,
+    /// The confirmations of the standby, when the server leads a pair (ADR
+    /// 0075).
+    confirmations: OnceLock<Arc<replication::Confirmations>>,
     /// True when the store is on a `MemVfs` of the simulator, so it has no
     /// directory to measure.
     #[cfg(feature = "sim")]
@@ -145,9 +164,10 @@ impl NamedStorage {
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
             maintenance: Arc::new(maintenance),
-            packs: Places::new(1),
+            packs: Places::shared(replication::STREAMS),
             writes: Places::new(1),
             embedder: None,
+            confirmations: OnceLock::new(),
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -196,6 +216,34 @@ impl NamedStorage {
     pub(crate) fn embedder(mut self, embedder: Option<Arc<zoe_vectors::Embedder>>) -> Self {
         self.embedder = embedder;
         self
+    }
+
+    /// Publish each commit only after a standby confirmed it, from now on. A
+    /// store waits for its standby after an open with
+    /// `Options::await_standby`, and a store that a person promoted does not
+    /// wait yet. The code of the confirmations runs on `runtime`, and
+    /// `changed` gets a permit when the standby is in sync. A storage that
+    /// followed a leader stops to be a standby in the metrics.
+    pub(crate) fn leads(&self, runtime: Arc<dyn Runtime>, changed: Arc<Notify>) {
+        self.confirmations.get_or_init(|| {
+            Arc::new(replication::Confirmations::new(
+                &self.name,
+                &self.store,
+                Arc::clone(&self.invalidations),
+                Arc::clone(&self.metrics),
+                runtime,
+                changed,
+            ))
+        });
+        if let Some(lag) = self.metrics.standby.get() {
+            lag.leads();
+        }
+    }
+
+    /// Return the confirmations of the standby, when the server leads a
+    /// pair.
+    pub(crate) fn confirmations(&self) -> Option<&Arc<replication::Confirmations>> {
+        self.confirmations.get()
     }
 
     /// Mark that the server closes a connection that stays silent, or the
@@ -248,6 +296,12 @@ impl NamedStorage {
         self.catalog.start_if_registered(&self.invalidations);
     }
 
+    /// Embed the texts of the store from now on: a server with a peer calls
+    /// it when it leads, before its first client.
+    pub(crate) fn start_follower(&self) {
+        self.catalog.start_follower(&self.invalidations);
+    }
+
     /// Write the lines of the resolution log to `log`.
     pub(crate) fn resolution_log(mut self, log: Option<Arc<ResolutionLog>>) -> Self {
         self.resolution_log = log;
@@ -271,6 +325,74 @@ impl NamedStorage {
             catalog: self.catalog.counters(),
             maintenance: Arc::clone(&self.maintenance),
             embedder: self.embedder.clone(),
+        }
+    }
+
+    /// Return what the replication port needs of the storage: its name, a
+    /// weak reference to its store, its metrics, a watch of its last
+    /// published tid and the place of its packs.
+    pub(crate) fn replicated(&self) -> Replicated {
+        (
+            self.name.clone(),
+            Arc::downgrade(&self.store),
+            Arc::clone(&self.metrics),
+            self.invalidations.watch(),
+            self.packs.clone(),
+        )
+    }
+
+    /// The maintenance mode of the storage.
+    pub(crate) fn maintenance(&self) -> &Maintenance {
+        &self.maintenance
+    }
+
+    /// The name of the storage.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The store of the storage, for the work of a standby.
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Return the store and drop the rest of the storage.
+    pub(crate) fn into_store(self) -> Arc<Store> {
+        self.store
+    }
+
+    /// What the standby of the storage knows of its leader. The first call
+    /// makes the storage a standby in the metrics.
+    pub(crate) fn lag(&self) -> &Lag {
+        self.metrics.standby.get_or_init(Lag::default)
+    }
+
+    /// Publish the last tid of the store after an apply of a standby, which
+    /// has no client. Start the catalog mirrors when the apply brought the
+    /// first registration key, and hand `vectors`, which the apply wrote, to
+    /// the vector indexes.
+    pub(crate) fn applied(&self, vectors: Vec<Put>) {
+        let (previous, tid) = (
+            self.invalidations.published(),
+            self.store.last_transaction(),
+        );
+        if tid > previous {
+            self.invalidations.publish(Commit {
+                previous,
+                tid,
+                origin: None,
+                sending: Sending::new(1, 1).0,
+                own: Vec::new(),
+                others: Others::Send(Vec::new()),
+            });
+        }
+        if self.invalidations.follower().is_none() {
+            self.start_catalog();
+        }
+        if let Some(indexes) = self.invalidations.follower().and_then(|m| m.vectors()) {
+            for put in vectors {
+                indexes.handed(put);
+            }
         }
     }
 

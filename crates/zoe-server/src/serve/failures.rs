@@ -6,8 +6,8 @@
 //! failure in a row, and at most [`LONGEST_PAUSE`]. It logs at most one line
 //! in [`LOG_PAUSE`], with the count of the failures since the last line.
 //!
-//! The accept loops of the ZEO port, of the admin port and of the MCP
-//! listener share this code.
+//! The accept loops of the ZEO port, of the admin port, of the MCP listener
+//! and of the replication port share this code.
 
 use std::io;
 use std::time::Duration;

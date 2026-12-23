@@ -24,9 +24,7 @@ pub use admin::{TableHook, table_hook};
 pub mod cli;
 pub mod conflicts;
 mod defaults;
-// Nothing calls the election yet: only its tests use it.
 #[cfg(feature = "serve")]
-#[cfg_attr(not(test), expect(dead_code))]
 mod election;
 // The extension of a transaction. `zoe replay` reads the read set from it
 // in every build, so it compiles without the feature `serve` too.
@@ -39,6 +37,8 @@ pub use protocol::fuzz;
 #[cfg(feature = "serve")]
 mod protocol;
 pub mod qdrant;
+#[cfg(feature = "serve")]
+mod replication;
 #[cfg(feature = "serve")]
 mod runtime;
 #[cfg(feature = "serve")]

@@ -1,6 +1,6 @@
 # 0075. Replication: a standby that confirms each commit, terms, promotion, the copy of a running store, and ZOE format 7
 
-Status: accepted. The acceptance took the recommendation of each open point. Card ZOE-603. It replaces the section "Tier 2 mechanics" of the specification. It adds a format name, a protocol between two servers, and options and admin calls of `zoe serve`. It amends ADR 0056 (what the fold takes), ADR 0030 (a dump of a running store) and ADR 0023 (the identity of a blob directory). The section "Open points" lists what the acceptance decided.
+Status: accepted. The acceptance took the recommendation of each open point. Card ZOE-603. It replaces the section "Tier 2 mechanics" of the specification. It adds a format name, a protocol between two servers, and options and admin calls of `zoe serve`. It amends ADR 0056 (what the fold takes), ADR 0030 (a dump of a running store) and ADR 0023 (the identity of a blob directory). The section "Open points" lists what the acceptance decided. The amendments at the end give what the build adds and changes, and they win over the sections before them.
 
 ## Context
 
@@ -205,3 +205,97 @@ In-process mode has no standby: one process holds the store and its clients.
 - A third copy of a store needs the backup: the pair has one standby.
 - A transaction whose `tpc_finish` gets no reply can be committed or not, as after a crash of one server.
 - A vote can return the serial of a commit that waits for its confirmation. A commit that builds on it comes later in the stream, so a failover loses both or none.
+
+## Amendment (ZOE-604): the messages of the stream
+
+- `hello` also says if the reader is a standby. A backup is a reader that is none.
+- `welcome` also holds the version of the stream, the last tid of the leader, its pack watermark, and whether its store is encrypted. A refusal is a fourth form of what follows: a code and a text.
+- A transaction, a blob and a set of rows can take several messages. Each message but the last one says that more follows.
+- The rows that a direct batch or a state replaces come whole, for each namespace.
+- A server refuses a reader whose version is above its own, and serves one below, when it still writes that version.
+- A storage has at most 4 streams. A write that the reader does not take for 60 seconds ends the stream.
+- Without `--tls-client-ca`, each host that reaches the port can read the stores. The reference and the guide say so.
+
+## Amendment (ZOE-605): the standby
+
+- **A store is whole or not.** The row `standby` says 2 when the store holds each write of its transactions, and 1 during a copy and during a catch-up that is too long for one write. Only a whole store can lead. A short catch-up goes in with one write, so the store stays whole.
+- **The sweep.** A standby removes expired keys by its clock, and the messages that every consumer read. The rows of the consumers carry the tid up to which they name each subscription, and the standby removes no message after it. The leader alone drops a consumer. So section 7 changes: the standby sweeps, and still embeds nothing.
+- **A backup reads the leader.** Section 9 also named the standby. A standby refuses a backup, with the code `standby`.
+- `--peer` needs `--replication-listen`, because the roles change. `--peer-tls-ca` gives the CA certificates of the peer.
+- Both servers need the same `--pack-gc`: the state of a catch-up does not say if the last pack collected garbage.
+- An encrypted standby of a plain leader holds no vector: an encrypted store has none.
+
+## Amendment (ZOE-607): the first term, a store that led outside the pair, and the questions of a start
+
+**The first leader writes term 1.** A server with a peer that leads for the first time writes term 1 into its stores before it opens its ZEO port. So each store of a pair has the row `terms`, and a store without it never had a peer.
+
+**A store that has the row `terms` and commits outside the pair writes the row `solo`.** `zoe serve` without `--peer`, `<zoe>` and each other open to write hold no commit back, so a client can see what no standby holds. The first commit after such an open writes `solo` with the last tid before it, with a sync, when the row is missing. An open that commits nothing writes no row. The return of the store then stops where commits would be lost (section 5). A store that never had a peer pays nothing.
+
+**The table of a start** (section 6), with the rows that the build adds:
+
+| Its store | The peer | What it does |
+| --- | --- | --- |
+| has no row `standby` | has the same term and no row `standby` | it waits. Two copies of one store look like this, and so do two servers that a person promoted without a contact. Of two servers that ask each other, at most one leads |
+| one of several is empty | holds this storage | it waits: a server has one role for all its storages |
+| no store has the row `terms`, and one holds a transaction | does not answer | it leads in term 1. It never had a peer, so nobody replaced it, and a person can add `--peer` to a server before the second server exists |
+
+Open point 1 stays as decided for each store with the row `terms`: without an answer, the server waits.
+
+**What counts as an answer.** A server asks its peer with a `hello` that wants no stream. A `hello` of a standby at its own port counts as an answer too: the network can be open in one direction only. A server says that it waits only after it looked for its peer for 3 seconds, because a standby that lost its leader connects again within that time.
+
+**The second question.** An answer can be old when it comes, because a person can promote the peer at the same moment. So a server that is about to lead, by the table or by a promotion, first says at its own replication port that it takes the lead, with the refusal `stopping`, and asks its peer after that. It leads only when this last answer still allows it. An answer `stopping` or `busy` never does: a server that starts waits, also without the row `terms`, and a promotion is refused. Of two servers that take the lead at the same moment, at least one goes back. A `hello` of a standby counts only when no question of the peer came after it, or in the 3 seconds before it.
+
+**The ports.** A server with a peer takes the addresses of its ZEO port and of its MCP listener at its start, and refuses each connection there until it leads. So an address that another program holds fails the start, and never a promotion.
+
+**The return of an old leader** (section 5): a server whose store is a whole standby and ends after E takes a new copy only when a pack of the new leader explains it. Else it stops and changes nothing, because its store can hold confirmed commits that the new leader does not have.
+
+**A server answers its peer in every role.** The replication port is open from the start on. A server that does not lead answers `hello` with a refusal: `standby`, `waiting` or `stopping`. The refusal carries the terms, the last tid, the row `standby` and the row `solo` of the storage, and that is what the table reads.
+
+**A restarted old leader asks before it opens its stores.** An open folds and publishes the commits of the log, also those that no standby confirmed. `Store::standing` reads what the table needs from a closed store. A server confirms the last tid of a standby only when the answer to its `hello` is `follow`.
+
+**The switchover.**
+
+1. `zoe admin promote` runs against the standby. The standby must be whole and in sync in each storage.
+2. The standby asks the leader for the lead. The leader takes no new transaction, ends those that finish, and waits until the standby confirmed its last commit in each storage.
+3. The leader closes its clients, writes the row `standby` into each store with a sync, and only then gives the lead away.
+4. The standby starts the new term and opens its ZEO port. The old leader follows it.
+
+A leader that cannot end its transactions in the time of a drain keeps the lead, and the command fails. When the connection ends after step 3, both servers are standbys and nobody leads: `zoe admin promote` on one of them ends it. It promotes a server whose peer answers and does not lead only when its last tid is not before the last tid of the peer, and its term not below the one of the peer. Else it names the other server.
+
+**`--leader-is-stopped` never replaces a leader that answers.** The server asks its peer on a new connection. A peer that leads refuses the promotion. With a standby in sync, the command without the flag gives the lead away without a loss.
+
+**The messages of the switchover.** The standby sends `lead` on the stream of each storage. The leader answers each one with `yours` and its last tid, or with `stays` and a reason. `yours` comes after the last transaction, so the standby holds it. The standby promotes itself only when it has `yours` for every storage and its last tid is that tid.
+
+**A promoted leader starts alone.** It writes the new term and the row `solo` in one write, opens its ZEO port at once, and waits for confirmations when a standby is in sync. So a failover costs no second timeout. Between the promotion and the first catch-up, one server holds the commits, as in each solo time.
+
+**A leader without a standby asks its peer.** While no standby is connected, it sends a `hello` to its peer every 2 seconds. An answer with a higher term tells it that it was replaced: it closes its clients and returns by the table of section 5. A `hello` with a higher term tells the same.
+
+**A server that stops by the table of section 5** keeps running and keeps its ZEO port closed. Its admin port and its log say why. An exit would make a service manager start it again and again.
+
+**The vectors after a promotion.** A standby that was away does not get the vectors that the leader wrote meanwhile for older texts. A promotion makes the follower of the vectors look at each text again, and it embeds only the texts without a vector. The follower of a server with a peer starts when the server leads, not before.
+
+**Known limits.**
+
+- A crash during a cut leaves a store that is not whole. It cannot lead before it followed the new leader once.
+- A promotion of several storages that a crash stops leaves the new term in some of them. The next promotion starts a term above it in all.
+- Two servers that each hold a separate copy of one store, never had a peer and do not reach each other at their first start both lead in term 1. At the first contact, each logs that the peer leads in the same term, and no store loses a commit. A start of the second server with an empty store avoids this.
+- A person who says `--leader-is-stopped` of a server that runs makes two leaders, and both can have the same term. At the first contact, the one with the lower term stops to lead. With the same term, each logs it, and a person stops one of them. Its store then stops at the table of section 5, and keeps its commits.
+- Two servers that share one Qdrant write the same collections: each server needs its own `--qdrant-prefix`.
+
+## Amendment (ZOE-610): the Lease, and a standby that is ready
+
+- **The Lease** has the name of the StatefulSet. Its annotations `zoe.dev/term` and `zoe.dev/in-sync` hold the term and the name of the standby in sync, because its spec has no field for them.
+- **`zoe admin promote` is refused with an election.** The Lease is the only referee there. To move the leader, delete its pod. A clean stop of the leader gives no hand-over: the standby takes the Lease when it expires.
+- **An empty server beside a peer with data never writes a missing Lease.** It waits until its peer answers. A server with data and a missing Lease leads, also when its peer does not answer: the step from Tier 1 needs it.
+- **`/readyz` tells if the server takes clients**, so a standby gives 503. `/readyz?standby=ok` also gives 200 on a standby that can take over now: with an election, the Lease names it as in sync, else its stream is live. The probe of the Tier 2 manifests asks this. So a rolling update stops the second server only when the first one can take its place, and a drain does the same through the disruption budget.
+- **A leader that ran alone and is lost with its disk.** A person can name the standby as in sync in the Lease. The standby then leads, and the commits that it does not hold are lost. It is the `--leader-is-stopped` of a cluster.
+- **A standby that cannot read the Lease** gives 503 on `/readyz?standby=ok`: it cannot take over then.
+- **The order of a promotion** by the Lease: say at the replication port that the server takes the lead, ask the peer, take the Lease, stop the stream, write the new term. Section 6 stops the stream first. The Lease comes first, so that a server that does not get it goes on as a standby. A commit that the standby confirms between the two steps is in its store, so the promotion keeps it. A server that does not get the Lease within 5 seconds goes back, waits a moment and tries again.
+- **A leader that starts** takes the same steps, because the peer can take the Lease at that moment. A peer that says that it leads, or that it changes its role, stops them.
+- **A leader that closed its clients**, because it had neither its standby nor the Lease, keeps its stores and its replication port open. It opens the ports of its clients again when its standby confirms, or when it wrote the Lease. Only the Lease of another leader makes it follow.
+- **A server that cannot open its stores to lead** takes no Lease for 10 seconds. The Lease ends before that, so its standby can take it.
+
+## Amendment (ZOE-609): what "equal" means after a pack
+
+- **A pack that stopped in its middle** can leave rows on the leader that the standby removed at the same watermark. Both stores answer each read at or after the watermark alike. The next pack at a later tid removes the rest.
+- **A standby that was away during a pack** packs later than its leader, after the later commits, so its pack sees more. An object that the leader collected and that a later commit writes or links again keeps its old revision on the standby. A transaction row without a record that a consumer passed since then goes on the standby and stays on the leader. All these rows are at or before the pack watermark, and the next pack removes them on both.

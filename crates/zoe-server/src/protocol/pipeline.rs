@@ -173,10 +173,13 @@ fn blocking_threads(reads: NonZeroUsize) -> usize {
 pub(crate) struct Places {
     free: Arc<Semaphore>,
     most: usize,
+    /// The permits of one place. A share takes one permit.
+    permits: u32,
 }
 
 /// The place of the thread of one transaction, of one download, of one pack
-/// or of one write. Its drop gives it back.
+/// or of one write, or a share of the place of the packs. Its drop gives it
+/// back.
 pub(crate) struct Place {
     _permit: OwnedSemaphorePermit,
 }
@@ -187,22 +190,47 @@ impl Places {
         Self {
             free: Arc::new(Semaphore::new(most)),
             most,
+            permits: 1,
+        }
+    }
+
+    /// Return one place that at most `shares` holders can share. The place
+    /// waits until no holder has a share, and a share waits while the place
+    /// is taken. Both wait in the order of arrival. So a pack waits for the
+    /// copies of the store that run, and the next copy waits for the pack.
+    pub(crate) fn shared(shares: u32) -> Self {
+        let shares = shares.max(1);
+        Self {
+            free: Arc::new(Semaphore::new(shares as usize)),
+            most: 1,
+            permits: shares,
         }
     }
 
     /// Take a place, or return `None` when none is free.
     pub(crate) fn take(&self) -> Option<Place> {
-        let permit = Arc::clone(&self.free).try_acquire_owned().ok()?;
+        let permit = Arc::clone(&self.free)
+            .try_acquire_many_owned(self.permits)
+            .ok()?;
         Some(Place { _permit: permit })
     }
 
     /// Wait for a place, in the order of the first polls. The drop of the
     /// future ends the wait and takes no place.
     fn wait(&self) -> impl Future<Output = Place> + Send + 'static {
+        self.permits(self.permits)
+    }
+
+    /// Wait for a share of a place that `shared` made, as `wait` does.
+    pub(crate) fn share(&self) -> impl Future<Output = Place> + Send + 'static {
+        self.permits(1)
+    }
+
+    fn permits(&self, permits: u32) -> impl Future<Output = Place> + Send + 'static {
         let free = Arc::clone(&self.free);
         async move {
             let permit = free
-                .acquire_owned()
+                .acquire_many_owned(permits)
                 .await
                 .expect("the places of the server never close");
             Place { _permit: permit }
@@ -925,9 +953,16 @@ impl Calls {
         } else if let Some(places) = places {
             // The first poll takes a free place, or a turn behind the calls
             // that wait. So the places go in the order of arrival.
-            let mut place = Box::pin(places.wait());
-            let first = poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await;
             let packs = lane == method::Lane::Pack;
+            let steady = packs.then(|| session.steady()).flatten();
+            let place = places.wait();
+            let mut place = Box::pin(async move {
+                if let Some(steady) = steady {
+                    steady.await;
+                }
+                place.await
+            });
+            let first = poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await;
             let stopping = self.stopping.clone();
             let work = move |place: Option<Place>| {
                 let _mark = mark;

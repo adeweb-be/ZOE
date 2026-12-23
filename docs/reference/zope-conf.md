@@ -184,8 +184,12 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `mcp-principal-inactive` | `--mcp-principal-inactive` | If true, the principal of the listener sees inactive content. The default is false. It needs `mcp-principal`. |
 | `mcp-principal-history` | `--mcp-principal-history` | If true, the principal of the listener reads a tid before the last published tid. The default is false. It needs `mcp-principal`. |
 | `mcp-answers-memory` | `--mcp-answers-memory` | The most bytes of each answer cache of the MCP listener, such as `64MB`. The default is 64MB. 0 turns the caches and their tools off. |
+| `replication-listen` | `--replication-listen` | The address of the replication port, which `zoe backup --server` reads. Without it, the server opens no replication port. It takes the TLS keys of the ZEO port. An encrypted store needs `tls-cert` and `tls-key` there. |
+| `peer` | `--peer` | The replication port of the other server of a pair, as `HOST:PORT`. The server asks its peer at its start, then leads, waits, or follows as [a standby](../guide/server.md#a-standby). A server whose stores are empty follows. It needs `replication-listen`, and refuses `shared-blob-dir`, `read-only` and a fork. |
+| `peer-tls-ca` | `--peer-tls-ca` | The CA certificates that the certificate of the peer must chain to, as PEM. With it or with `tls-cert`, the connection to the peer speaks TLS. Without it, the CA certificates of the system. It needs `peer`. |
+| `replication-timeout` | `--replication-timeout` | The longest time that a leader waits for its standby, in whole seconds, 1 or more. The default is 5. Past it, the server acknowledges the commits alone. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
-| `election` | `--election` | What decides which server of a pair leads: `kubernetes`, for one Lease in the namespace of the pod. Without it, a person decides, with `zoe admin promote`. It needs `peer`. |
+| `election` | `--election` | What decides which server of a pair leads: `kubernetes`, for one Lease in the namespace of the pod. Without it, a person decides, with `zoe admin promote`. It needs `peer`, whose host starts with the name of the other pod. |
 | `invalidation-queue-size` | `--invalidation-queue-size` | The most transactions that `getInvalidations` covers. |
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |
 | `client-queue-size` | `--client-queue-size` | The most messages that wait for one client. |

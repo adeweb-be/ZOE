@@ -37,6 +37,7 @@ use crate::format::vectors::{
 };
 use crate::format::{Codec, Compression, Frames, KeySpace, text};
 use crate::store::Store;
+use crate::stream::Derived;
 use crate::types::{Oid, Tid};
 
 /// The most rows that one read of a scan holds.
@@ -476,6 +477,32 @@ pub(crate) fn rows_of_delta(table: &dyn Backend, delta: &[u8]) -> Result<(u64, u
     }
 }
 
+/// The rows of the vectors of one text delta for one model
+/// (`Store::stored_vectors`).
+pub(crate) struct StoredRows {
+    /// The key of the delta.
+    delta: Vec<u8>,
+    /// The first bytes of the key of each row.
+    prefix: Vec<u8>,
+    /// The start and the end of each passage.
+    offsets: Vec<(u32, u32)>,
+    /// The key and the frame of each row.
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl StoredRows {
+    /// Return the put of the vectors.
+    pub(crate) fn write(&self) -> VectorWrite<'_> {
+        VectorWrite::Put {
+            delta: &self.delta,
+            prefix: &self.prefix,
+            offsets: &self.offsets,
+            rows: &self.rows,
+            before_commit: None,
+        }
+    }
+}
+
 impl Store {
     /// Put the vectors of the text delta of `rid` in `index` of `catalog`
     /// at `tid`, for `model`, in place of the vectors of the delta and the
@@ -557,6 +584,7 @@ impl Store {
             before_commit: hook.as_deref(),
         })?;
         self.derivations.mark();
+        self.note_vectors(catalog, index, rid, tid, model);
         Ok(())
     }
 
@@ -617,7 +645,7 @@ impl Store {
     ) -> Result<()> {
         check_index(index)?;
         check_model(model)?;
-        let snapshot = self.text_snapshot(before);
+        let snapshot = self.text_view(before);
         let clear =
             self.text_clears
                 .newest_before(self, &text::clear_prefix(catalog, index), snapshot)?;
@@ -811,6 +839,25 @@ impl Store {
             return Err(ZoeError::Unsupported("an encrypted store takes no vector"));
         }
         self.check_quota()?;
+        let put = self.stored_vectors(catalog, index, rid, tid, model, payloads)?;
+        self.backend.write_vectors(&put.write())?;
+        self.derivations.mark();
+        self.note_vectors(catalog, index, rid, tid, model);
+        Ok(())
+    }
+
+    /// Return the rows of the vectors of a text delta for `model`, from
+    /// their stored payloads, ready for a write. Payloads that no put
+    /// writes are `InvalidVector`.
+    pub(crate) fn stored_vectors(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        tid: Tid,
+        model: &str,
+        payloads: &[Vec<u8>],
+    ) -> Result<StoredRows> {
         let (delta, prefix) = keys_of(catalog, index, rid, tid, model)?;
         let mut offsets = Vec::with_capacity(payloads.len());
         let mut shape = None;
@@ -840,7 +887,7 @@ impl Store {
             offsets.push((vector.start, vector.end));
         }
         let frames = self.backend.frames();
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = payloads
+        let rows = payloads
             .iter()
             .zip(0u32..)
             .map(|(payload, number)| {
@@ -855,15 +902,23 @@ impl Store {
                 (key, frame)
             })
             .collect();
-        self.backend.write_vectors(&VectorWrite::Put {
-            delta: &delta,
-            prefix: &prefix,
-            offsets: &offsets,
-            rows: &rows,
-            before_commit: None,
-        })?;
-        self.derivations.mark();
-        Ok(())
+        Ok(StoredRows {
+            delta,
+            prefix,
+            offsets,
+            rows,
+        })
+    }
+
+    /// Note a put of the vectors of a delta for the streams of the store.
+    fn note_vectors(&self, catalog: Oid, index: &str, rid: i32, tid: Tid, model: &str) {
+        self.notes.derived(|| Derived::Vectors {
+            catalog,
+            index: index.to_owned(),
+            rid,
+            tid,
+            model: Some(model.to_owned()),
+        });
     }
 
     /// Check every row of `vectors`, for `zoe verify` (ADR 0071, section

@@ -24,7 +24,6 @@ import ast
 import tomllib
 from pathlib import Path
 
-import pytest
 import yaml
 
 DEPLOY = Path(__file__).resolve().parents[1]
@@ -182,11 +181,6 @@ def test_zoe_serve_has_the_options_of_the_files():
     assert used - PAIR <= options()
 
 
-@pytest.mark.xfail(
-    reason="zoe serve does not have the options of a server with a peer yet",
-    raises=AssertionError,
-    strict=True,
-)
 def test_zoe_serve_has_the_options_of_a_pair():
     assert options() >= PAIR
 
