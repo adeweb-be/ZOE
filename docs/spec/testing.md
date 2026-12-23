@@ -84,7 +84,8 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 
 The rest is not built.
 
-- Phase 5, a `kind` cluster: a leader killed during a commit, a follower promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.
+- Phase 5, the simulator: two servers and their clients with kills, partitions, pauses and wrong clocks at each step of a commit, a copy, a promotion and a return (ADR 0075). No acknowledged commit is lost, and the two stores are equal at the end.
+- Phase 5, a `kind` cluster: a leader killed during a commit, a lost node, a promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.
 - Phase 9: the conformance suites on a single-node FoundationDB.
 
 ## G. Operations
