@@ -321,7 +321,7 @@ pub(crate) struct PackState {
     /// The highest tid of a pack that raised the watermark since the open.
     began: AtomicU64,
     /// The highest tid of a pack of the leader that this standby must run,
-    /// since the open.
+    /// or `Tid::ZERO`.
     due: AtomicU64,
     /// The waiter of the pauses between two steps, from the store clock.
     /// The open makes it, and the store keeps it for its life, so a wake
@@ -559,6 +559,10 @@ impl PackState {
     /// Note that the store holds what a whole pack at `tid` leaves.
     pub(crate) fn end(&self, tid: Tid) {
         self.ended.fetch_max(tid.0, Ordering::AcqRel);
+        let done = |due| (due <= tid.0).then_some(0);
+        let _ = self
+            .due
+            .try_update(Ordering::AcqRel, Ordering::Acquire, done);
     }
 
     /// Return the tid of the last whole pack since the open, or
@@ -671,7 +675,7 @@ impl Store {
     /// after it.
     pub fn missed_pack(&self) -> Option<Tid> {
         let due = Tid(self.packing.due.load(Ordering::Acquire));
-        (due > self.packing.ended()).then_some(due)
+        (due > Tid::ZERO).then_some(due)
     }
 
     /// Return the handle that ends the pause between two steps of a pack

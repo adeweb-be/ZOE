@@ -116,6 +116,9 @@ pub struct Apply {
     write: usize,
     /// True for the copy of a store that was empty before it.
     fresh: bool,
+    /// True until the first `Packed`, when the store was not empty: the
+    /// leader then tells of its last pack, which the store can have run.
+    repeats: bool,
     /// The tid of the last consumers that the stream gave, or `Tid::ZERO`.
     consumers: Tid,
     /// The blob files whose transaction or kept revision did not come yet.
@@ -305,6 +308,7 @@ impl Store {
             held,
             write,
             fresh: empty,
+            repeats: !empty,
             consumers: Tid::ZERO,
             files: BTreeMap::new(),
             blobs: BTreeMap::new(),
@@ -342,8 +346,9 @@ impl Store {
         let mut packs = Packs::new();
         for part in parts {
             if let Streamed::Packed { tid, garbage } = part {
-                // The leader tells of its last pack after each state.
-                if tid > self.packing.ended() {
+                // Any later pack is a new one, also at the tid of the pack
+                // before it: it can remove more.
+                if !std::mem::take(&mut apply.repeats) || tid > self.packing.ended() {
                     self.packing.owes(tid);
                     packs.push((tid, garbage));
                 }
@@ -380,7 +385,7 @@ impl Store {
                 // `Packed` asks for that pack. A commit after the state can
                 // link an object that only the pack of the leader kept. A
                 // copy holds what the pack left until then.
-                if !std::mem::take(&mut apply.fresh) {
+                if !std::mem::take(&mut apply.fresh) && watermark > self.packing.ended() {
                     self.packing.owes(watermark);
                 }
                 (apply.phase, apply.size) = (Phase::Live, 0);
