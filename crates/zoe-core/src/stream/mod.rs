@@ -655,7 +655,7 @@ impl Store {
             if stream.pending.lost {
                 continue;
             }
-            self.pack_after_state(stream)?;
+            self.pack_after_state(stream, from)?;
             // The commits after the snapshot keep their notes: the live part
             // can come too late for them.
             let after = stream
@@ -677,9 +677,13 @@ impl Store {
     /// pack. A commit that waits for its confirmation is after the state, and
     /// the pack kept what it links. So the reader packs after each commit that
     /// the store holds now. A pack that did not end tells of itself at its
-    /// end.
-    fn pack_after_state(&self, stream: &mut Stream) -> Result<()> {
+    /// end. A copy, which starts at `Tid::ZERO`, holds what a pack left that
+    /// ended before it.
+    fn pack_after_state(&self, stream: &mut Stream, from: Tid) -> Result<()> {
         let tid = self.backend.pack_watermark()?;
+        if from == Tid::ZERO && self.packing.ended() >= tid {
+            return Ok(());
+        }
         let told = stream
             .pending
             .packed

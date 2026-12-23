@@ -194,6 +194,41 @@ fn a_pack_that_stopped_is_open_until_a_pack_ends() {
     assert_eq!(standby.missed_pack(), None);
 }
 
+/// A copy holds the garbage that a stopped pack of the leader left. The pack
+/// that ends at the same tid removes it on both stores.
+#[test]
+fn a_copy_of_a_store_with_an_open_pack_packs_after_the_end_of_that_pack() {
+    let options = || Options {
+        pack_step: 1,
+        ..held_options()
+    };
+    let vfs = MemVfs::new();
+    let leader = open(&vfs, options());
+    let [_, last] = commit_small(&leader);
+    let stopped = leader.pack_until(last, || true);
+    assert!(matches!(stopped, Err(ZoeError::Closed)), "{stopped:?}");
+    let crashed = vfs.durable_copy();
+
+    let copy = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &copy);
+    assert_eq!(feed(&mut link, &leader, &copy), []);
+    assert_same(&leader, &copy, true, "the copy");
+    assert_eq!(copy.missed_pack(), None);
+    leader.pack(last).unwrap();
+    assert_eq!(feed(&mut link, &leader, &copy), [(last, true)]);
+    assert_same(&leader, &copy, true, "the pack after the copy");
+
+    // After an open, the leader does not know that its pack stopped. The
+    // copy packs, and the next pack of the leader leaves the same rows.
+    let leader = open(&crashed, options());
+    let copy = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &copy);
+    assert_eq!(feed(&mut link, &leader, &copy), [(last, true)]);
+    leader.pack(last).unwrap();
+    feed(&mut link, &leader, &copy);
+    assert_same(&leader, &copy, true, "the pack after the open");
+}
+
 /// Check that the pack of a standby keeps the object that a commit during the
 /// pack of its leader linked again. The commit waits for its confirmation.
 /// With `away`, the standby comes back after the pack.

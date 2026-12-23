@@ -358,13 +358,12 @@ impl Store {
             if ends {
                 let parts = std::mem::take(&mut apply.waiting);
                 let watermark = self.write_parts(apply, parts, true)?;
-                if std::mem::take(&mut apply.fresh) {
-                    // The leader gave what its pack left.
-                    self.packing.end(watermark);
-                }
                 // `Packed` asks for that pack. A commit after the state can
-                // link an object that only the pack of the leader kept.
-                self.packing.owes(watermark);
+                // link an object that only the pack of the leader kept. A
+                // copy holds what the pack left until then.
+                if !std::mem::take(&mut apply.fresh) {
+                    self.packing.owes(watermark);
+                }
                 (apply.phase, apply.size) = (Phase::Live, 0);
             }
         }

@@ -337,7 +337,7 @@ A pack removes rows without a transaction, so the last tids of two stores do not
 - **A promotion after the loss of the leader waits for no pack.** A new leader that did not end its pack keeps its lower watermark, and its old leader then takes a new copy. So a crash during a pack can cost a copy.
 - **A stop ends a pack in its mark.** The pack looks at its stop each 1,024 objects or rows that it reads, in the mark and in the scans of its batches. The mark removes nothing and writes no row, the watermark included. Only the fold of the log and the close of the windows that are due come before it. A server that takes the lead or stops waits for a moment, not for the mark. `Store::pack_until` keeps the stop between two steps.
 - **`Packed` comes after the last commit of the store**, also one that waits for its confirmation. The pack kept what that commit links, and a standby that packs without it loses the object.
-- **`Packed` also comes after each state**, for the last pack that ended. The state is as of the confirmed tid, and has the watermark. A commit that waits comes after it. So a standby that was away packs on `Packed`, and never at the end of the state. The message and its place in the live part are those of section 2.
+- **`Packed` also comes after each state**, for the last pack that ended. The state is as of the confirmed tid, and has the watermark. A commit that waits comes after it. So a standby that was away packs on `Packed`, and never at the end of the state. A copy from the start holds what a pack left, so it gets no `Packed` for a pack that the leader saw end. The message and its place in the live part are those of section 2.
 
 **Known limits.**
 

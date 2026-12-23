@@ -291,7 +291,7 @@ In `crates/zoe-core/src/`:
 - A stream gives content, never a stored frame: its reader can hold another key.
 - The rows `Consumers` carry the last published tid, and hold each subscription with a position before it. So read that tid, then the rows or their snapshot, under the mutex of the outbox. Without the mutex, a subscribe writes an older position after the read, and a standby removes its messages.
 - A write that changes the consumers, and a sweep step that removed messages, notes the consumers. A standby removes a message only after such a note.
-- A stream gives `Packed` after each commit that the store holds at the end of the pack, also one that waits for its confirmation (`last_committed`, never `last_transaction`). Such a commit can link an object that the pack then kept, and a standby that packs without it loses the object. After a state, the same holds for the last pack. So a standby never packs at the end of a state.
+- A stream gives `Packed` after each commit that the store holds at the end of the pack, also one that waits for its confirmation (`last_committed`, never `last_transaction`). Such a commit can link an object that the pack then kept, and a standby that packs without it loses the object. After a state, the same holds for the last pack, except in a copy after a pack that the leader saw end: the copy holds what that pack left. So a standby never packs at the end of a state.
 - A write that raises the watermark of a pack calls `PackState::begin` first, and only the end of the pack calls `end`. Else a leader gives its lead to a standby that packed less.
 
 ### The apply of a standby
