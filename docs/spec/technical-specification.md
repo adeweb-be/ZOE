@@ -773,7 +773,7 @@ An S3 blob store (not built) uploads at `tpc_finish`.
 `--admin-listen` opens the admin port, a small HTTP/1.1 server for a supervisor, Prometheus, the change feed and the admin calls. It binds with the ZEO port, before the stores open, so the probes get an answer during a long open. It never speaks ZEO, and it answers until the end of a stop.
 
 - `GET /healthz` tells that every store is open.
-- `GET /readyz` tells that the server can take clients: every store is open and loaded its last tid, no store held a lock after its open, no storage drains or is drained (see "Modes"), and no stop signal came. A standby never takes clients, so it gives 503, also when it is in sync.
+- `GET /readyz` tells that the server can take clients: every store is open and loaded its last tid, no store held a lock after its open, no storage drains or is drained (see "Modes"), and no stop signal came. A standby never takes clients, so it gives 503, also when it is in sync. `GET /readyz?standby=ok` also gives 200 on a standby that can take the place of its leader now: with `--election`, the Lease names it as in sync, else its stream is live. The probe of the Tier 2 manifests asks this.
 
 The port has no authentication and stays plain HTTP, and the feed gives the user and the description of each transaction. So it belongs on a private address, and it refuses the requests of a web page (ADR 0062, third amendment). The streams of the feed have places of their own (`--feed-connections`), so they never hold a probe. [Admin port](../reference/metrics.md#admin-port) gives the bounds, the statuses and the bodies.
 
@@ -1234,11 +1234,11 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 
 ### Tier 2 manifest essentials
 
-- `StatefulSet` with `replicas: 2`, `podManagementPolicy: Parallel`, a `volumeClaimTemplate` for each pod, and an anti-affinity that keeps the pods on two nodes. A standby is alive and never ready, so the update strategy is `OnDelete`: a person deletes the standby, then the leader.
+- `StatefulSet` with `replicas: 2`, `podManagementPolicy: Parallel`, a `volumeClaimTemplate` for each pod, and an anti-affinity that keeps the pods on two nodes. The `readinessProbe` asks `/readyz?standby=ok`, so a ready pod leads or can lead now. The update strategy is `RollingUpdate`: it stops the second server only when the first one is ready.
 - A configuration file for each pod in one `ConfigMap`. The files differ in `peer`.
 - A headless `Service` that publishes the pods that are not ready. The clients list the names of both pods.
 - A `ServiceAccount` and a `Role` with `get` and `update` on the one Lease, and `create` on Leases, which Kubernetes cannot limit to a name. The servers make the Lease: it lives as long as the volumes, not as long as the manifests.
-- `PodDisruptionBudget` with `minAvailable: 1`: a drain never evicts the leader.
+- `PodDisruptionBudget` with `minAvailable: 1`: a drain evicts the leader only while its standby is in sync, and never the only ready server.
 - A `NetworkPolicy` that opens the replication port to the two pods only.
 
 ### Tier 2 mechanics

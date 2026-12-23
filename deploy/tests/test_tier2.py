@@ -4,13 +4,13 @@
 leader and a standby:
 
 - a `StatefulSet` of two pods on two nodes, each with its own volume, and a
-  configuration file for each pod that names the other one as its peer. A
-  person deletes a pod to update it, because a standby is never ready;
+  configuration file for each pod that names the other one as its peer. A pod
+  is ready when it leads, and when it can take the place of the leader now;
 - a headless `Service` whose DNS gives the address of both pods, also of a
   pod that is not ready, and a second one for the admin port;
 - a `Role` with the rights on one Lease, and its binding to the service
   account of the pods;
-- a `PodDisruptionBudget` that keeps the ready pod, which is the leader;
+- a `PodDisruptionBudget` that keeps one ready pod;
 - a `NetworkPolicy` that opens the replication port to the pair only, and
   leaves the way out open: a server that cannot reach the API server never
   leads.
@@ -119,7 +119,7 @@ def test_the_objects():
 def test_the_statefulset_runs_two_servers_that_start_together():
     spec = one("StatefulSet")["spec"]
     assert spec["replicas"] == 2
-    # With OrderedReady, a pod waits for a standby, which is never ready.
+    # With OrderedReady, zoe-1 does not start while zoe-0 waits for it.
     assert spec["podManagementPolicy"] == "Parallel"
     assert spec["selector"]["matchLabels"] == SERVER
     assert SERVER.items() <= spec["template"]["metadata"]["labels"].items()
@@ -131,18 +131,24 @@ def test_no_third_server_starts():
     assert sorted(one("ConfigMap")["data"]) == ["zoe-0.toml", "zoe-1.toml"]
 
 
-def test_an_update_waits_for_a_person():
-    # A standby is never ready, so RollingUpdate stops after one pod.
-    strategy = one("StatefulSet")["spec"]["updateStrategy"]
-    assert strategy == {"type": "OnDelete"}
+def test_an_update_replaces_a_server_only_when_the_other_one_is_ready():
+    spec = one("StatefulSet")["spec"]
+    # One pod at a time, and no partition that leaves a pod behind.
+    assert spec["updateStrategy"] == {"type": "RollingUpdate"}
 
 
-def test_a_standby_lives_although_it_is_not_ready():
-    # /healthz gives 200 on a standby, and /readyz gives 503.
+def test_a_standby_is_ready_when_it_can_take_the_place_of_the_leader():
+    # Without `standby=ok`, /readyz gives 503 on each standby. An update then
+    # stops after one pod, and a drain never evicts the leader.
+    ready = {**container("tier1")["readinessProbe"]}
+    ready["httpGet"] = {"path": "/readyz?standby=ok", "port": "admin"}
+    assert container()["readinessProbe"] == ready
+
+
+def test_a_standby_that_copies_the_stores_lives():
+    # /healthz gives 200 on it, and /readyz gives 503.
     for probe in ("startupProbe", "livenessProbe"):
         assert container()[probe]["httpGet"] == {"path": "/healthz", "port": "admin"}
-    ready = container()["readinessProbe"]["httpGet"]
-    assert ready == {"path": "/readyz", "port": "admin"}
 
 
 def test_the_two_servers_run_on_two_nodes():
@@ -264,10 +270,11 @@ def test_the_pods_have_the_role():
     assert pod()["serviceAccountName"] == account
 
 
-def test_a_drain_never_evicts_the_leader():
+def test_a_drain_leaves_one_ready_server():
     spec = one("PodDisruptionBudget")["spec"]
-    # Only the leader is ready. `maxUnavailable` would let a drain evict the
-    # leader while the StatefulSet has one replica.
+    # `maxUnavailable: 1` lets a drain evict the only server while the
+    # StatefulSet has one replica. A `unhealthyPodEvictionPolicy` of
+    # `AlwaysAllow` lets it evict a leader that is not ready.
     assert spec == {"minAvailable": 1, "selector": {"matchLabels": SERVER}}
 
 
@@ -306,7 +313,6 @@ def test_the_server_runs_as_in_tier_1():
         "args",
         "startupProbe",
         "livenessProbe",
-        "readinessProbe",
         "resources",
         "securityContext",
         "volumeMounts",

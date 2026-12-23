@@ -52,11 +52,11 @@ The manifests hold no backup job. `zoe backup --path` opens the store itself, an
 Tier 2 is a pair of `zoe serve`, a leader and a standby (ADR 0075). It has the objects, the names and the labels of Tier 1, and `tier2/rbac.yaml` with the right on the Lease `zoe`, which decides who leads. [The guide](../docs/guide/deploy-kubernetes.md#a-pair-of-servers) gives the steps, the clients and the failover. The manifests differ from Tier 1 where the pair needs it:
 
 - **A configuration file for each pod.** The two pods share one template, and each one needs the address of the other. `ZOE_CONFIG` holds `$(POD_NAME)`, which Kubernetes replaces, so each pod reads its own file, and a third pod finds none. The image needs no shell.
-- **A standby is never ready.** `/readyz` gives 503 on it, and `/healthz` 200. The next four points follow from it.
-- **`podManagementPolicy: Parallel`.** With `OrderedReady`, `zoe-1` does not start while `zoe-0` is a standby.
-- **`updateStrategy: OnDelete`.** `RollingUpdate` replaces `zoe-1` first, also when it leads, and then waits for a pod that never gets ready. A person deletes the standby, then the leader.
-- **`minAvailable: 1`.** A drain evicts the standby and never the leader. A person moves the leader.
-- **The headless Service publishes the pods that are not ready.** The clients and the servers need the address of the standby before it leads.
+- **A ready pod can serve now.** The readiness probe asks `/readyz?standby=ok`, which gives 200 on the leader, and on the standby that the Lease names as in sync. `/readyz` alone gives 503 on each standby. The next two points follow from it.
+- **`updateStrategy: RollingUpdate`.** Kubernetes replaces `zoe-1`, and replaces `zoe-0` only when `zoe-1` is ready. No `minReadySeconds`: the leader waits for the confirmations of its standby before it names it in the Lease. Kubernetes 1.36 and older do not look at `zoe-0` before they replace `zoe-1`, so the guide checks both pods first.
+- **`minAvailable: 1`.** A drain evicts the leader only while its standby is in sync. `maxUnavailable: 1` gives the same with two replicas, but with `replicas: 1`, a step on the way from Tier 1, it lets a drain evict the only server.
+- **`podManagementPolicy: Parallel`.** With `OrderedReady`, `zoe-1` does not start before `zoe-0` is ready, and `zoe-0` can need `zoe-1` to get ready.
+- **The headless Service publishes the pods that are not ready.** Two servers that start look for each other before one of them is ready.
 - **The Lease is not in the manifests.** The servers make it, because it must live as long as the volumes. A delete of the manifests that removes it lets an old leader come back with an old state. So the Role gives `create`, in a rule of its own: Kubernetes cannot limit it to a name.
 - **No TLS on the replication port.** The certificates come from the site, and the ZEO port takes them too. The NetworkPolicy lets only the pair reach the port. The ConfigMap holds the keys as comments.
 - **No rule for the traffic that the pods send.** A wrong address of the API server in such a rule stops the election without a word.

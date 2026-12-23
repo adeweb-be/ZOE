@@ -93,7 +93,7 @@ Tier 2 is a pair of `zoe serve`: a leader, which takes the clients, and a standb
 | `services.yaml` | the headless Service `zoe`, whose DNS gives the address of both pods, and the headless Service `zoe-admin` on the admin port |
 | `rbac.yaml` | the ServiceAccount `zoe`, the Role `zoe` with its rights on the Lease `zoe`, and their RoleBinding |
 | `servicemonitor.yaml` | the ServiceMonitor `zoe`, which scrapes `/metrics` of both servers |
-| `poddisruptionbudget.yaml` | the PodDisruptionBudget `zoe`, with `minAvailable: 1`: the leader stays |
+| `poddisruptionbudget.yaml` | the PodDisruptionBudget `zoe`, with `minAvailable: 1`: one ready server stays |
 | `networkpolicy.yaml` | the NetworkPolicy `zoe`, which opens the ZEO port to every client, the replication port to the pair, and the admin port as in Tier 1 |
 
 Before you apply them, set the same values as [for one server](#before-you-apply-them). Then:
@@ -104,15 +104,15 @@ Before you apply them, set the same values as [for one server](#before-you-apply
 - The pair needs two nodes. A rule of the StatefulSet keeps the pods apart, so on one node the second pod waits.
 - Leave `replicas` at 2. A leader has one standby, and a third pod has no configuration file.
 
-After `kubectl apply -n NAMESPACE -f deploy/tier2/`, one pod is ready and the other one is not:
+After `kubectl apply -n NAMESPACE -f deploy/tier2/`, one pod leads and gets ready. The other one copies the stores, then it is ready too:
 
 ```text
 NAME    READY   STATUS
 zoe-0   1/1     Running
-zoe-1   0/1     Running
+zoe-1   1/1     Running
 ```
 
-**The ready pod is the leader. A standby is never ready**, because it takes no client. It is healthy: its liveness probe passes. An alert on a pod that is not ready, or on a StatefulSet with fewer ready pods than replicas, fires for this pair all the time. Leave the pair out of such an alert, and give one to `zoe_replication_in_sync` (see [Monitoring](monitoring.md)).
+**A ready pod leads, or can take the place of the leader now.** The readiness probe asks `/readyz?standby=ok` for this. [The Lease](#who-leads) tells which pod leads. A pod that runs and stays at `0/1` starts, copies the stores, catches up, or cannot follow the leader, and its log says which. Meanwhile, nobody can take the place of the other one.
 
 ### The two addresses in `zope.conf`
 
@@ -196,7 +196,24 @@ A leader whose container starts again before the standby takes the Lease leads a
 kubectl annotate lease zoe -n NAMESPACE zoe.dev/in-sync=zoe-1
 ```
 
-The standby then takes the Lease within some seconds, when its copy is whole. **This loses the commits that the standby does not hold**: those since the old leader went on alone. Start the clients again, without the files of their client caches: a client refuses a server that is behind it. When the old leader comes back after all, it changes nothing and opens no ZEO port, because its store holds the lost commits. Its log says so.
+The standby then takes the Lease within some seconds, when its copy is whole. **This loses the commits that the standby does not hold**: those since the old leader went on alone. [What is at stake](#what-is-at-stake) tells how to see them first. Start the clients again, without the files of their client caches: a client refuses a server that is behind it. When the old leader comes back after all, it changes nothing and opens no ZEO port, because its store holds the lost commits. Its log says so.
+
+#### What is at stake
+
+Compare two times before you name a standby that is not in sync. The commits between them are lost:
+
+- **The last commit that the standby holds.** Its last tid holds the time of the commit, in UTC. Read the tid on the admin port of the standby, and give it to the Python of a Plone instance:
+
+  ```sh
+  kubectl port-forward pod/zoe-1 8101 -n NAMESPACE
+  # In a second terminal:
+  curl -s http://127.0.0.1:8101/metrics | grep zoe_replication_applied_tid
+  python -c 'from persistent.TimeStamp import TimeStamp; print(TimeStamp((TID).to_bytes(8, "big")))'
+  ```
+
+- **The end of the old leader.** `spec.renewTime` of the Lease is its last sign of life there. It can have served longer when the API server was away: its log and its last metrics tell.
+
+Prometheus tells how many commits these are, when it scraped the old leader: take the last value of its `zoe_commits_total`, less the value when its `zoe_replication_in_sync` became 0. The counter starts at 0 again with each start of the server, and the commits after the last scrape are not in it. What these commits changed is on the lost volume only. The access log of the site can tell who wrote in that time.
 
 ### Move the leader
 
@@ -208,21 +225,28 @@ kubectl delete pod zoe-0 -n NAMESPACE
 
 The leader ends the commits that it received, for `shutdown-timeout` at most, then the failover above follows. The site waits for some seconds and loses no commit. The pod starts again as the standby. `zoe admin promote` does not work here: the Lease alone decides, and the command says so.
 
-When the Lease names no standby, do not delete the pod. The site would stop until the same pod is back.
+When the Lease names no standby, do not delete the pod. The site would stop until the same pod is back. Nothing refuses this command.
 
-**A drain of a node** evicts the standby at once. It never evicts the leader: the PodDisruptionBudget refuses, and `kubectl drain` tries again. Move the leader as above, and the drain goes on.
+**A drain of a node** moves the leader by itself. The PodDisruptionBudget keeps one ready server, so it lets the drain evict the leader only while the standby is in sync. Until then, it refuses, and `kubectl drain` tries again. It refuses the second node in the same way until the first server is ready again. On a cluster with two nodes, this is after `kubectl uncordon` of the first one.
 
 ### Update the pair
 
-An update takes one failover. Kubernetes does not replace the pods by itself, because it cannot know which one leads. `kubectl rollout restart` changes no pod here.
+Kubernetes replaces one pod at a time: `zoe-1` first, then `zoe-0` when `zoe-1` is ready. So an update takes one failover when `zoe-0` leads, and two when `zoe-1` leads. The site waits for some seconds at each one, and loses no commit.
 
-1. Change the image, or a setting in both files of the ConfigMap, and apply the directory. No pod changes.
-2. Delete the pod of the standby. It starts with the new image and catches up. Meanwhile, the leader runs alone.
-3. Wait until the Lease names the standby again.
-4. Delete the pod of the leader. The standby takes its place.
-5. Wait until the Lease names a standby again. Both pods are new.
+1. Check that both servers are ready. When one is not, repair it first:
 
-**Always update the standby first.** A newer standby can follow an older leader. A newer leader can refuse an older standby, and then runs alone until the standby is updated too.
+   ```sh
+   kubectl rollout status statefulset/zoe -n NAMESPACE --timeout=10s
+   ```
+
+2. Change the image, or a setting in both files of the ConfigMap, and apply the directory. A change of the ConfigMap alone replaces no pod: `kubectl rollout restart statefulset/zoe -n NAMESPACE` does.
+3. Wait for the end: `kubectl rollout status statefulset/zoe -n NAMESPACE`.
+
+**Do not skip step 1.** Kubernetes 1.36 and older replace `zoe-1` without a look at `zoe-0`. When `zoe-1` leads alone, the site stops until this pod is back, and with an image that does not start, it stays down until you apply the old image.
+
+When the new `zoe-1` does not get ready, the update stops, and `zoe-0` leads alone. Apply the old image again, and Kubernetes replaces `zoe-1` once more.
+
+**The way back to an older version** can stop after `zoe-1`. A newer standby can follow an older leader, but a newer leader can refuse an older standby. The site then goes on with `zoe-0` alone. Apply the newer image again.
 
 ### From Tier 1 to Tier 2
 

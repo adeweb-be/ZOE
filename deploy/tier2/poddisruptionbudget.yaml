@@ -1,10 +1,9 @@
-# A node drain never evicts the leader, and never stops both servers. Only
-# the leader is ready, and one ready pod must stay. So a drain evicts the
-# standby at once, and waits at the leader. Move the leader yourself: delete
-# its pod while the standby is in sync. The standby takes its place, and the
-# drain goes on.
+# A node drain leaves one ready server. A ready server leads, or can take the
+# place of the leader. So a drain evicts the leader only while its standby is
+# in sync, and evicts no second server before the first one is ready again.
 #
-# The budget is the same while the StatefulSet has one replica.
+# `maxUnavailable: 1` does the same for two servers. But it lets a drain
+# evict the only server while the StatefulSet has one replica.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

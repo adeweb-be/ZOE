@@ -13,15 +13,19 @@ spec:
   # configuration file and does not start.
   replicas: 2
   # The two pods start at the same time. With OrderedReady, zoe-1 waits
-  # until zoe-0 is ready. A standby is never ready, so zoe-1 does not start
-  # when zoe-0 is the standby.
+  # until zoe-0 is ready. When zoe-1 led alone before both stopped, zoe-0 is
+  # ready only after zoe-1 runs, so neither would serve.
   podManagementPolicy: Parallel
-  # A person deletes each pod to give it a new template: the standby first,
-  # then the leader when the standby is in sync. RollingUpdate cannot do it.
-  # It takes zoe-1 first, also when it leads, and then waits until zoe-1 is
-  # ready, which a standby never is.
+  # An update replaces zoe-1, waits until it is ready, then replaces zoe-0.
+  # A ready pod leads, or can take the place of the leader, so zoe-0 stops
+  # only when zoe-1 can serve. A minReadySeconds adds nothing: the leader
+  # waits for the confirmations of its standby before it names it in the
+  # Lease, and the standby is ready only after that.
+  #
+  # Before it replaces zoe-1, Kubernetes 1.36 and older do not look if zoe-0
+  # is ready. Look yourself before each update.
   updateStrategy:
-    type: OnDelete
+    type: RollingUpdate
   serviceName: zoe
   selector:
     matchLabels:
@@ -111,13 +115,14 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
-          # /readyz gives 200 on a leader that takes clients, and 503 on a
-          # standby, during the start and from SIGTERM on. So the ready pod is
-          # the leader. No client waits for this probe: the Service publishes
-          # both pods. The PodDisruptionBudget counts it.
+          # /readyz gives 200 on a server that takes clients. With
+          # `standby=ok`, it also gives 200 on a standby that the Lease names
+          # as in sync: this one can take the place of the leader now. No
+          # client waits for this probe, because the Service publishes both
+          # pods. The update and the PodDisruptionBudget count it.
           readinessProbe:
             httpGet:
-              path: /readyz
+              path: /readyz?standby=ok
               port: admin
             periodSeconds: 5
             timeoutSeconds: 3
