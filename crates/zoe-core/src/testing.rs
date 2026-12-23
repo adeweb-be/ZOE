@@ -12,6 +12,8 @@
 //! `Store`. Only dev-dependencies turn the feature on, so only test builds
 //! have the hook. A release build never has it.
 
+mod compare;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -35,6 +37,8 @@ use crate::kv::Flavour;
 use crate::store::{Options, Store};
 use crate::types::{Oid, Tid};
 use crate::vfs::{DirLock, MemFile, MemVfs, Vfs, WriteFile};
+
+pub use compare::{Contents, Difference, assert_none, assert_same, contents, differences};
 
 /// A row of a store: its key space and its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

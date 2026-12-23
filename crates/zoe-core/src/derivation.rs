@@ -224,6 +224,36 @@ fn bounds<'a>(
     )
 }
 
+/// The rows of one derivation (`Store::stored_derivation`).
+pub(crate) struct StoredDerivation<'a> {
+    oid: Oid,
+    tid: Tid,
+    kind: &'a str,
+    /// The key of the value without the number of the part.
+    prefix: Vec<u8>,
+    /// The key and the frame of each part.
+    parts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl StoredDerivation<'_> {
+    /// Return the put of the derivation.
+    pub(crate) fn write<'a>(
+        &'a self,
+        dead_before: Option<Tid>,
+        before_commit: Option<&'a (dyn Fn() + Send + Sync)>,
+    ) -> DerivationWrite<'a> {
+        DerivationWrite::Put {
+            oid: self.oid,
+            tid: self.tid,
+            kind: self.kind,
+            prefix: &self.prefix,
+            parts: &self.parts,
+            dead_before,
+            before_commit,
+        }
+    }
+}
+
 impl Store {
     /// Put `value` under `(oid, tid, kind, name)`, in place of the value of
     /// the key (ADR 0064, section 7).
@@ -254,12 +284,43 @@ impl Store {
         keep: Option<Duration>,
     ) -> Result<()> {
         self.writable()?;
+        let put = self.stored_derivation(oid, tid, kind, name, value)?;
+        let dead_before = keep.map(|keep| {
+            let now = self.clock.now();
+            timestamp(now.checked_sub(keep).unwrap_or(UNIX_EPOCH))
+        });
+        #[cfg(feature = "testing")]
+        let hook = self.derivations.hook();
+        #[cfg(not(feature = "testing"))]
+        let hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>> = None;
+        self.backend
+            .write_derivations(&put.write(dead_before, hook.as_deref()))?;
+        self.derivations.mark();
+        self.notes.derived(|| Noted::Derivation {
+            oid,
+            tid,
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Return the parts of `value` under `(oid, tid, kind, name)` as the
+    /// store holds them, ready for a write.
+    pub(crate) fn stored_derivation<'a>(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &'a str,
+        name: &str,
+        value: &[u8],
+    ) -> Result<StoredDerivation<'a>> {
         let prefix = value_prefix(oid, tid, kind, name)?;
         let payloads = outbox::derivation_parts(value)
             .ok_or(ZoeError::InvalidDerivation("a value is longer than 16 MiB"))?;
         let compression = self.compression();
         let frames = self.backend.frames();
-        let parts: Vec<(Vec<u8>, Vec<u8>)> = payloads
+        let parts = payloads
             .iter()
             .zip(0u32..)
             .map(|(payload, part)| {
@@ -269,31 +330,13 @@ impl Store {
                 (key, frame)
             })
             .collect();
-        let dead_before = keep.map(|keep| {
-            let now = self.clock.now();
-            timestamp(now.checked_sub(keep).unwrap_or(UNIX_EPOCH))
-        });
-        #[cfg(feature = "testing")]
-        let hook = self.derivations.hook();
-        #[cfg(not(feature = "testing"))]
-        let hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>> = None;
-        self.backend.write_derivations(&DerivationWrite::Put {
+        Ok(StoredDerivation {
             oid,
             tid,
             kind,
-            prefix: &prefix,
-            parts: &parts,
-            dead_before,
-            before_commit: hook.as_deref(),
-        })?;
-        self.derivations.mark();
-        self.notes.derived(|| Noted::Derivation {
-            oid,
-            tid,
-            kind: kind.to_owned(),
-            name: name.to_owned(),
-        });
-        Ok(())
+            prefix,
+            parts,
+        })
     }
 
     /// Return the value under `(oid, tid, kind, name)`, or `None`.

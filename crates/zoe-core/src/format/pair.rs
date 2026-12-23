@@ -6,7 +6,7 @@
 //! | --- | --- | --- |
 //! | `identity` | 16 random bytes | at the creation of the store, and by `zoe migrate` |
 //! | `terms` | for each term in rising order: the term, then the last tid before it | at the first promotion |
-//! | `standby` | 1 byte: 1 while the first copy is not complete, 2 after it | while a server fills the store as a standby |
+//! | `standby` | 1 byte: 2 when the store holds each write of its transactions, 1 while a copy or a long catch-up is not complete | while a server fills the store as a standby |
 //! | `solo` | the last tid that a standby confirmed | while a leader acknowledges alone |
 //!
 //! The numbers are 8 bytes big-endian, as in the other rows of `meta`. Each
@@ -107,10 +107,10 @@ pub struct Term {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Standby {
-    /// The first copy is not complete: the store holds a part of the
-    /// transactions of its leader.
+    /// The store is not whole: a copy, or a long catch-up, did not end. A
+    /// transaction can lack a write, so the store cannot lead.
     Copying = 1,
-    /// The first copy is complete.
+    /// The store is whole: it holds each write of its transactions.
     Complete = 2,
 }
 
