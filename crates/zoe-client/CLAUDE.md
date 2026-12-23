@@ -10,6 +10,7 @@ A Rust client for the ZEO 6 msgpack protocol, with the ZOE extensions. The nativ
 - `src/cache.rs`: `Cache`, the client cache (ADR 0034). `cache/file.rs` holds the cache file, `cache/mapping.rs` the mapping, `cache/tests.rs` the unit tests.
 - `src/protocol/`: the client side of the frames and the messages.
 - `src/runtime.rs`: the trait `Runtime`, and `Tokio`, the runtime of production.
+- `src/liveness.rs`: the end of a TCP connection whose peer is gone. The ZEO port of `zoe-server` uses it too.
 - `src/endpoint.rs`: `Address` and `Endpoint`. `src/tls.rs`: `TlsOptions` and `Tls`. `src/error.rs`: `Error`.
 - `src/admin.rs`: `zoe_client::admin`, a blocking client of the admin port of `zoe serve`. It is not a part of the ZEO client.
 
@@ -20,7 +21,7 @@ A Rust client for the ZEO 6 msgpack protocol, with the ZOE extensions. The nativ
 - A task that the crate spawns has no traceparent: `traced` gives it through a task-local of the caller. So build the frame of a call on the task of the caller.
 - Each wait of a task of the pool also ends at the close: use `unless_closed`, `pause`, or `until` with a check of `closed`. Else the task keeps the state of the pool for ever.
 - The crate uses tokio, and `zoe-py` links tokio only through it. It never depends on rmcp (ADR 0035).
-- `cache/mapping.rs` holds the only `unsafe` code. Each item has its own `#[allow(unsafe_code)]` and a `SAFETY` comment. The workspace lint `unsafe_code = "deny"` stays.
+- `cache/mapping.rs` holds the `unsafe` code of the cache, and `unanswered` in `liveness.rs` the only other one. Each item has its own `#[allow(unsafe_code)]` and a `SAFETY` comment. The workspace lint `unsafe_code = "deny"` stays.
 - A change of the wire protocol is a stop-and-ask. A byte or a name that the server shares comes from `zoe-wire` (ADR 0055).
 
 ## The connection
@@ -34,6 +35,13 @@ A Rust client for the ZEO 6 msgpack protocol, with the ZOE extensions. The nativ
 - A drop sends its frame with `send_later`, which never waits. Give it as `keep` what the next transaction waits for: the commit lock or the lease. `keep` drops only after the frame is in the channel. So the `tpc_begin` of the next transaction comes after the `tpc_abort` or the `unlock_intent`.
 - Send a call of an extension only when the server accepted the extension: `check_extension` in `Client`, the flags of `Accepted` in `Transaction`. Else fail with `Error::Unsupported` and send nothing.
 - A new error gets its exception in `client_error` of `crates/zoe-py/src/client/convert.rs`. `Error` is `#[non_exhaustive]`, so the compiler does not ask for it there.
+
+## A peer that is gone
+
+- A TCP socket of the client gets `liveness::keep_alive`, and its two halves come from `liveness::split`. Keepalive alone does not find a dead peer on Linux while bytes wait for it.
+- Never set `TCP_USER_TIMEOUT`. It also ends the connection of a live peer whose window is closed, such as a client that stops reading for some seconds.
+- The options and the checks are in `Tokio` and below. A stream of another runtime, as the simulator's, has none.
+- `liveness::BOUND` is the 5 seconds that the documents promise. A check at compile time compares it with the times of the module.
 
 ## The transactions
 

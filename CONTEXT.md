@@ -282,11 +282,11 @@ _Avoid_: grace period (that is the setting of the orchestrator, which must be lo
 
 **Heartbeat**:
 The frame with the id -1 that a ZEO client sends every 60 seconds, busy or idle; the server sends no reply, and the frame counts only for the idle timeout.
-_Avoid_: keepalive (that is TCP's, which the server does not set), ping
+_Avoid_: keepalive (that is TCP's: the systems of the two hosts exchange its probes, and no client sees them), ping
 
 **Idle timeout**:
 The longest time that a connection may send no frame, `--idle-timeout`; at its end the server closes the connection, which aborts its open transaction and releases its locks.
-_Avoid_: lock timeout (that bounds a lock wait), keepalive
+_Avoid_: lock timeout (that bounds a lock wait), keepalive (that finds a dead host, not a silent client)
 
 **Transaction timeout**:
 The longest time that a transaction may stay open after a vote that passed or that listed conflicts, `--transaction-timeout`, as the `transaction-timeout` of ZEO; at its end the server closes the connection of the transaction, which aborts it and releases its locks. It closes no connection without a voted transaction.
