@@ -13,8 +13,10 @@
 //! The command writes the line `listening <address>` to stdout once it
 //! accepts connections, so a port of 0 gives a free port. With
 //! `--admin-listen`, it writes the line `admin <address>` before it, and
-//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`. A
-//! standby writes the line `standby <peer>` in the place of `listening`.
+//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`.
+//! `--replication-listen` and `--read-listen` give the lines `replication`
+//! and `read` in the same way. A standby writes the line `standby <peer>` in
+//! the place of `listening`, and its log gives its other ports.
 //! The logs go to stderr. SIGTERM or SIGINT stops the server: the command
 //! closes the connections and the stores, and exits with 0.
 //! `--shutdown-timeout` bounds its wait for the calls and the connections.
@@ -187,6 +189,18 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_REPLICATION_LISTEN", value_name = "HOST:PORT")]
     replication_listen: Option<SocketAddr>,
 
+    /// The address of the read port, as HOST:PORT: a port of the ZEO
+    /// protocol for clients that only read. A write there fails with
+    /// ReadOnlyError. A port of 0 takes a free port. Without it, the server
+    /// opens no read port.
+    ///
+    /// With --peer, the port is open on the standby too. It shows the
+    /// commits that the leader published, and its connections go on when
+    /// the standby takes the lead. The port speaks TLS with --tls-cert, and
+    /// checks the client certificates as the ZEO port does.
+    #[arg(long, env = "ZOE_READ_LISTEN", value_name = "HOST:PORT")]
+    read_listen: Option<SocketAddr>,
+
     /// The replication port of the other server of a pair, as HOST:PORT:
     /// the address of its --replication-listen. HOST is an IP address or a
     /// name, and the server resolves the name at each try. Both servers of
@@ -301,6 +315,22 @@ pub(super) struct ServeArgs {
         value_parser = clap::value_parser!(NonZeroUsize)
     )]
     feed_connections: NonZeroUsize,
+
+    /// What decides which server of a pair leads. kubernetes: one Lease in
+    /// the namespace of the pod, with the name of its StatefulSet. The
+    /// standby takes the place of a leader that is gone, when the Lease
+    /// says that it is in sync. The pod gives its name in POD_NAME, and its
+    /// service account can get, create and update the Lease. The first
+    /// label of the host of --peer is the name of the other pod. Without
+    /// it, a person decides, with zoe admin promote. Needs --peer.
+    #[arg(
+        long,
+        env = "ZOE_ELECTION",
+        value_name = "REFEREE",
+        value_enum,
+        requires = "peer"
+    )]
+    election: Option<Election>,
 
     /// The most transactions that getInvalidations covers. A client that
     /// reconnects further behind gets nil and verifies its cache.
@@ -1205,6 +1235,13 @@ fn listen_address(value: &str) -> Result<Listen, String> {
     })
 }
 
+/// What decides which server of a pair leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum Election {
+    /// A Lease of the API of Kubernetes.
+    Kubernetes,
+}
+
 /// The format of the log lines of `zoe serve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(super) enum LogFormat {
@@ -1700,12 +1737,18 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.replication_listen {
         options = options.replication_listen(addr);
     }
+    if let Some(addr) = args.read_listen {
+        options = options.read_listen(addr);
+    }
     if let Some(address) = &args.peer {
         options = options
             .peer(address)
             .replication_timeout(args.replication_timeout);
         if let Some(tls) = args.peer_tls() {
             options = options.peer_tls(tls);
+        }
+        if let Some(Election::Kubernetes) = args.election {
+            options = options.kubernetes_election();
         }
     }
     if let Some(tokens) = &args.mcp_principal {
@@ -1752,6 +1795,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         }
         if let Some(replication) = server.replication_addr() {
             writeln!(out, "replication {replication}")?;
+        }
+        if let Some(read) = server.read_addr() {
+            writeln!(out, "read {read}")?;
         }
     }
     server.serve_until_signal(|addr| {
@@ -1861,6 +1907,28 @@ mod tests {
 
     #[cfg(feature = "serve")]
     #[test]
+    fn an_election_without_a_peer_does_not_start() {
+        let pair = [
+            "--replication-listen",
+            "127.0.0.1:8103",
+            "--peer",
+            "zoe-1.zoe:8103",
+        ];
+        let parse = |referee: &str, pair: &[&str]| {
+            let line = ["zoe", "serve", "--path", "store", "--election", referee];
+            let args = line.iter().chain(pair).map(std::ffi::OsString::from);
+            super::super::parse(args.collect::<Vec<_>>())
+        };
+        let error = parse("kubernetes", &[]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("--peer <HOST:PORT>"), "{error}");
+        assert!(parse("kubernetes", &pair).is_ok());
+        let error = parse("nobody", &pair).unwrap_err().to_string();
+        assert!(error.contains("[possible values: kubernetes]"), "{error}");
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
     fn a_peer_is_a_host_and_a_port_and_needs_a_replication_port() {
         let listen = ["--replication-listen", "127.0.0.1:0"];
         let with = |more: &[&str]| serve(&[&listen[..], more].concat());
@@ -1877,6 +1945,14 @@ mod tests {
         assert!(with(&["--peer-tls-ca", "ca.pem"]).is_err());
         let args = with(&["--peer", "other:1", "--peer-tls-ca", "ca.pem"]).unwrap();
         assert!(args.peer_tls().is_some());
+    }
+
+    #[test]
+    fn the_read_port_needs_no_peer() {
+        assert_eq!(serve(&[]).unwrap().read_listen, None);
+        let args = serve(&["--read-listen", "127.0.0.1:0"]).unwrap();
+        assert_eq!(args.read_listen, Some("127.0.0.1:0".parse().unwrap()));
+        assert!(serve(&["--read-listen", "a.socket"]).is_err());
     }
 
     #[test]

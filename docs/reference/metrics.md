@@ -4,14 +4,15 @@
 
 ## stdout
 
-stdout carries only four lines:
+stdout carries only five lines:
 
 - `admin <address>`, when the server has an admin port;
 - `mcp <address>`, when the server has an MCP listener (`--mcp-listen`);
 - `replication <address>`, when the server has a replication port (`--replication-listen`);
+- `read <address>`, when the server has a read port (`--read-listen`);
 - `listening <address>`, once the server accepts connections on the ZEO port.
 
-A server with `--peer` that follows at its start writes `admin <address>`, then `standby <peer>` with the address of its peer. It writes no other line, also when it leads later. One that waits for its peer writes the four lines, and refuses the clients until it leads.
+A server with `--peer` that follows at its start writes `admin <address>`, then `standby <peer>` with the address of its peer. It writes no other line, also when it leads later. One that waits for its peer writes the five lines, and refuses the clients until it leads. The log of a server with `--peer` gives the addresses of all its ports.
 
 So a port of 0 gives a free port, and a supervisor reads the address. With a unix domain socket, the address is the path.
 
@@ -19,7 +20,7 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 
 `--admin-listen HOST:PORT` (`ZOE_ADMIN_LISTEN`, the key `admin-listen`) opens the admin port, a small HTTP/1.1 server for the probes of a supervisor, for the feed and for the admin calls. Without it, the server opens no admin port.
 
-- The port binds after the ZEO port and before the stores open. A port that does not bind fails the start, and the server creates no store. With `--peer`, the server takes the addresses of its other ports before the stores open too. Its ZEO port and its MCP listener refuse each connection until it leads.
+- The port binds after the ZEO port and before the stores open. A port that does not bind fails the start, and the server creates no store. With `--peer`, the server takes the addresses of its other ports before the stores open too. Its ZEO port and its MCP listener refuse each connection until it leads, and its read port until its stores are up to date.
 - The port never speaks ZEO and stays plain HTTP, also when the ZEO port speaks TLS.
 - It reads one request on each connection, sends one reply and closes the connection.
 - The request head must arrive within 2 seconds, with at most 8 KiB. A longer head gets 431. A slower client gets no reply.
@@ -30,8 +31,9 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 
 | Path | 200 | 503 | Body |
 | --- | --- | --- | --- |
-| `/healthz` | while every store is open | before every store is open | one line for each storage, `NAME: open`, or `starting`. With `--peer`, a server that does not lead gives 200 with `NAME: standby`, `NAME: waiting: REASON`, or `NAME: stopped: REASON` for a store that cannot follow |
-| `/readyz` | when every store is open, its open loaded its last tid, its lock table held no entry after the open, and every storage serves | before; from the stop signal on; when the lock table of a store held entries at the open; while a storage drains or is drained; and on a server with `--peer` that does not lead | one line for each storage, `NAME: ready`, `NAME: standby`, `NAME: waiting: REASON`, `NAME: stopped: REASON`, `NAME: draining`, `NAME: drained` or `NAME: not ready: the lock table held entries at the open`, or `starting`, or `stopping` |
+| `/healthz` | while every store is open | before every store is open | one line for each storage, `NAME: open`, or `starting`. With `--peer`, a server that does not lead gives 200 with `NAME: standby`, `NAME: waiting: REASON`, or `NAME: stopped: REASON` for a store that cannot follow. A leader gives 200 too while its ports are closed: `starting` until its standby is in sync, and `NAME: closed: REASON` when it has neither its standby nor the Lease of `--election` |
+| `/readyz` | when every store is open, its open loaded its last tid, its lock table held no entry after the open, and every storage serves | before; from the stop signal on; when the lock table of a store held entries at the open; while a storage drains or is drained; and on a server with `--peer` that does not lead | one line for each storage, `NAME: ready`, `NAME: standby`, `NAME: waiting: REASON`, `NAME: stopped: REASON`, `NAME: closed: REASON`, `NAME: draining`, `NAME: drained` or `NAME: not ready: the lock table held entries at the open`, or `starting`, or `stopping` |
+| `/readyz?standby=ok` | as `/readyz`, and on a standby that can take the place of its leader now. With `--election`, the Lease names it as in sync, and the last answer of the API server is recent. Else the stream of each storage is live | as `/readyz`, on each other server | as `/readyz` |
 | `/metrics` | once every store is open | before every store is open | with 200, the metrics in the Prometheus text format, with the content type `text/plain; version=0.0.4; charset=utf-8`; with 503, `starting` |
 
 `/feed` is a stream of JSON lines, and its errors are JSON objects (see [Protocol](protocol.md#the-feed)). The admin calls take their parameters in the query and no body, and reply with a JSON object (see [Protocol](protocol.md#the-admin-calls)): `POST` for a call that changes the state of the server, such as `/admin/drain` and `/admin/resume`, and `GET` for a call that reads, such as `/admin/clients` and `/admin/locks`. A known path with a method other than `GET` or `HEAD` gets 405, `/feed` takes `GET` only, and an admin call its one method. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
@@ -63,7 +65,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_derivations_total` | counter | `storage`, `kind`, `op` | The puts of the derivations of each kind (`op="put"`), and the gets that found a value (`hit`) or none (`miss`) (ADR 0064). The metric has no sample before the first such call. After 1,000 samples, a new kind counts as `kind="other"`. |
 | `zoe_outbox_messages_total` | counter | `storage` | The messages of the outbox that the commits of the store wrote (ADR 0064). |
 | `zoe_outbox_behind` | gauge | `storage`, `topic`, `consumer` | For each live consumer of the outbox, the messages after its position, or the transactions for a named consumer of the feed (`topic=""`), up to 10,000, as the last sweep step read them. A consumer far behind nears `outbox-max-age`. |
-| `zoe_clients_connected` | gauge | `storage` | The connections that registered. |
+| `zoe_clients_connected` | gauge | `storage` | The connections that registered, on the ZEO port and on the read port. |
 | `zoe_invalidation_queue_depth` | gauge | `storage` | The messages that wait in the deepest hub queue among the connections of the storage. |
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
@@ -73,7 +75,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_replication_role` | gauge | `storage` | 1 when the server leads the storage, 0 when the storage is a standby. A server without `--peer` leads. A storage that waits for the peer of its server has a closed store, and no metric has a sample of it. |
 | `zoe_replication_term` | gauge | `storage` | The last term of the storage, 0 before the first promotion. |
 | `zoe_replication_applied_tid` | gauge | `storage` | The last tid that the standby holds. This metric and the next five have a sample on a standby only. |
-| `zoe_replication_leader_tid` | gauge | `storage` | The last tid of the leader, as its last beat gave it; 0 before the first beat. The leader sends a beat once a second. |
+| `zoe_replication_leader_tid` | gauge | `storage` | The last tid of the leader, as its last beat gave it; 0 before the first beat. The leader sends a beat once a second, and after each publication. |
 | `zoe_replication_last_message_seconds` | gauge | `storage` | The time of the last message of the leader, in seconds since the Unix epoch; 0 before the first message. |
 | `zoe_replication_lag_tids` | gauge | `storage` | The transactions that the standby received and that wait for its store. |
 | `zoe_replication_waiting_bytes` | gauge | `storage` | The bytes that the standby received and that wait for its store. Past 16 MiB, the standby reads no more. |

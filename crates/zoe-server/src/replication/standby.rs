@@ -10,19 +10,25 @@
 //! **The apply.** One future reads the parts into a queue of at most `QUEUE`
 //! bytes, and another one applies all that waits at once, on a thread. So
 //! the transactions that wait share one sync. Then the standby confirms the
-//! last message that its store holds. It confirms nothing before the end of
-//! the state: its store does not hold each write before. The parts that
-//! came before a lost connection still go in.
+//! last message that its store holds. A `beat` goes through the queue too, so
+//! its confirmation tells an idle leader that the standby still follows. The
+//! standby confirms nothing before the end of the state: its store does not
+//! hold each write before. The parts that came before a lost connection
+//! still go in.
 //!
 //! **After an apply**, the hub of the storage publishes the last tid, as
 //! after a commit. So the catalog mirrors, the text indexes and the vector
 //! indexes follow. They keep their files beside the store. The standby
 //! embeds no text: the vectors come from the leader.
 //!
+//! **With a read port**, the hub publishes each commit only after a `beat` of
+//! the leader gave its tid (`reads`). The indexes follow the hub then too.
+//!
 //! **The packs.** The store packs after its leader, at the same tid and with
 //! the same choice of garbage, on a thread of its own. An index that did not
 //! read a delta yet holds the pack back, so the pack runs again until the
-//! store reached the tid.
+//! store reached the tid. A pack waits until the clients of the read port see
+//! its tid: it removes what they read before it.
 //!
 //! **The sweep.** The rounds of the sweep of a server run on the store too
 //! (`protocol::sweep`), on a thread of their own. They remove the expired
@@ -61,7 +67,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use zoe_client::TlsOptions;
 use zoe_client::runtime::Stream;
 use zoe_core::{
-    Apply, FORMAT_NAME, Item, Packs, SWEEP_INTERVAL, Standing, Store, Streamed, Term, Tid, ZoeError,
+    Apply, Commit, FORMAT_NAME, Item, Oid, Packs, SWEEP_INTERVAL, Standing, Store, Streamed, Term,
+    Tid, ZoeError,
 };
 use zoe_vectors::follower::{self, Put};
 
@@ -129,7 +136,7 @@ pub(crate) trait Stores: Send + Sync + 'static {
     fn shows(&self, n: usize, shown: Shown);
 }
 
-/// What a server does with a store while it does not lead.
+/// What a server does with a store while it serves no client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Shown {
     /// The store follows the peer.
@@ -138,6 +145,9 @@ pub(crate) enum Shown {
     Waiting(String),
     /// The store cannot follow the peer without a person, for this reason.
     Stopped(String),
+    /// The server leads with the open store, and serves no client, for this
+    /// reason.
+    Closed(String),
 }
 
 /// How far the stream of a standby is.
@@ -269,6 +279,8 @@ pub(crate) struct Opened {
     /// The close of the store. A pack or a round of the sweep that runs
     /// then ends after its step.
     closing: Stopping,
+    /// Each piece of work on the store for a standby holds a share.
+    work: Arc<()>,
 }
 
 impl Opened {
@@ -279,6 +291,7 @@ impl Opened {
             scrubber,
             close,
             closing,
+            work: Arc::new(()),
         }
     }
 
@@ -287,12 +300,12 @@ impl Opened {
         &self.storage
     }
 
-    /// End what runs beside the store for a standby, and wait until nothing
-    /// else holds the storage. A pack and a round of the sweep end after
-    /// their step. The store stays open.
+    /// End what runs beside the store for a standby, and wait for it. A pack
+    /// and a round of the sweep end after their step. The store stays open,
+    /// and so do the connections of the read port.
     pub(crate) async fn rests(&self, runtime: &dyn Runtime) {
         self.signal();
-        while Arc::strong_count(&self.storage) > 1 {
+        while Arc::strong_count(&self.work) > 1 {
             runtime.sleep(HELD_PAUSE).await;
         }
     }
@@ -320,9 +333,12 @@ impl Opened {
     }
 }
 
-/// Stop the catalog mirrors of `storage`, wait until nothing else holds its
-/// store, and close it.
+/// Close the connections of the read port to `storage`, stop its catalog
+/// mirrors, wait until nothing else holds its store, and close it.
 pub(super) fn close(storage: Arc<NamedStorage>, runtime: &dyn Runtime) {
+    if let Some(reads) = storage.reads() {
+        reads.closes();
+    }
     stop_catalogs(std::slice::from_ref(&storage));
     let storage = sole(storage, runtime);
     drop(sole(storage.into_store(), runtime));
@@ -426,7 +442,7 @@ impl Standby {
 
     /// Follow the leader until `ending`. `opened` is the open store of a
     /// standby, or `None` for a closed store. Return the store when it is
-    /// open at the end. Nothing else holds it then.
+    /// open at the end. No work of the standby runs on it then.
     pub(crate) async fn run(self, mut opened: Option<Opened>) -> Option<Opened> {
         let mut tries = Tries::new();
         let mut copies = false;
@@ -441,7 +457,7 @@ impl Standby {
             let renews = tokio::select! {
                 biased;
                 () = ending.wait() => None,
-                renews = self.follow(&open.storage, &packs, &mut tries) => Some(renews),
+                renews = self.follow(&open, &packs, &mut tries) => Some(renews),
                 never = self.pack(&open, asked) => match never {},
                 never = self.sweep(&open) => match never {},
             };
@@ -566,13 +582,13 @@ impl Standby {
     /// an empty store must take its place.
     async fn follow(
         &self,
-        storage: &Arc<NamedStorage>,
+        opened: &Opened,
         packs: &UnboundedSender<(Tid, bool)>,
         tries: &mut Tries,
     ) -> bool {
-        let lag = storage.lag();
+        let lag = opened.storage.lag();
         loop {
-            let Err(lost) = self.stream(storage, lag, packs, tries).await;
+            let Err(lost) = self.stream(opened, lag, packs, tries).await;
             lag.ended();
             let (reason, opens) = match lost {
                 Lost::Copy => {
@@ -598,18 +614,24 @@ impl Standby {
     /// Run `work` on the storage on a thread.
     async fn on_store<T: Send + 'static>(
         &self,
-        storage: &Arc<NamedStorage>,
+        opened: &Opened,
         work: impl FnOnce(&NamedStorage) -> T + Send + 'static,
     ) -> Result<T, Lost> {
-        let storage = Arc::clone(storage);
-        let done = self.pool.run(&*self.runtime, move || work(&storage)).await;
+        let (storage, share) = (Arc::clone(&opened.storage), Arc::clone(&opened.work));
+        let work = move || {
+            let done = work(&storage);
+            drop(storage);
+            drop(share);
+            done
+        };
+        let done = self.pool.run(&*self.runtime, work).await;
         done.ok_or_else(|| Lost::Store("the work on the store panicked".to_owned()))
     }
 
     /// Open one stream and apply it until it ends.
     async fn stream(
         &self,
-        storage: &Arc<NamedStorage>,
+        opened: &Opened,
         lag: &Lag,
         packs: &UnboundedSender<(Tid, bool)>,
         tries: &mut Tries,
@@ -617,7 +639,7 @@ impl Standby {
         let stream = (self.dial)().await.map_err(Lost::Leader)?;
         let name = self.name.clone();
         let hello = move |storage: &NamedStorage| hello(name, &standing(storage.store()));
-        let hello = self.on_store(storage, hello).await?;
+        let hello = self.on_store(opened, hello).await?;
         let started = Reader::start(stream, hello, Arc::clone(&self.runtime)).await;
         let (reader, confirms, welcome) = started.map_err(Lost::Leader)?;
         if let Follows::Refused(refusal) = &welcome.follows {
@@ -625,7 +647,7 @@ impl Standby {
         }
         let answer = welcome.clone();
         let step = move |storage: &NamedStorage| next_step(&standing(storage.store()), &answer);
-        let copies = match self.on_store(storage, step).await? {
+        let copies = match self.on_store(opened, step).await? {
             Step::Follow => false,
             Step::Copy => true,
             Step::Stop(reason) => return Err(Lost::Leader(reason)),
@@ -640,13 +662,16 @@ impl Standby {
         })?;
         let start = move |storage: &NamedStorage| {
             let store = storage.store();
-            if copies && store.last_transaction() != Tid::ZERO {
+            if copies && store.last_committed() != Tid::ZERO {
                 return Ok(None);
             }
-            let apply = store.follow(identity, &welcome.terms, welcome.watermark)?;
+            let mut apply = store.follow(identity, &welcome.terms, welcome.watermark)?;
+            if let Some(reads) = storage.reads() {
+                reads.follows(storage, &mut apply)?;
+            }
             Ok::<_, ZoeError>(Some(apply))
         };
-        let Some(apply) = self.on_store(storage, start).await?? else {
+        let Some(apply) = self.on_store(opened, start).await?? else {
             return Err(Lost::Copy);
         };
         tracing::info!(
@@ -660,7 +685,7 @@ impl Standby {
         self.seat.reaches(Stage::Reads);
         let (sender, queue) = mpsc::unbounded_channel();
         let mut read = pin!(read(reader, sender, lag, &self.seat, &*self.runtime));
-        let mut applied = pin!(self.apply(storage, apply, queue, confirms, packs, tries));
+        let mut applied = pin!(self.apply(opened, apply, queue, confirms, packs, tries));
         let reason = tokio::select! {
             biased;
             ended = &mut applied => {
@@ -677,7 +702,7 @@ impl Standby {
     /// Apply the parts of `queue` until it ends, and confirm them.
     async fn apply(
         &self,
-        storage: &Arc<NamedStorage>,
+        opened: &Opened,
         mut apply: Apply,
         mut queue: UnboundedReceiver<Queued>,
         mut confirms: Confirms,
@@ -708,17 +733,15 @@ impl Standby {
                 |queued: &mut Queued| matches!(queued.part, Part::Yours(_) | Part::Stays(_));
             let words: Vec<_> = parts.extract_if(.., words).collect();
             // The store syncs a blob file with its transaction only.
-            let last = parts.iter().rev();
-            let number = last
-                .clone()
-                .find(|queued| matches!(queued.part, Part::Streamed(_)))
+            let number = (parts.iter().rev())
+                .find(|queued| !matches!(queued.part, Part::Blob { .. }))
                 .map(|queued| queued.number);
             let work = move |storage: &NamedStorage| {
                 let asked = take(storage, &mut apply, parts);
                 (apply, asked)
             };
             let asked;
-            (apply, asked) = self.on_store(storage, work).await?;
+            (apply, asked) = self.on_store(opened, work).await?;
             for pack in asked? {
                 // `run` holds the receiver.
                 let _ = packs.send(pack);
@@ -744,6 +767,9 @@ impl Standby {
                     "the standby holds the store of its leader, and follows its commits"
                 );
             }
+            if let Some(reads) = opened.storage.reads() {
+                reads.opens_when_published(&opened.storage);
+            }
             if let Some(number) = number {
                 // The end of the connection shows in the read.
                 let _ = confirms.confirm(number).await;
@@ -760,10 +786,15 @@ impl Standby {
             if done == Some(next) {
                 continue;
             }
+            let storage = &opened.storage;
+            // The store holds each commit that came before the pack.
+            let shown = next.0.min(storage.store().last_committed());
+            // The storage holds the sender, so the wait cannot fail.
+            let _ = storage.hub().watch().wait_for(|&last| last >= shown).await;
             loop {
                 let closing = opened.closing.clone();
                 let work = move |storage: &NamedStorage| pack(storage, next, &closing);
-                let failed = match self.on_store(&opened.storage, work).await {
+                let failed = match self.on_store(opened, work).await {
                     Ok(Ok(true)) => break,
                     Ok(Ok(false)) => None,
                     Ok(Err(error)) => Some(error.to_string()),
@@ -791,7 +822,7 @@ impl Standby {
             let (walked, closing) = (Arc::clone(&walked), opened.closing.clone());
             let round = move |storage: &NamedStorage| storage.sweep(&walked, &closing);
             // A round that panics ends only its thread.
-            let _ = self.on_store(&opened.storage, round).await;
+            let _ = self.on_store(opened, round).await;
         }
     }
 }
@@ -836,7 +867,6 @@ async fn read(
         seat.heard(runtime.now());
         if let Part::Beat(last) = part {
             lag.leader(last);
-            continue;
         }
         let (transactions, bytes) = weight(&part);
         let permits = u32::try_from(bytes.clamp(1, QUEUE)).unwrap_or(u32::MAX);
@@ -869,6 +899,18 @@ fn weight(part: &Part) -> (u64, usize) {
 fn take(storage: &NamedStorage, apply: &mut Apply, parts: Vec<Queued>) -> Result<Packs, ZoeError> {
     let store = storage.store();
     let follows = apply.is_live();
+    let reads = storage.reads();
+    if let Some(reads) = reads {
+        // The commits that the leader published leave the log first.
+        let beats = parts.iter().filter_map(|queued| match queued.part {
+            Part::Beat(last) => Some(last),
+            _ => None,
+        });
+        if let Some(beat) = beats.max() {
+            reads.heard(storage, beat);
+        }
+    }
+    let mut commits = Vec::new();
     let (mut packs, mut ready) = (Packs::new(), Vec::new());
     let (mut blobs, mut vectors) = (BTreeSet::new(), Vec::new());
     // The parts keep their room until the store holds them.
@@ -898,6 +940,11 @@ fn take(storage: &NamedStorage, apply: &mut Apply, parts: Vec<Queued>) -> Result
                 {
                     vectors.extend(rows.items.iter().filter_map(written));
                 }
+                if let Streamed::Commit(commit) = &part
+                    && reads.is_some()
+                {
+                    commits.push((commit.tid, oids(commit)));
+                }
                 ready.push(part);
             }
             Part::Beat(_) | Part::Yours(_) | Part::Stays(_) => {}
@@ -906,9 +953,23 @@ fn take(storage: &NamedStorage, apply: &mut Apply, parts: Vec<Queued>) -> Result
     packs.extend(store.apply(apply, ready)?);
     storage.lag().applied(transactions, bytes);
     if apply.is_live() {
-        storage.applied(puts(store, vectors)?);
+        let vectors = puts(store, vectors)?;
+        match reads {
+            Some(reads) => reads.applied(storage, commits, vectors),
+            None => storage.applied(vectors),
+        }
     }
     Ok(packs)
+}
+
+/// Return the oids that `commit` wrote.
+fn oids(commit: &Commit) -> Vec<Oid> {
+    let items = commit.items.iter();
+    let written = items.filter_map(|item| match item {
+        Item::Record { oid, .. } => Some(*oid),
+        _ => None,
+    });
+    written.collect()
 }
 
 /// Return the vectors that `item` writes, for the index, with no provider
@@ -983,13 +1044,16 @@ mod tests {
     use std::time::Instant;
 
     use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
+    use zoe_core::testing::commit;
     use zoe_core::{Flavour, Options, Standby as State};
     use zoe_vectors::index::IndexCounts;
     use zoe_vectors::{Embedder, Settings, policy};
 
+    use super::super::reads::testing::NoPort;
     use super::*;
-    use crate::protocol::Queues;
-    use crate::protocol::testing::{Clock, fresh_dir};
+    use crate::protocol::sending::Sending;
+    use crate::protocol::testing::{Clock, Fresh, fresh_dir};
+    use crate::protocol::{Queues, message};
 
     const INDEX: &str = "SearchableText";
 
@@ -1117,6 +1181,182 @@ mod tests {
         link.leader.applied(Vec::new());
         link.until("the vectors", |index| index.rids == 2 && index.pending == 0);
         stop_catalogs(&[Arc::new(link.leader), Arc::new(link.standby)]);
+    }
+
+    /// The object of the commits of the tests of the reads.
+    const OBJECT: Oid = Oid(1);
+
+    /// The stream of a leader into a standby with a read port, with no
+    /// network.
+    struct Reading {
+        leader: Arc<Store>,
+        stream: zoe_core::Stream,
+        standby: Arc<NamedStorage>,
+        apply: Apply,
+        gate: NoPort,
+        /// The stores close before their directory goes.
+        _dir: Fresh,
+    }
+
+    impl Reading {
+        fn new(name: &str) -> Self {
+            let dir = fresh_dir(name);
+            let leader = Store::open_with(dir.join("leader"), Options::default());
+            let leader = Arc::new(leader.unwrap());
+            commit(&leader, OBJECT, Tid::ZERO, b"0");
+            let gate = NoPort::default();
+            let standby = storage(&dir.join("standby"), None);
+            let standby = Arc::new(standby.reads_at(Some(Box::new(gate.clone()))));
+            let (stream, apply) = Self::connect(&leader, &standby);
+            Self {
+                leader,
+                stream,
+                standby,
+                apply,
+                gate,
+                _dir: dir,
+            }
+        }
+
+        /// Start a stream from the last tid of the standby.
+        fn connect(leader: &Store, standby: &NamedStorage) -> (zoe_core::Stream, Apply) {
+            let store = standby.store();
+            let last = store.last_committed();
+            let mut stream = leader.stream(last, Arc::new(|| {})).unwrap();
+            stream.announce();
+            let mut apply = store.follow(leader.identity(), &[], Tid::ZERO).unwrap();
+            let reads = standby.reads().unwrap();
+            reads.follows(standby, &mut apply).unwrap();
+            (stream, apply)
+        }
+
+        fn commit(&self) -> Tid {
+            let last = self.leader.last_transaction();
+            commit(&self.leader, OBJECT, last, b"next")
+        }
+
+        /// Apply `part`, as the task of a standby does.
+        fn take(&mut self, part: Part) {
+            let room = Arc::new(Semaphore::new(1));
+            let queued = Queued {
+                part,
+                number: 0,
+                room: room.try_acquire_owned().unwrap(),
+            };
+            take(&self.standby, &mut self.apply, vec![queued]).unwrap();
+            if self.apply.is_live() {
+                let reads = self.standby.reads().unwrap();
+                reads.opens_when_published(&self.standby);
+            }
+        }
+
+        /// Apply the parts that wait at the leader.
+        fn feed(&mut self) {
+            loop {
+                let live = self.stream.is_live();
+                let parts = self.leader.stream_next(&mut self.stream, 1 << 20);
+                let parts = parts.unwrap().expect("no pack runs");
+                if live && parts.is_empty() {
+                    return;
+                }
+                for part in parts {
+                    self.take(Part::Streamed(part));
+                }
+            }
+        }
+
+        /// Return the last tid of the store and of the hub for a client.
+        fn shown(&self) -> (Tid, Tid) {
+            let store = self.standby.store();
+            (store.last_transaction(), self.standby.hub().published())
+        }
+
+        fn is_open(&self) -> bool {
+            self.gate.0.lock().unwrap().open
+        }
+
+        fn closes(&self) -> usize {
+            self.gate.0.lock().unwrap().closes
+        }
+    }
+
+    #[test]
+    fn a_client_of_a_standby_gets_a_commit_after_the_beat_of_its_leader() {
+        let mut reading = Reading::new("standby-reads");
+        reading.feed();
+        let first = reading.leader.last_transaction();
+        // The leader did not say yet that it published the commit.
+        assert!(!reading.is_open());
+        reading.take(Part::Beat(first));
+        assert!(reading.is_open());
+
+        let (sending, mut frames, _closing) = Sending::new(10, 10);
+        assert_eq!(reading.standby.hub().subscribe(sending).1, first);
+        let closes = reading.closes();
+        let second = reading.commit();
+        reading.feed();
+        assert_eq!(reading.standby.store().last_committed(), second);
+        assert_eq!(reading.shown(), (first, first));
+        assert!(frames.try_recv().is_none());
+
+        reading.take(Part::Beat(second));
+        assert_eq!(reading.shown(), (second, second));
+        let frame = frames.try_recv().expect("an invalidation");
+        let invalidation = message::invalidation(second, vec![OBJECT]);
+        assert_eq!(frame.to_vec(), invalidation);
+        assert!(reading.is_open());
+        assert_eq!(reading.closes(), closes);
+    }
+
+    #[test]
+    fn a_catch_up_closes_the_read_port_until_the_next_beat() {
+        let mut reading = Reading::new("standby-reads-again");
+        reading.feed();
+        reading.take(Part::Beat(reading.leader.last_transaction()));
+        let (sending, _frames, closing) = Sending::new(10, 10);
+        reading.standby.hub().subscribe(sending);
+
+        // The commit comes with the next stream.
+        let second = reading.commit();
+        let closes = reading.closes();
+        (reading.stream, reading.apply) = Reading::connect(&reading.leader, &reading.standby);
+        assert!(reading.is_open());
+        reading.feed();
+        assert!(!reading.is_open());
+        assert_eq!(reading.closes(), closes + 1);
+        assert!(closing.is_closed());
+        reading.take(Part::Beat(second));
+        assert!(reading.is_open());
+
+        // No client comes to a store that closes.
+        let reads = reading.standby.reads().unwrap();
+        reads.closes();
+        reads.opens(&reading.standby);
+        assert!(!reading.is_open());
+    }
+
+    #[test]
+    fn a_promotion_gives_a_client_each_commit_that_waited() {
+        let mut reading = Reading::new("standby-reads-promotion");
+        reading.feed();
+        reading.take(Part::Beat(reading.leader.last_transaction()));
+        let (sending, mut frames, closing) = Sending::new(10, 10);
+        reading.standby.hub().subscribe(sending);
+        let tids = [reading.commit(), reading.commit()];
+        reading.feed();
+        assert!(frames.try_recv().is_none());
+
+        let closes = reading.closes();
+        reading.standby.store().promote_alone(1).unwrap();
+        let runtime = Arc::new(Clock::new());
+        reading.standby.leads(runtime, Arc::default());
+        for tid in tids {
+            let frame = frames.try_recv().expect("an invalidation");
+            assert_eq!(frame.to_vec(), message::invalidation(tid, vec![OBJECT]));
+        }
+        assert_eq!(reading.shown(), (tids[1], tids[1]));
+        assert!(!closing.is_closed());
+        assert_eq!(reading.closes(), closes);
     }
 
     /// A server without a store that the task can open again.

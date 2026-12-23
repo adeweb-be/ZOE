@@ -655,6 +655,42 @@ fn a_standby_that_connects_again_changes_nothing() {
 }
 
 #[test]
+fn a_leader_takes_no_copy_of_a_packed_storage() {
+    let dir = fresh_dir("packed");
+    let path = dir.join("store");
+    let first = fill(&path);
+    let server = lead_store(&path, "60");
+    let mut standby = Reader::whole(&server, "1");
+    let mut client = server.client("1");
+    let copy = |status: &str| {
+        vec![
+            Value::from(1),
+            Value::Nil,
+            Value::Nil,
+            Value::Map(vec![]),
+            p64(first + 10),
+            Value::from(status),
+        ]
+    };
+
+    // As in ZEO, the vote gives the error of the begin.
+    client.send_async("tpc_begin", copy("p"));
+    let refused = client.call("vote", vec![Value::from(1)]).unwrap_err();
+    assert_eq!(refused.class, "ZODB.POSException.StorageError");
+    assert!(format!("{:?}", refused.args).contains("a server with a peer"));
+    client.call("tpc_abort", vec![Value::from(1)]).unwrap();
+
+    // The leader goes on, also with the copy of a transaction after a pack.
+    client.send_async("tpc_begin", copy(" "));
+    stage(&mut client, 1, OBJECT, first, record(b"copy"));
+    client.call("vote", vec![Value::from(1)]).unwrap();
+    let finish = client.send_call("tpc_finish", vec![Value::from(1)]);
+    assert_eq!(standby.transaction(), first + 10);
+    standby.confirm();
+    assert_eq!(finished(&mut client, &finish), first + 10);
+}
+
+#[test]
 fn a_stop_waits_for_the_last_confirmation() {
     let dir = fresh_dir("stop");
     let path = dir.join("store");

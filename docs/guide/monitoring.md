@@ -23,9 +23,11 @@ On an address that is not loopback, the port checks no `Host`, because it does n
 
 | Path | 200 when | 503 when |
 | --- | --- | --- |
-| `/healthz` | every store is open | the stores still open |
+| `/healthz` | every store is open; the server is one of [a pair](server.md#a-leader-and-its-standby), and waits, follows, or leads with closed ports | the stores still open |
 | `/readyz` | every store is open and ready | the stores still open; the server stops; a storage drains or is drained; the lock table of a store held entries at the open; the server is [a standby](server.md#a-standby), or waits for its peer |
 | `/metrics` | every store is open | the stores still open |
+
+**`/readyz?standby=ok`** also gives 200 on a standby that can take the place of its leader now, with the line `1: standby`. Without an election, its stream is live. With [one](deploy-kubernetes.md#who-leads), the Lease names it as in sync, and it read the Lease in the last seconds. Use it where a ready server must be one that can serve soon, as the manifests of a pair do. Do not send clients to a server because of it: a standby refuses them.
 
 The body of `/healthz` has one line for each storage, such as `1: open`, or the line `starting`. During a stop, `/healthz` still answers 200. The body of `/readyz` has one line for each storage, such as `1: ready`, or the line `starting` or `stopping`. A storage in [maintenance mode](server.md#maintenance-mode) answers `NAME: draining`, then `NAME: drained`. A store whose lock table held entries at the open answers `NAME: not ready: the lock table held entries at the open`; see [Troubleshooting](troubleshooting.md#readyz-answers-not-ready).
 
@@ -90,6 +92,7 @@ Lines to look for:
 | `the server is a standby now, and gives the lead away` | the old leader of a switchover ended its work |
 | `another server leads in a higher term` | the server was replaced: it closed its clients, and follows its peer |
 | `the store led before its peer` | an old leader came back, and removed the commits after `cut_after`, which no client saw |
+| `the read port is open`, `the read port is closed` | the clients that only read come and go: the port closes when a standby takes what it missed (see [Reads from both servers](server.md#reads-from-both-servers)) |
 | `the peer leads too, in the same term` | two servers lead one store. Stop one of them (see [Change the leader](server.md#change-the-leader)) |
 | `the leader packed what the standby misses: a new copy replaces the store` | the standby was away during a pack, and copies the whole store again |
 

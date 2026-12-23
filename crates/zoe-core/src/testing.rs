@@ -36,6 +36,7 @@ use crate::format::pair::{FIXED, Identity};
 use crate::format::{Codec, Compression};
 use crate::kv::Flavour;
 use crate::store::{Options, Store};
+use crate::stream::BOUNDS;
 use crate::types::{Oid, Tid};
 use crate::vfs::{DirLock, MemFile, MemVfs, Vfs, WriteFile};
 
@@ -98,6 +99,22 @@ pub fn with_identity<T>(identity: Identity, work: impl FnOnce() -> T) -> T {
     }
     FIXED.set(Some(identity));
     let _fixed = Fixed;
+    work()
+}
+
+/// Run `work`. In each apply of a stream that starts on this thread, a
+/// catch-up holds at most `held` bytes in memory, and a write of a copy
+/// takes about `write` bytes. So a small store goes the way of a large one.
+pub fn with_catch_up<T>(held: usize, write: usize, work: impl FnOnce() -> T) -> T {
+    /// Gives the bounds of production again, also after a panic of `work`.
+    struct Bounded;
+    impl Drop for Bounded {
+        fn drop(&mut self) {
+            BOUNDS.set(None);
+        }
+    }
+    BOUNDS.set(Some((held, write)));
+    let _bounded = Bounded;
     work()
 }
 

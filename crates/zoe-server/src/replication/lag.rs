@@ -115,7 +115,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The last tid that the standby holds.",
         &|storage| {
             Lag::of(storage)?;
-            store(|store| store.last_transaction().0)(storage)
+            store(|store| store.last_committed().0)(storage)
         },
     );
     gauge(

@@ -6,7 +6,7 @@
 //! `Clients` leaves nothing that holds a store.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
@@ -20,6 +20,7 @@ use crate::feed::Feeds;
 use crate::protocol::scrub::{self, Scrubber};
 use crate::protocol::{NamedStorage, Pool, Stopping, Storages, sweep};
 use crate::replication::Serving;
+use crate::runtime::Tokio;
 use crate::tls::Tls;
 
 /// The ports of the clients. Each accepts after the open of the stores.
@@ -69,6 +70,8 @@ impl Clients {
         });
         let found: Vec<_> = found.collect();
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
+        // The read port holds no store until it opens.
+        let read: Vec<_> = storages.iter().map(Arc::downgrade).collect();
         let pool = Pool::new(options.pool_threads());
         let storages = Storages::new(storages.to_vec(), options.queues.client);
         let storages = Arc::new(storages.with_pool(pool.clone()));
@@ -100,7 +103,8 @@ impl Clients {
         });
         let feeds = Feeds::new(exported, pool, stopping.clone(), options.feed_connections);
         // The expired keys of the ephemeral namespaces go once a minute.
-        runtime.spawn(sweep::run(sweep::stores(&storages), stopping.clone()));
+        let swept = sweep::stores(&storages);
+        runtime.spawn(sweep::run(swept, stopping.clone(), Arc::new(Tokio)));
         let tasks = Arc::new(Tasks::default());
         // The accept loop counts as a task from now on, so a stop waits for
         // it.
@@ -124,6 +128,11 @@ impl Clients {
             move || {
                 health.feeds(feeds);
                 health.opened(found);
+                for storage in read.iter().filter_map(Weak::upgrade) {
+                    if let Some(reads) = storage.reads() {
+                        reads.opens(&storage);
+                    }
+                }
             }
         };
         if gate.opened.is_some() {
@@ -142,11 +151,20 @@ impl Clients {
         })
     }
 
-    /// Tell everything to stop. The accept loop drops the listener, and each
-    /// connection reads no more calls. The sessions run the calls that wait,
-    /// then end. Each connection drops the bytes that arrive until it
-    /// closes.
+    /// Tell everything to stop, as `end` does, and the followers of the
+    /// vectors too.
     pub(super) fn signal(&self) {
+        self.end();
+        // The follower of the vectors ends its step, and a call of its
+        // provider ends at its next check.
+        self.storages.signal_followers();
+    }
+
+    /// Tell what runs for the clients to stop. The accept loop drops the
+    /// listener, and each connection reads no more calls. The sessions run
+    /// the calls that wait, then end. Each connection drops the bytes that
+    /// arrive until it closes.
+    fn end(&self) {
         self.stop.send_replace(true);
         // The MCP sessions end, and an MCP call that did not start fails.
         if let Some(http) = &self.mcp {
@@ -155,9 +173,6 @@ impl Clients {
         // A pack, or a close of the windows in the sweep, ends after its
         // step: the wake ends its pause.
         self.storages.wake_packs();
-        // The follower of the vectors ends its step, and a call of its
-        // provider ends at its next check.
-        self.storages.signal_followers();
         // A walk of the scrub ends after its current chunk.
         if let Some(scrubber) = &self.scrubber {
             scrubber.signal();
@@ -201,13 +216,12 @@ impl Clients {
         }
         self.storages
     }
-}
 
-impl Serving for Clients {
-    fn stop(self: Box<Self>) {
+    /// Wait for the end of the connections, after a signal, and end what
+    /// remains at the shutdown timeout.
+    fn ends(self) {
         let timeout = self.timeout.min(super::LONGEST_SHUTDOWN_TIMEOUT);
         let deadline = Instant::now() + timeout;
-        self.signal();
         if !self.wait(timeout - FORCED_CLOSE.min(timeout / 2)) {
             // The sessions end after their current call.
             self.tasks.drop_all();
@@ -215,6 +229,19 @@ impl Serving for Clients {
                 .wait(deadline.saturating_duration_since(Instant::now()));
         }
         self.finish(deadline);
+    }
+}
+
+impl Serving for Clients {
+    fn stop(self: Box<Self>) {
+        self.signal();
+        self.ends();
+    }
+
+    fn close(self: Box<Self>) {
+        // A follower of the vectors that stopped does not start again.
+        self.end();
+        self.ends();
     }
 }
 

@@ -53,6 +53,12 @@
 //!
 //! An encrypted store has no vectors, so an encrypted standby of a plain
 //! leader leaves them out.
+//!
+//! **The readers of a standby** see no commit before its leader published
+//! it (ADR 0075, section 7). The live commits wait in the log until then, as
+//! those of a leader wait for its standby (`Store::await_leader`). A write
+//! into the tables shows its commits at once, so the readers end before it
+//! (`Apply::ends_readers`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -79,6 +85,24 @@ const WRITE: usize = 16 << 20;
 /// The most rows of one read of the rows that a state replaces.
 const CHUNK: usize = 1024;
 
+#[cfg(feature = "testing")]
+thread_local! {
+    /// The bounds in the place of `HELD` and `WRITE` for each apply that
+    /// starts on this thread, for `testing::with_catch_up`.
+    pub(crate) static BOUNDS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Return the bytes that wait at most in a held catch-up, and between two
+/// writes of the parts.
+fn bounds() -> (usize, usize) {
+    #[cfg(feature = "testing")]
+    if let Some(bounds) = BOUNDS.get() {
+        return bounds;
+    }
+    (HELD, WRITE)
+}
+
 /// The apply of one stream (`Store::follow`). A stream that ends drops it:
 /// the next stream starts another one.
 pub struct Apply {
@@ -98,6 +122,8 @@ pub struct Apply {
     files: BTreeMap<(Oid, Tid), BlobFile>,
     /// The closed blob files of the parts that wait.
     blobs: BTreeMap<(Oid, Tid), PendingBlob>,
+    /// Ends the readers of the store (`Apply::ends_readers`).
+    ends_readers: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// Where a stream is.
@@ -127,6 +153,26 @@ impl Apply {
     /// come yet.
     pub fn is_live(&self) -> bool {
         self.phase == Phase::Live
+    }
+
+    /// Call `work` before the store shows a commit that its leader did not
+    /// publish (`Store::await_leader`), or a catch-up that is not whole.
+    /// `work` ends the readers of the store, and no new one starts before
+    /// the store is whole and its leader published each commit of it. It can
+    /// run more than once.
+    ///
+    /// The store shows such a commit in three cases. A catch-up goes into
+    /// the tables. A catch-up is too large to wait in memory. The commits
+    /// that wait for their publication leave no room in the log for the next
+    /// batch.
+    pub fn ends_readers(&mut self, work: impl FnMut() + Send + 'static) {
+        self.ends_readers = Some(Box::new(work));
+    }
+
+    fn end_readers(&mut self) {
+        if let Some(work) = &mut self.ends_readers {
+            work();
+        }
     }
 
     /// Set the bytes that wait at most in a held catch-up and between two
@@ -218,7 +264,7 @@ impl Store {
         if !terms.starts_with(&self.terms()) {
             return Err(broken("the leader does not hold each term of the standby"));
         }
-        if self.last_transaction() == Tid::ZERO {
+        if self.last_committed() == Tid::ZERO {
             return Ok(());
         }
         if self.standby().is_none() {
@@ -240,13 +286,14 @@ impl Store {
     /// that `may_follow` refuses fails and stays as it is.
     pub fn follow(&self, identity: Identity, terms: &[Term], watermark: Tid) -> Result<Apply> {
         self.may_follow(identity, terms)?;
-        let empty = self.last_transaction() == Tid::ZERO;
+        let empty = self.last_committed() == Tid::ZERO;
         let state = match self.standby() {
             Some(state) if !empty => state,
             _ => Standby::Copying,
         };
         self.start_standby(state, identity, terms, empty.then_some(watermark))?;
         *self.lock_outbox() = Tid::ZERO;
+        let (held, write) = bounds();
         Ok(Apply {
             phase: match state {
                 Standby::Copying => Phase::Parts,
@@ -254,12 +301,13 @@ impl Store {
             },
             waiting: Vec::new(),
             size: 0,
-            held: HELD,
-            write: WRITE,
+            held,
+            write,
             fresh: empty,
             consumers: Tid::ZERO,
             files: BTreeMap::new(),
             blobs: BTreeMap::new(),
+            ends_readers: None,
         })
     }
 
@@ -340,6 +388,9 @@ impl Store {
             self.write_live(apply)?;
         } else if apply.is_full() {
             if apply.phase == Phase::Held {
+                // The store is not whole from here.
+                apply.end_readers();
+                self.show(apply, self.last_committed());
                 // An open of a store that is not whole can drop the log. The
                 // log can hold transactions that the standby confirmed.
                 self.fold()?;
@@ -354,6 +405,31 @@ impl Store {
             apply.size = apply.waiting.iter().map(Streamed::size).sum();
         }
         Ok(packs)
+    }
+
+    /// Show each commit up to `tid` to the readers of the store. When their
+    /// leader did not publish one of them, the readers end first.
+    fn show(&self, apply: &mut Apply, tid: Tid) {
+        if tid > self.backend.confirmed() {
+            apply.end_readers();
+            self.backend.confirm(tid);
+        }
+    }
+
+    /// Make room for `bytes` in the log before the caller takes the
+    /// sequencer. The fold takes only what the leader published. When that is
+    /// not enough, the store shows each commit that it holds: the tid of the
+    /// next publication can come behind the batch.
+    fn make_room(&self, apply: &mut Apply, bytes: u64) -> Result<()> {
+        let (last, published) = (self.last_committed(), self.backend.confirmed());
+        if published >= last || self.backend.has_room(bytes) {
+            return Ok(());
+        }
+        self.backend.fold(published)?;
+        if !self.backend.has_room(bytes) {
+            self.show(apply, last);
+        }
+        Ok(())
     }
 
     /// Close the file of each blob that `part` names, with a sync, and
@@ -380,11 +456,17 @@ impl Store {
     /// `whole`, the write also says that the store is whole. Return the
     /// watermark of the leader when the parts hold it, else `Tid::ZERO`.
     fn write_parts(&self, apply: &mut Apply, parts: Vec<Streamed>, whole: bool) -> Result<Tid> {
+        // Each reader sees what the tables hold.
+        let end = parts.iter().rev().find_map(|part| match part {
+            Streamed::Commit(commit) => Some(commit.tid),
+            _ => None,
+        });
+        self.show(apply, end.unwrap_or(Tid::ZERO).max(self.last_committed()));
         let mut sequencer = self.lock_sequencer();
         let previous = (*sequencer).ok_or(ZoeError::Halted)?;
         let last = last_of(&parts, previous)?;
         // The tables hold each commit before the write.
-        self.backend.fold(previous.max(self.last_transaction()))?;
+        self.backend.fold(previous.max(self.last_committed()))?;
         let kept = self.new_kept(&parts)?;
         let intents = self.place_blobs(apply, &parts, &kept, &mut sequencer)?;
         // The sequencer stays empty if a step below fails.
@@ -533,12 +615,12 @@ impl Store {
     /// Write `commits`, whole transactions, as one commit batch with one
     /// sync.
     fn write_batch(&self, apply: &mut Apply, commits: Vec<Streamed>) -> Result<()> {
+        let mut plan = self.plan_of(&commits);
+        self.make_room(apply, plan.estimate)?;
         let mut sequencer = self.lock_sequencer();
-        let previous = (*sequencer).ok_or(ZoeError::Halted)?;
-        let last = last_of(&commits, previous)?;
-        let write = self
-            .backend
-            .begin_batch(&self.plan_of(&commits, previous))?;
+        plan.previous = (*sequencer).ok_or(ZoeError::Halted)?;
+        let last = last_of(&commits, plan.previous)?;
+        let write = self.backend.begin_batch(&plan)?;
         let intents = self.place_blobs(apply, &commits, &[], &mut sequencer)?;
         // The sequencer stays empty if a step below fails.
         *sequencer = None;
@@ -569,12 +651,13 @@ impl Store {
         Ok(())
     }
 
-    /// Return the plan of the batch of `commits`, whole transactions after
-    /// `previous`, as the leader of a batch makes it (ADR 0056, section 4).
-    fn plan_of(&self, commits: &[Streamed], previous: Tid) -> BatchPlan {
+    /// Return the plan of the batch of `commits`, whole transactions, as the
+    /// leader of a batch makes it (ADR 0056, section 4). The caller gives
+    /// the last tid before the batch.
+    fn plan_of(&self, commits: &[Streamed]) -> BatchPlan {
         let large_record = self.write_log.large_record;
         let mut plan = BatchPlan {
-            previous,
+            previous: Tid::ZERO,
             pickle_bytes: 0,
             large_bytes: 0,
             estimate: 0,
@@ -627,7 +710,7 @@ impl Store {
         let mut outbox = self.lock_outbox();
         let mut out = Out::new(self, self.backend.begin_write()?);
         if let Some(rows) = consumers {
-            out.rows(rows, self.last_transaction(), &[])?;
+            out.rows(rows, self.last_committed(), &[])?;
         }
         if let Some(tid) = out.finish()?.consumers {
             (apply.consumers, *outbox) = (tid, tid);

@@ -12,6 +12,7 @@ use zoe_core::{Options, StructuralMerges};
 
 use super::Error;
 use crate::defaults;
+use crate::election::Elects;
 use crate::protocol::catalog::CatalogConfig;
 use crate::protocol::{self, Pool, Queues};
 use crate::replication::Peer;
@@ -182,6 +183,16 @@ impl StorageOptions {
     }
 }
 
+/// What decides which server of a pair leads.
+#[derive(Debug, Clone)]
+pub(super) enum Election {
+    /// The Lease of the pod of the server.
+    Kubernetes,
+    /// The Lease of a test.
+    #[cfg(test)]
+    Given(Elects),
+}
+
 /// The settings of a server.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -190,7 +201,9 @@ pub struct ServeOptions {
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
     pub(super) replication_listen: Option<SocketAddr>,
+    pub(super) read_listen: Option<SocketAddr>,
     pub(super) peer: Option<Peer>,
+    pub(super) election: Option<Election>,
     pub(super) replication_timeout: Duration,
     pub(super) mcp_principal: Option<zoe_mcp::Principal>,
     pub(super) mcp_answers_memory: usize,
@@ -238,7 +251,9 @@ impl ServeOptions {
             admin_listen: None,
             mcp_listen: None,
             replication_listen: None,
+            read_listen: None,
             peer: None,
+            election: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             mcp_principal: None,
             mcp_answers_memory: defaults::MCP_ANSWERS_MEMORY,
@@ -311,6 +326,22 @@ impl ServeOptions {
         self
     }
 
+    /// Open the read port on `addr` (ADR 0075, section 7): a port of the ZEO
+    /// protocol for clients that only read. Each write there fails with
+    /// `ReadOnlyError`. A port of 0 takes a free port. Without this call,
+    /// the server opens no read port.
+    ///
+    /// The port is open while the server leads, and while it follows its
+    /// peer ([`ServeOptions::peer`]). A standby shows only the commits that
+    /// its leader published. The connections go on when it takes the lead.
+    ///
+    /// The port speaks TLS with the files of [`ServeOptions::tls`].
+    #[must_use]
+    pub fn read_listen(mut self, addr: SocketAddr) -> Self {
+        self.read_listen = Some(addr);
+        self
+    }
+
     /// Make the server one of a pair (ADR 0075), whose other server has its
     /// replication port on `address`, as `HOST:PORT`. The server resolves
     /// the host at each connection. Without this call, the server has no
@@ -339,6 +370,42 @@ impl ServeOptions {
             peer.tls = Some(tls);
         }
         self
+    }
+
+    /// Let a Lease of Kubernetes decide which server of the pair leads (ADR
+    /// 0075, section 6). The standby in sync then takes the place of a
+    /// leader that is gone, and no person promotes a server. The server runs
+    /// in a pod of a StatefulSet, with its name in the environment variable
+    /// `POD_NAME`, and its service account can get, create and update the
+    /// Lease. The first label of the address of the peer is the name of the
+    /// other pod. `Server::start` fails with `Error::Election` without them.
+    /// It has no use without [`ServeOptions::peer`].
+    #[must_use]
+    pub fn kubernetes_election(mut self) -> Self {
+        self.election = Some(Election::Kubernetes);
+        self
+    }
+
+    /// Let the Lease of `elects` decide which server of the pair leads.
+    #[cfg(test)]
+    pub(crate) fn elects(mut self, elects: Elects) -> Self {
+        self.election = Some(Election::Given(elects));
+        self
+    }
+
+    /// Return the election of the server, or `None` when a person promotes
+    /// it. It sends no request.
+    pub(super) fn election(&self) -> Result<Option<Elects>, Error> {
+        let (Some(peer), Some(election)) = (&self.peer, &self.election) else {
+            return Ok(None);
+        };
+        match election {
+            Election::Kubernetes => Elects::on_kubernetes(&peer.address)
+                .map(Some)
+                .map_err(Error::Election),
+            #[cfg(test)]
+            Election::Given(elects) => Ok(Some(elects.clone())),
+        }
     }
 
     /// Wait at most `timeout` for the standby of the pair (ADR 0075, section

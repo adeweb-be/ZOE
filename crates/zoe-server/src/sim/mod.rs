@@ -24,6 +24,9 @@
 //! for the fold (through a waiter of the simulation), when the core syncs
 //! the database file or a file of the write-ahead log, and when it ends.
 //!
+//! The module `pair` runs two servers, a leader and its standby, on the same
+//! network, tasks and threads.
+//!
 //! Only the dev-dependency of this crate on itself turns the feature `sim`
 //! on, so only test builds have this module.
 
@@ -31,8 +34,10 @@ mod client;
 mod common;
 mod disk;
 mod drain;
+mod executor;
 mod feed;
 mod net;
+pub mod pair;
 mod pool;
 mod rng;
 mod server;
@@ -44,7 +49,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use zoe_core::vfs::MemVfs;
@@ -57,23 +61,17 @@ use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Stopping, Storag
 use client::SimClient;
 use disk::{Caches, CheckClock, SimClock, SimVfs};
 use drain::SimDrain;
+use executor::{Executor, Picked, Turns};
 use feed::SimFeed;
 use pool::SimPoolClient;
 use rng::Rng;
 pub use vectors::{VectorReport, VectorRun};
 pub(crate) use world::handed_off;
-use world::{
-    Baton, NetFault, Owner, PlannedCrash, Resume, Shared, Task, TaskWaker, Timer, Wait, Why, phase,
-};
+use world::{NetFault, Owner, PlannedCrash, Resume, Shared, Task, Timer, Wait, Why, phase};
 
 /// The most steps of one run. A run that needs more is a bug of the
 /// simulator or a livelock of the code that it runs.
 const MAX_STEPS: u64 = 50_000_000;
-
-/// The longest real time that the driver waits for a thread to give the
-/// baton back. A thread that takes longer is stuck, and the run fails with
-/// the end of its trace.
-const BATON_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The longest one-way delay of a frame when `Faults::delay` is `None`.
 const DEFAULT_DELAY: Duration = Duration::from_millis(2);
@@ -455,9 +453,7 @@ impl Simulation {
 struct Driver {
     plan: Simulation,
     shared: Arc<Shared>,
-    tasks: BTreeMap<u64, (Owner, Task)>,
-    batons: BTreeMap<u64, Baton>,
-    yields: mpsc::Receiver<(u64, Why)>,
+    executor: Executor,
     /// The disk of the current server process.
     disk: MemVfs,
     /// The caches of the database file and of the files of the log of the
@@ -518,10 +514,8 @@ impl Driver {
         Self {
             images: rng.fork(),
             plan,
+            executor: Executor::new(&shared, yields, Turns::Any),
             shared,
-            tasks: BTreeMap::new(),
-            batons: BTreeMap::new(),
-            yields,
             disk: MemVfs::new(),
             caches: Arc::default(),
             crashes: 0,
@@ -599,11 +593,15 @@ impl Driver {
             };
             state.spawn(&self.shared.ready, Owner::Client(id), Box::pin(actor.run()));
         }
-        self.adopt();
+        self.executor.adopt();
         let mut steps = 0u64;
         while self.running() {
             steps += 1;
-            assert!(steps < MAX_STEPS, "the run does not end:\n{}", self.tail());
+            assert!(
+                steps < MAX_STEPS,
+                "the run does not end:\n{}",
+                self.executor.tail()
+            );
             self.fire_timers();
             if !self.step() {
                 self.advance();
@@ -680,7 +678,7 @@ impl Driver {
             assert!(
                 self.shared.now() < deadline,
                 "the consumer of the feed does not catch up:\n{}",
-                self.tail()
+                self.executor.tail()
             );
             self.fire_timers();
             if !self.step() {
@@ -698,7 +696,7 @@ impl Driver {
         let opened = Store::open_full(vfs, clock, Options::default());
         // The open started the fold of the store as a thread of the
         // simulation: the driver takes its baton before the next step.
-        self.adopt();
+        self.executor.adopt();
         let mut state = self.shared.lock();
         match opened {
             Ok(store) => {
@@ -764,18 +762,6 @@ impl Driver {
         }
     }
 
-    /// Move the tasks and the threads that the last step started into the
-    /// driver.
-    fn adopt(&mut self) {
-        let mut state = self.shared.lock();
-        for (id, owner, task) in state.spawned.drain(..) {
-            self.tasks.insert(id, (owner, task));
-        }
-        for (id, baton) in state.new_batons.drain(..) {
-            self.batons.insert(id, baton);
-        }
-    }
-
     /// Run the timers that are due, in order.
     fn fire_timers(&mut self) {
         loop {
@@ -787,72 +773,37 @@ impl Driver {
 
     fn fire(&mut self, timer: Timer) {
         let mut state = self.shared.lock();
-        let mut wakers: Vec<Waker> = Vec::new();
-        match timer {
-            Timer::Wake(waker) => wakers.push(waker),
-            Timer::Deliver {
-                conn,
-                to_client,
-                bytes,
-            } => wakers.extend(net::deliver(&mut state, conn, to_client, bytes)),
-            Timer::Eof { conn, to_client } => wakers.extend(net::eof(&mut state, conn, to_client)),
-            Timer::Reset { conn } => {
-                if state.conns.get(&conn).is_some_and(|conn| !conn.reset) {
-                    state.trace(format!("net breaks connection {conn}"));
-                }
-                wakers.extend(net::reset(&mut state, conn));
-            }
-            Timer::Heal { client } => {
-                if state.partitioned(client).is_none() && state.partitions.remove(&client).is_some()
-                {
-                    state.trace(format!("net heals the partition of c{client}"));
-                }
-            }
-            Timer::Restart => {
+        match net::fire(&mut state, timer) {
+            Ok(wakers) => {
                 drop(state);
-                self.start_server("starts again");
-                return;
+                for waker in wakers {
+                    waker.wake();
+                }
             }
-            Timer::Flush { generation } => {
+            Err(Timer::Flush { generation }) => {
                 self.flush_pending = false;
                 if state.server.up && state.server.generation == generation {
                     state.trace("server syncs late");
                     drop(state);
                     let _ = self.caches.flush(&self.disk);
                 }
-                return;
             }
-        }
-        drop(state);
-        for waker in wakers {
-            waker.wake();
+            Err(_) => {
+                drop(state);
+                self.start_server("starts again");
+            }
         }
     }
 
     /// Run one task or one thread that can run, chosen by the seed. Return
     /// false when nothing can run.
     fn step(&mut self) -> bool {
-        let tasks = self.shared.ready.list();
-        let threads: Vec<u64> = {
-            let state = self.shared.lock();
-            state
-                .threads
-                .iter()
-                .filter(|(_, thread)| self.runnable(state.now, thread.wait))
-                .map(|(id, _)| *id)
-                .collect()
-        };
-        let count = tasks.len() + threads.len();
-        if count == 0 {
-            return false;
+        match self.executor.pick() {
+            None => return false,
+            Some(Picked::Task(id)) => self.executor.poll(id),
+            Some(Picked::Thread(id)) => self.run_thread(id),
         }
-        let pick = self.shared.lock().rng.below(count as u64) as usize;
-        if let Some(&task) = tasks.get(pick) {
-            self.poll(task);
-        } else {
-            self.run_thread(threads[pick - tasks.len()]);
-        }
-        self.adopt();
+        self.executor.adopt();
         // A client reached the phase of a planned crash in this step.
         let reached = self.shared.lock().crash_now.take();
         if let Some(phase) = reached {
@@ -861,48 +812,13 @@ impl Driver {
         true
     }
 
-    /// Tell if a thread that waits as `wait` can run at the time `now`.
-    fn runnable(&self, now: Duration, wait: Wait) -> bool {
-        match wait {
-            Wait::Ready => true,
-            Wait::Syncing { until, .. } => now >= until,
-            Wait::Parked { waiter, deadline } => {
-                self.shared.permits.contains(waiter) || now >= deadline
-            }
-        }
-    }
-
-    fn poll(&mut self, id: u64) {
-        self.shared.ready.take(id);
-        let Some((owner, mut task)) = self.tasks.remove(&id) else {
-            return;
-        };
-        let waker = Waker::from(Arc::new(TaskWaker {
-            id,
-            shared: Arc::clone(&self.shared),
-        }));
-        let mut cx = Context::from_waker(&waker);
-        if task.as_mut().poll(&mut cx) == Poll::Pending {
-            self.tasks.insert(id, (owner, task));
-        }
-    }
-
     /// Hand the baton to the thread `id` until it gives it back for
     /// something else than a sync. With slow syncs, a sync gives the baton
     /// back too: the thread goes on after the time of the sync.
     fn run_thread(&mut self, id: u64) {
-        let mut how = {
-            let mut state = self.shared.lock();
-            match state.threads.get_mut(&id) {
-                Some(thread) => match std::mem::replace(&mut thread.wait, Wait::Ready) {
-                    Wait::Syncing { resume, .. } => resume,
-                    _ => Resume::Go,
-                },
-                None => Resume::Go,
-            }
-        };
+        let mut how = self.executor.turn(id);
         loop {
-            match self.resume(id, how) {
+            match self.executor.resume(id, how) {
                 Why::Sync { grows } => match self.on_sync() {
                     Some(next) if self.plan.slow_syncs && !grows => {
                         let mut state = self.shared.lock();
@@ -939,52 +855,6 @@ impl Driver {
                 _ => return,
             }
         }
-    }
-
-    /// Hand the baton to `id` with `how`, wait until it gives it back, and
-    /// note why.
-    fn resume(&mut self, id: u64, how: Resume) -> Why {
-        let baton = self.batons.get(&id).expect("a thread of the simulation");
-        baton
-            .resume
-            .send(how)
-            .expect("the thread waits for the baton");
-        let Ok((from, why)) = self.yields.recv_timeout(BATON_TIMEOUT) else {
-            panic!(
-                "a thread does not give the baton back within {} s:\n{}",
-                BATON_TIMEOUT.as_secs(),
-                self.tail()
-            );
-        };
-        assert_eq!(from, id, "only one thread runs at a time");
-        let mut state = self.shared.lock();
-        match why {
-            Why::Parked { waiter, deadline } => {
-                let now = state.now;
-                if let Some(thread) = state.threads.get_mut(&id) {
-                    thread.wait = Wait::Parked { waiter, deadline };
-                    let client = thread.client;
-                    // A finite deadline is a lock wait of the core. A thread
-                    // of the store waits for its work.
-                    let store = thread.name.is_some();
-                    if deadline != Duration::MAX && how != Resume::Killed && !store {
-                        let client = client.map_or_else(String::new, |c| format!("c{c} "));
-                        let most = deadline.saturating_sub(now).as_millis();
-                        state.trace(format!("s {client}waits for a lock, {most} ms at most"));
-                    }
-                }
-            }
-            Why::Sync { .. } => {}
-            Why::Exited => {
-                state.threads.remove(&id);
-                drop(state);
-                let baton = self.batons.remove(&id).expect("a thread of the simulation");
-                if let Err(panic) = baton.join.join() {
-                    std::panic::resume_unwind(panic);
-                }
-            }
-        }
-        why
     }
 
     /// Note a sync of the database file or of a file of the log: a commit
@@ -1080,6 +950,7 @@ impl Driver {
                 state.server.health.take(),
             );
             state.server.generation += 1;
+            state.live = BTreeSet::from([generation + 1]);
             let conns: Vec<u64> = state
                 .conns
                 .iter()
@@ -1095,51 +966,7 @@ impl Driver {
         for waker in wakers {
             waker.wake();
         }
-        // The store drops on a thread of the process, never on the driver:
-        // its close waits for the end of its fold, a thread of the process
-        // too. The thread holds the store until its turn below.
-        world::spawn_thread(
-            &self.shared,
-            generation,
-            None,
-            None,
-            Box::new(move || drop(process)),
-        );
-        // The tasks of the process drop first. So each channel of its
-        // threads closes, and each thread ends at its next wait.
-        self.adopt();
-        self.tasks
-            .retain(|_, (owner, _)| *owner != Owner::Server(generation));
-        let mut resumes = 0u32;
-        loop {
-            // A thread that syncs ends first: it can lead a commit batch
-            // that other threads wait for. Then each thread runs in turn
-            // until it waits or ends, so a thread that waits for another
-            // one, as the close of the store waits for its fold, lets it
-            // run.
-            let mut threads: Vec<(bool, u64)> = self
-                .shared
-                .lock()
-                .threads
-                .iter()
-                .filter(|(_, thread)| thread.generation == generation)
-                .map(|(id, thread)| (!matches!(thread.wait, Wait::Syncing { .. }), *id))
-                .collect();
-            if threads.is_empty() {
-                break;
-            }
-            threads.sort_unstable();
-            for (_, id) in threads {
-                resumes += 1;
-                assert!(
-                    resumes < 100_000,
-                    "a thread of a dead server does not end:\n{}",
-                    self.tail()
-                );
-                self.resume(id, Resume::Killed);
-                self.adopt();
-            }
-        }
+        self.executor.end(generation, Box::new(process));
         self.disk = image;
     }
 
@@ -1217,7 +1044,7 @@ impl Driver {
                 !(records && blobs && key)
             })
             .count();
-        let mut findings = findings(&store, &self.disk);
+        let mut findings = findings(&store, &self.disk, true);
         let mut tids = BTreeSet::new();
         match store.iterator(None, None) {
             Ok(transactions) => {
@@ -1249,35 +1076,11 @@ impl Driver {
 
     /// Move the clock to the next timer or lock deadline.
     fn advance(&mut self) {
-        let mut state = self.shared.lock();
-        let deadline = state
-            .threads
-            .values()
-            .filter_map(|thread| match thread.wait {
-                Wait::Parked { deadline, .. } if deadline != Duration::MAX => Some(deadline),
-                Wait::Syncing { until, .. } => Some(until),
-                _ => None,
-            })
-            .min();
-        let next = match (state.next_timer(), deadline) {
-            (Some(timer), Some(deadline)) => timer.min(deadline),
-            (Some(at), None) | (None, Some(at)) => at,
-            (None, None) => {
-                drop(state);
-                panic!("nothing can run and nothing waits:\n{}", self.tail());
-            }
-        };
-        state.now = state.now.max(next);
-    }
-
-    /// Return the end of the trace, for a failure. A thread that is stuck
-    /// can hold the state, so the call does not wait for it.
-    fn tail(&self) -> String {
-        let Some(state) = self.shared.try_lock() else {
-            return "(a stuck thread holds the state of the run)".to_owned();
-        };
-        let start = state.trace.len().saturating_sub(40);
-        state.trace[start..].join("\n")
+        assert!(
+            self.executor.advance(),
+            "nothing can run and nothing waits:\n{}",
+            self.executor.tail()
+        );
     }
 }
 
@@ -1335,13 +1138,16 @@ fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Option<Vec<u8>> {
 
 /// Return the findings on `store`, whose files are on `disk`: each finding
 /// of the checks of `zoe verify`, and each blob file without its blob
-/// record.
-fn findings(store: &Store, disk: &MemVfs) -> Vec<String> {
+/// record. Without `references`, the references to an oid without a record
+/// count for nothing.
+fn findings(store: &Store, disk: &MemVfs, references: bool) -> Vec<String> {
     let report = zoe_convert::verify(store, None);
     let mut findings: Vec<String> = Vec::new();
     findings.extend(report.checksums.iter().map(|p| format!("{p:?}")));
     findings.extend(report.blob_files.iter().map(|p| format!("{p:?}")));
-    findings.extend(report.references.iter().map(|p| format!("{p:?}")));
+    if references {
+        findings.extend(report.references.iter().map(|p| format!("{p:?}")));
+    }
     findings.extend(report.pickles.iter().map(|p| format!("{p:?}")));
     for name in disk.names() {
         let Some(path) = name.strip_prefix("blobs/") else {
@@ -1377,30 +1183,4 @@ fn blob_ids(path: &str) -> Option<(Oid, Tid)> {
     }
     let tid = u64::from_str_radix(tid.strip_prefix("0x")?, 16).ok()?;
     Some((Oid(oid), Tid(tid)))
-}
-
-impl Drop for Driver {
-    /// Drop the tasks, then end the threads that are left, so that no
-    /// thread outlives the run.
-    fn drop(&mut self) {
-        // After a failure, a thread can be stuck and hold the state: the
-        // drop does not wait for it.
-        let failed = std::thread::panicking();
-        self.tasks.clear();
-        let state = if failed {
-            self.shared.try_lock()
-        } else {
-            Some(self.shared.lock())
-        };
-        if let Some(mut state) = state {
-            state.spawned.clear();
-        }
-        for (_, baton) in std::mem::take(&mut self.batons) {
-            let _ = baton.resume.send(Resume::Killed);
-            drop(baton.resume);
-            if !failed {
-                let _ = baton.join.join();
-            }
-        }
-    }
 }

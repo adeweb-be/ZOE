@@ -8,7 +8,9 @@
 //! the metrics of the replication. `terms` decides what a store does to
 //! follow a leader, and `start` what a server does with its stores when it
 //! starts. `role` runs the role of a server with a peer after these two, and
-//! `port` tells what the replication port answers in each role.
+//! `port` tells what the replication port answers in each role. `reads` holds
+//! the clients of the read port back until the leader published what they
+//! read.
 
 mod backup;
 mod lag;
@@ -17,6 +19,7 @@ mod leading;
 mod message;
 mod port;
 mod reader;
+mod reads;
 mod role;
 mod standby;
 mod start;
@@ -27,6 +30,7 @@ pub(crate) use lag::{Lag, render};
 pub(crate) use leader::{Leader, STREAMS, Security, serve};
 pub(crate) use leading::Confirmations;
 pub(crate) use port::{Doing, Port};
+pub(crate) use reads::{Gate, Reads};
 pub(crate) use role::{Decided, Host, Promotions, Role, Serving, Settings as RoleSettings};
 pub(crate) use standby::{Opened, Opens, Shown, Stores, dial};
 

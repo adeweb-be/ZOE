@@ -100,7 +100,7 @@ The methods that the `ZEOStorage` of ZEO 6 exposes, and the ZOE extensions:
 | reads | `loadBefore`, `loadSerial`, `getTid`, `getInvalidations`, `history`, `record_iternext` | as ZEO | `getInvalidations(tid)` reads the transaction index, so a restart keeps the answer. It gives nil past `--invalidation-queue-size` transactions, unless the tid is younger than `--invalidation-age`. `get_size_info`, which a stock server lacks, gives `{length, size}`. |
 | commit | `tpc_begin`, `storea`, `vote`, `tpc_finish`, `tpc_abort`, `checkCurrentSerialInTransaction`, `deleteObject`, `new_oids` | as ZEO | `vote` returns the oid of each conflict that the server resolved (tiers 1 and 2), and a map `{oid, serials, data}` for each conflict that the client resolves (tier 3). The client votes again with the resolved states. A stale read-current serial fails the vote with `ReadConflictError`. `tpc_finish` replies only after the commit is durable. |
 | blobs | `storeBlobStart`, `storeBlobChunk`, `storeBlobEnd`, `storeBlobShared`, `sendBlob` | as ZEO | `storeBlobStart` opens an upload in the open transaction, each `storeBlobChunk` adds to it, and `storeBlobEnd` stages the blob. They have no reply. A call out of this order, or for a transaction that is not open, and an upload file that the server cannot create or write close the connection. In `storeBlobEnd`, a bad oid, serial or pickle and an error of the store fail the vote. `storeBlobShared` needs `--shared-blob-dir`. `sendBlob` checks the size and the hash of the blob before it sends it: `receiveBlobStart`, one `receiveBlobChunk` for each chunk of 64 KiB, `receiveBlobStop`, then the reply. A blob that fails the check gives `StorageSystemError` and no chunk, and a missing blob `POSKeyError`. |
-| copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. `iterator_next` gives the status `p` for a transaction at or before the last pack of the store, and `" "` after it. The commit of a transaction that `tpc_begin` began with a tid and the status `p` raises the time of the last pack of the store to that tid. A connection keeps at most 1,000 open iterators. |
+| copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. `iterator_next` gives the status `p` for a transaction at or before the last pack of the store, and `" "` after it. The commit of a transaction that `tpc_begin` began with a tid and the status `p` raises the time of the last pack of the store to that tid. A server with a peer refuses such a transaction. A connection keeps at most 1,000 open iterators. |
 | maintenance | `pack` | as ZEO | Online: the other calls go on while it runs. A read-only connection packs, as in ZEO, and a read-only store refuses. |
 | undo | `undoa`, `undoInfo`, `undoLog` | as ZEO | `undoa` puts the undo in the open transaction, and the first vote runs it. The reply of the vote gives each oid of the undone transaction. An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
 | extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop`, `outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe`, `keepRevision`, `releaseRevision` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open, but a call without a reply closes it. |
@@ -109,7 +109,9 @@ What the table leaves out:
 
 - **The sizes.** In `get_info`, `length` is the object count of the store, `size` the bytes of the files in the store directory, and `name` the store directory. `get_size_info` and each `info` message give the same `length` and `size`.
 - **`server_status`.** The connections of a storage share its counters. `conflicts_resolved` counts the conflicts that the clients resolved through the vote. `lock_time` is nil and `waiting` is 0, because no lock covers the whole storage. `timeout-thread-is-alive` is true with an idle timeout or a transaction timeout, else `"stub"`. `start` is in UTC. `ruok` gives the same map for each storage, as JSON: `{storage id: map}`.
-- **`getInvalidations`** gives `[last published tid, oids]`, each oid once. The bound counts only the transactions that wrote records. No commit waits for the read of the index.
+- **The read port** (`--read-listen`) speaks the same protocol. Each client there is read-only: the writes of the methods and of the extensions fail with `ReadOnlyError`, `pack` too. On a standby, the last published tid is the one of its leader (see [Reads from both servers](../guide/server.md#reads-from-both-servers)).
+- **A tid that is not published** finds nothing: `loadSerial` and `sendBlob` fail with `POSKeyError`, and `derivation_get` gives nil. Only a server of a pair holds such a tid.
+- **`getInvalidations`** gives `[last published tid, oids]`, each oid once. A server of a pair gives nil for a tid without a transaction in its store: the other server alone had that commit, so the client verifies its whole cache. The bound counts only the transactions that wrote records. No commit waits for the read of the index.
 - **`getTid`** gives the serial of the record that the reads of the connection see. It fails with `POSKeyError` for an oid without a record or whose record is a deletion.
 - **`history`** gives the maps of FileStorage, newest first. A bad oid fails with `POSKeyError`, and a size that is not an int with `TypeError`.
 - **`record_iternext`** past the last object fails with `ValueError`.
@@ -318,7 +320,7 @@ POST /admin/promote?leader-is-stopped=yes HTTP/1.1
 | Call | Parameters | Reply |
 | --- | --- | --- |
 | `POST /admin/drain` | `storage`; `timeout`, the whole seconds that the transactions whose first vote started have to finish, the `--shutdown-timeout` of the server by default | when each storage is quiet, `{"storages": [{"storage", "state": "drained", "connections_closed", "transactions_finished", "transactions_aborted", "last_tid"}, ...]}`. A drain of a drained storage gives its report again. A failed check of the store gives 503 `unavailable`, and the storage stays in the drain: a new drain tries again. |
-| `POST /admin/resume` | `storage` | `{"storages": [{"storage", "state": "serving"}, ...]}`. While one of the storages drains, 409 `conflict`, and no storage changes. A resume of a storage that serves changes nothing. |
+| `POST /admin/resume` | `storage` | `{"storages": [{"storage", "state": "serving"}, ...]}`. While one of the storages drains, or while the server gives its lead away, 409 `conflict`, and no storage changes. A resume of a storage that serves changes nothing. |
 | `POST /admin/subscribe` | `storage`, `consumer`; `from`, a tid in ZODB form, the last published tid by default | `{"consumer", "position"}`. A new named consumer of the feed starts at `from`; a live one keeps its position; a dropped one becomes live again at `from`. A `from` after the last published tid gets 400, and a `from` whose row a pack removed 410 `packed`, with `first` and `watermark`. A read-only storage gets 409 `read_only`. |
 | `POST /admin/acknowledge` | `storage`, `consumer`, `tid` | `{"consumer", "position"}`: the position moves to `tid`, never back. A `tid` after the last published tid gets 400, an unknown consumer 404 `unknown_consumer`, a dropped one 410 `consumer_dropped`. |
 | `POST /admin/unsubscribe` | `storage`, `consumer` | `{"consumer", "removed"}`: `removed` is false for an unknown consumer. |
@@ -343,6 +345,7 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 | `error` | When |
 | --- | --- |
 | `no_peer` | the server has no `--peer`, so it leads always |
+| `election` | the server has `--election`: the Lease decides, and no person |
 | `leads` | the server leads already |
 | `not_whole` | the copy or the catch-up of a store did not end |
 | `not_in_sync` | the leader answers, and a storage does not follow it: the message says why |
@@ -372,7 +375,7 @@ The reader sends an array: the kind, then the values.
 | Message of the reader | Values |
 | --- | --- |
 | `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil, as from a standby with an empty store; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup; `asks`, true for a server that wants the state of the store and no stream. Without the key, it is false |
-| `confirm` | the number of the last message that the reader made durable. A standby sends the first one when its store holds the whole state. It confirms each commit up to that message: the leader of a pair then publishes them. A number that the server did not send closes the connection. The server ignores the `confirm` of another reader |
+| `confirm` | the number of the last message that the reader made durable. A standby sends the first one when its store holds the whole state. It confirms each commit up to that message: the leader of a pair then publishes them. It confirms a `beat` too, when each message before it is durable: so an idle leader knows that its standby follows. A number that the server did not send closes the connection. The server ignores the `confirm` of another reader |
 | `lead` | none. A standby in sync asks for the lead. The server answers with `yours` or `stays`. From another reader, it closes the connection |
 
 Each message of the server is the array `[number, [kind, values...]]`. The numbers start at 1 and go up by one.
@@ -385,7 +388,7 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `sequence` | the name, and the end: each value that the store gave is below it |
 | `rows` | what the rows belong to; a namespace or nil; a boolean; the tid that the rows are as of; the items. With true, the rows replace each row of that kind, or of that namespace. With false, they add to it |
 | `packed` | the tid of a pack that ended, and true when it collected garbage. It comes after each commit that ended before the pack did. A standby then packs its own store in the same way |
-| `beat` | the last published tid, once a second, also while the server waits |
+| `beat` | the last published tid, once a second, also while the server waits. A standby also gets one after each publication |
 | `yours` | a tid. The answer to `lead`: the store of the server is a standby now, and ends at the tid. The reader can lead when it has `yours` for each storage and its store ends at that tid |
 | `stays` | a text for a person. The answer to `lead`: the server keeps the lead |
 
@@ -407,7 +410,7 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `tls` | the store is encrypted, and the connection has no TLS |
 | `identity` | the reader has the identity of another store |
 | `fork` | the store is a fork |
-| `read_only` | the reader says `standby`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate |
+| `read_only` | the reader says `standby` or `asks`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate, and its term counts for nothing |
 | `term` | the reader says `standby`, and has a higher term: this server was replaced, and stops to lead |
 | `standby` | the server follows its peer |
 | `waiting` | the server asks its peer, or waits for a promotion |
