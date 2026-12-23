@@ -6,7 +6,7 @@
 //! `Clients` leaves nothing that holds a store.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
@@ -70,6 +70,8 @@ impl Clients {
         });
         let found: Vec<_> = found.collect();
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
+        // The read port holds no store until it opens.
+        let read: Vec<_> = storages.iter().map(Arc::downgrade).collect();
         let pool = Pool::new(options.pool_threads());
         let storages = Storages::new(storages.to_vec(), options.queues.client);
         let storages = Arc::new(storages.with_pool(pool.clone()));
@@ -126,6 +128,11 @@ impl Clients {
             move || {
                 health.feeds(feeds);
                 health.opened(found);
+                for storage in read.iter().filter_map(Weak::upgrade) {
+                    if let Some(reads) = storage.reads() {
+                        reads.opens(&storage);
+                    }
+                }
             }
         };
         if gate.opened.is_some() {

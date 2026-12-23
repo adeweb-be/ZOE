@@ -245,6 +245,7 @@ pub(crate) async fn serve<S>(
         number: 0,
         beaten: now,
         published: None,
+        follows: false,
     };
     let (leader, n, _place) = match place {
         Ok(place) => place,
@@ -392,6 +393,9 @@ struct Connection<S> {
     /// The last published tid of the storage. A connection without a
     /// storage sends no `beat`.
     published: Option<watch::Receiver<Tid>>,
+    /// The reader is a standby. It gets a `beat` after each publication too,
+    /// because its clients see only what the last one gave.
+    follows: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
@@ -430,7 +434,8 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
 
     async fn beat(&mut self) -> Result<(), End> {
         self.beaten = self.runtime.now();
-        let published = self.published.as_ref().map(|last| *last.borrow());
+        let published = self.published.as_mut();
+        let published = published.map(|last| *last.borrow_and_update());
         let Some(last) = published else {
             return Ok(());
         };
@@ -476,6 +481,7 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
                 () = self.stopping.wait() => return Err(End::Stop),
                 end = &mut self.incoming => return Err(end),
                 output = &mut work => return Ok(output),
+                () = moved(&mut self.published), if self.follows => {}
                 () = self.runtime.sleep(BEAT.saturating_sub(since)) => {}
             }
             self.beat().await?;
@@ -618,6 +624,16 @@ fn read_blob(mut reader: BlobReader, oid: Oid, tid: Tid) -> Result<(BlobReader, 
     Ok((reader, bytes))
 }
 
+/// Wait until the storage publishes a tid after the one of the last `beat`.
+async fn moved(published: &mut Option<watch::Receiver<Tid>>) {
+    if let Some(published) = published
+        && published.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 /// Wait for the answer to `standby` when it asks for the lead. Another
 /// reader gets none.
 async fn word(standby: Option<&Standby>) -> Word {
@@ -683,6 +699,7 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                 seat.get_or_init(|| Arc::new(confirmations.join(stream.position())));
             }
             self.connection.send(FromLeader::Welcome(welcome)).await?;
+            self.connection.follows = standby;
             return Ok(Some((stream, woken, share)));
         }
         self.connection.refuse(welcome, peer, false).await;

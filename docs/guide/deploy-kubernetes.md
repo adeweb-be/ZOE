@@ -64,7 +64,7 @@ The NetworkPolicy selects the pod of the server, so it closes each port that it 
 | --- | --- |
 | 8100, ZEO | every client, as without the policy. To let only the Plone instances through, add the labels of their pods as a source. |
 | 8101, admin | Prometheus, and the pods of the same namespace with the label `zoe.dev/admin: "true"`. Give this label to a pod that runs `zoe admin`, `zoe feed` or `zoe mcp --admin`. |
-| another port | nobody. The manifests open no MCP listener and no replication port: when you set `mcp-listen` or `replication-listen`, add its port to the policy, for the pods that need it only. |
+| another port | nobody. The manifests open no MCP listener, no replication port and no read port: when you set `mcp-listen`, `replication-listen` or `read-listen`, add its port to the policy, for the pods that need it only. |
 
 - The policy needs a network plugin that enforces NetworkPolicy. Without one, the cluster accepts the object and each pod still reaches the admin port. To check it, call `/readyz` on the Service `zoe-admin` from a pod without the label: the call must time out or fail.
 - The probes come from the kubelet, on the node of the pod, and the plugin must let that node through. So the policy does not stop a process of that node, and with most plugins it does not stop a pod with `hostNetwork` there.

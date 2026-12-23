@@ -164,14 +164,54 @@ pub(super) fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Listen on the address of `socket`.
-pub(super) fn listen(socket: TcpSocket) -> io::Result<TcpListener> {
+fn listen(socket: TcpSocket) -> io::Result<TcpListener> {
     socket.listen(1024)
+}
+
+/// A TCP address that the server listens on only at times. Between them, it
+/// refuses each connection.
+pub(super) struct Reserved {
+    address: SocketAddr,
+    /// The socket that holds the address while nothing listens there.
+    socket: Option<TcpSocket>,
+}
+
+impl Reserved {
+    /// Take `address`. The call must run in the context of a runtime, as
+    /// each other one.
+    pub(super) fn new(address: SocketAddr) -> io::Result<Self> {
+        let socket = reserve(address)?;
+        Ok(Self {
+            address: socket.local_addr()?,
+            socket: Some(socket),
+        })
+    }
+
+    /// The address, with the port that it took.
+    pub(super) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Listen on the address.
+    pub(super) fn listen(&mut self) -> io::Result<TcpListener> {
+        self.hold()?;
+        let socket = self.socket.take().expect("the address is held");
+        listen(socket)
+    }
+
+    /// Take the address again after the end of its listener.
+    pub(super) fn hold(&mut self) -> io::Result<()> {
+        if self.socket.is_none() {
+            self.socket = Some(reserve(self.address)?);
+        }
+        Ok(())
+    }
 }
 
 /// Take the address `addr`, and refuse each connection until `listen`. The
 /// socket takes SO_REUSEADDR, so a restarted server binds the same port at
 /// once.
-pub(super) fn reserve(addr: SocketAddr) -> io::Result<TcpSocket> {
+fn reserve(addr: SocketAddr) -> io::Result<TcpSocket> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {

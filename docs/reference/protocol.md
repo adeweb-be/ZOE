@@ -109,7 +109,9 @@ What the table leaves out:
 
 - **The sizes.** In `get_info`, `length` is the object count of the store, `size` the bytes of the files in the store directory, and `name` the store directory. `get_size_info` and each `info` message give the same `length` and `size`.
 - **`server_status`.** The connections of a storage share its counters. `conflicts_resolved` counts the conflicts that the clients resolved through the vote. `lock_time` is nil and `waiting` is 0, because no lock covers the whole storage. `timeout-thread-is-alive` is true with an idle timeout or a transaction timeout, else `"stub"`. `start` is in UTC. `ruok` gives the same map for each storage, as JSON: `{storage id: map}`.
-- **`getInvalidations`** gives `[last published tid, oids]`, each oid once. The bound counts only the transactions that wrote records. No commit waits for the read of the index.
+- **The read port** (`--read-listen`) speaks the same protocol. Each client there is read-only: the writes of the methods and of the extensions fail with `ReadOnlyError`, `pack` too. On a standby, the last published tid is the one of its leader (see [Reads from both servers](../guide/server.md#reads-from-both-servers)).
+- **A tid that is not published** finds nothing: `loadSerial` and `sendBlob` fail with `POSKeyError`, and `derivation_get` gives nil. Only a server of a pair holds such a tid.
+- **`getInvalidations`** gives `[last published tid, oids]`, each oid once. A server of a pair gives nil for a tid without a transaction in its store: the other server alone had that commit, so the client verifies its whole cache. The bound counts only the transactions that wrote records. No commit waits for the read of the index.
 - **`getTid`** gives the serial of the record that the reads of the connection see. It fails with `POSKeyError` for an oid without a record or whose record is a deletion.
 - **`history`** gives the maps of FileStorage, newest first. A bad oid fails with `POSKeyError`, and a size that is not an int with `TypeError`.
 - **`record_iternext`** past the last object fails with `ValueError`.
@@ -386,7 +388,7 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `sequence` | the name, and the end: each value that the store gave is below it |
 | `rows` | what the rows belong to; a namespace or nil; a boolean; the tid that the rows are as of; the items. With true, the rows replace each row of that kind, or of that namespace. With false, they add to it |
 | `packed` | the tid of a pack that ended, and true when it collected garbage. It comes after each commit that ended before the pack did. A standby then packs its own store in the same way |
-| `beat` | the last published tid, once a second, also while the server waits |
+| `beat` | the last published tid, once a second, also while the server waits. A standby also gets one after each publication |
 | `yours` | a tid. The answer to `lead`: the store of the server is a standby now, and ends at the tid. The reader can lead when it has `yours` for each storage and its store ends at that tid |
 | `stays` | a text for a person. The answer to `lead`: the server keeps the lead |
 

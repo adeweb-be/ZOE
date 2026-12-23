@@ -27,7 +27,10 @@ impl Session {
     pub(super) fn derivation_get(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [oid, tid, kind, name] = args.exactly::<4>()?;
         let (oid, tid, kind, name) = (oid_of(oid)?, tid_of(tid)?, kind_of(kind)?, name_of(name)?);
-        let value = self.store.derivation_get(oid, tid, kind, name)?;
+        let value = match self.shows(tid) {
+            true => self.store.derivation_get(oid, tid, kind, name)?,
+            false => None,
+        };
         let op = if value.is_some() { "hit" } else { "miss" };
         self.storage.metrics.count_derivation(kind, op);
         Ok(value.map_or(Value::Nil, Value::Binary))
@@ -43,6 +46,7 @@ impl Session {
         Ok(Value::Array(
             values
                 .into_iter()
+                .filter(|value| self.shows(value.tid))
                 .map(|value| {
                     Value::Array(vec![
                         p64(value.tid.0),

@@ -201,6 +201,7 @@ pub struct ServeOptions {
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
     pub(super) replication_listen: Option<SocketAddr>,
+    pub(super) read_listen: Option<SocketAddr>,
     pub(super) peer: Option<Peer>,
     pub(super) election: Option<Election>,
     pub(super) replication_timeout: Duration,
@@ -250,6 +251,7 @@ impl ServeOptions {
             admin_listen: None,
             mcp_listen: None,
             replication_listen: None,
+            read_listen: None,
             peer: None,
             election: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
@@ -321,6 +323,22 @@ impl ServeOptions {
     #[must_use]
     pub fn replication_listen(mut self, addr: SocketAddr) -> Self {
         self.replication_listen = Some(addr);
+        self
+    }
+
+    /// Open the read port on `addr` (ADR 0075, section 7): a port of the ZEO
+    /// protocol for clients that only read. Each write there fails with
+    /// `ReadOnlyError`. A port of 0 takes a free port. Without this call,
+    /// the server opens no read port.
+    ///
+    /// The port is open while the server leads, and while it follows its
+    /// peer ([`ServeOptions::peer`]). A standby shows only the commits that
+    /// its leader published. The connections go on when it takes the lead.
+    ///
+    /// The port speaks TLS with the files of [`ServeOptions::tls`].
+    #[must_use]
+    pub fn read_listen(mut self, addr: SocketAddr) -> Self {
+        self.read_listen = Some(addr);
         self
     }
 

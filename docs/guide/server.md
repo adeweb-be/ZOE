@@ -199,7 +199,7 @@ The mode does not survive a restart: a server that starts serves every storage. 
 
 A second server can follow the first one and keep a second copy of its stores (ADR 0075). The first server is the leader: it serves the clients, and a commit waits until the second one holds it too. The second one is its standby. When the leader is gone, a person promotes the standby with one command, and the clients find it by themselves.
 
-**What a pair does not do.** No standby takes the lead by itself: two hosts have no referee, so only a person can know that the other one is stopped. A standby serves no reads and no backup. A pair does not replace your [backups](backup-restore.md): a wrong write reaches both stores.
+**What a pair does not do.** No standby takes the lead by itself: two hosts have no referee, so only a person can know that the other one is stopped. A standby serves no writes and no backup, and it serves reads only [on a port of its own](#reads-from-both-servers). A pair does not replace your [backups](backup-restore.md): a wrong write reaches both stores.
 
 ### Make a pair
 
@@ -277,13 +277,42 @@ A larger `--replication-timeout` holds the site longer when the standby stops. A
 
 ### A standby
 
-- **The ports.** The standby opens its admin port and its replication port. It holds the addresses of its ZEO port and of its MCP listener, and refuses each connection there. `/healthz` gives 200, and `/readyz` gives 503, both with the line `1: standby`. Use `/healthz` for a liveness probe. The feed and the admin calls give 503 with the code `standby`, except `zoe admin promote`.
+- **The ports.** The standby opens its admin port and its replication port. With `--read-listen`, it also serves [clients that only read](#reads-from-both-servers). It holds the addresses of its ZEO port and of its MCP listener, and refuses each connection there. `/healthz` gives 200, and `/readyz` gives 503, both with the line `1: standby`. Use `/healthz` for a liveness probe. The feed and the admin calls give 503 with the code `standby`, except `zoe admin promote`.
 - **A pack** of the leader runs on the standby after it, with the option `--pack-gc` of the leader. Give both servers the same options. A server that was away during a pack asks its own `--pack-gc`.
 - **A standby that was away** follows from its last transaction. When a pack of the leader removed what it misses, it drops its store and copies the store of the leader again. The log says so at WARN. The copy needs the time and the network of the whole store.
 - **Its work.** The standby keeps its own catalog mirrors, text indexes and vector indexes, so it needs the memory of the leader. It removes the expired keys and the read messages itself, so its clock must be right. It embeds nothing: the vectors come from the leader. With Qdrant, give each server its own `--qdrant-prefix`, or both write the same collections.
 - **Encryption.** Each store has its own key, and an encrypted leader needs TLS on the port. When only the standby is encrypted, it holds no vectors.
 
 [Monitoring](monitoring.md#the-lag-of-a-standby) gives the metrics of the lag.
+
+### Reads from both servers
+
+`--read-listen` opens a second port for clients, on the leader and on the standby. Each client there only reads, and a write raises `ReadOnlyError`. So the pages that only read stay up while no server takes writers: after the loss of the leader, and until somebody promotes the standby.
+
+1. Give both servers the option, each with its own address:
+
+   ```sh
+   zoe serve ... --read-listen 192.0.2.10:8103
+   ```
+
+2. Add the two addresses to each client, with `read-only-fallback` (see [Two servers](clients.md#two-servers)).
+
+What a client of the standby gets:
+
+- **Only what the leader published.** A commit shows on the standby soon after it shows on the leader, and never before. Nothing bounds the delay: a standby that lost its leader keeps its last state.
+- **The catalog, the text and the vector queries**, with the answers of the leader at the same transaction.
+- **A promotion without a new connection.** The clients of the port stay, and get the commits of the new leader.
+
+The port of the standby is closed, and refuses each connection:
+
+- while the standby copies the store of its leader or takes what it missed. The clients that it has lose their connection at that time, and come back after it;
+- after a start of the standby without its leader, until the leader is back or somebody promotes the server.
+
+It is one port for all the storages. When one of them copies, the port is closed for all.
+
+The port takes the TLS options of the ZEO port. A certificate of `--tls-read-only-client-ca` is enough for it. The clients have a read pool of their own, of `--blocking-threads` threads, so many readers do not hold up the clients that write. A server without a peer can have the port too.
+
+The feed, the MCP listener and the admin calls stay closed on a standby, except `zoe admin promote`.
 
 ### Change the leader
 

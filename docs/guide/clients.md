@@ -154,6 +154,23 @@ A client of [a pair of servers](server.md#a-leader-and-its-standby) lists the ZE
 
 `<zeoclient>` takes the same lines. After a change of the leader, the client connects to the new one within a few seconds and checks its cache, as after a restart of the server. A transaction that is open then fails, and Zope runs the request again when the error allows it. A commit whose reply did not come can be in the store or not, as at each loss of a connection.
 
+**To read while no server leads**, give both servers a [read port](server.md#reads-from-both-servers), add its address on both, and set `read-only-fallback`:
+
+```xml
+<zoeclient>
+  server 192.0.2.10:8100
+  server 192.0.2.11:8100
+  server 192.0.2.10:8103
+  server 192.0.2.11:8103
+  storage 1
+  read-only-fallback true
+</zoeclient>
+```
+
+The client takes a ZEO port when one of them is open. Else it takes a read port: the pages that only read work, and a write raises `ReadOnlyError`. Once a server leads, the client moves to its ZEO port by itself. `<zeoclient>` works in the same way.
+
+An instance that never writes, such as one for reports, can list the read ports only, with `read-only true`.
+
 ## A server host that dies
 
 A server process that ends closes its connections, so each client knows at once. A host that loses its power closes nothing, and the client must find out.

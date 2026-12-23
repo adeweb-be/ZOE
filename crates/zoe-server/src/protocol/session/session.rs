@@ -683,6 +683,9 @@ impl Session {
     fn send_blob(&self, args: Args<'_>, reply: &mut Reply) -> Outcome {
         let download = args.exactly::<2>().and_then(|[oid, serial]| {
             let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
+            if !self.shows(serial) {
+                return Err(ZoeError::NotFound { oid }.into());
+            }
             // One read checks the whole blob, and a second read streams it.
             let checked = self.store.check_blob(oid, serial)?;
             #[cfg(test)]
@@ -773,7 +776,18 @@ impl Session {
     fn load_serial(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [oid, serial] = args.exactly::<2>()?;
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
+        if !self.shows(serial) {
+            return Err(ZoeError::NotFound { oid }.into());
+        }
         Ok(Value::Binary(self.store.load_serial(oid, serial)?))
+    }
+
+    /// Tell if a client can see what the transaction `tid` wrote. A server of
+    /// a pair can hold a transaction that it did not publish (ADR 0075,
+    /// sections 3 and 7). A call that names a tid checks it here, because
+    /// the store gives the records of such a transaction by their tid.
+    pub(super) fn shows(&self, tid: Tid) -> bool {
+        tid <= self.store.last_transaction()
     }
 
     /// Return at most `size` records of an oid, newest first, as the maps
@@ -947,13 +961,7 @@ impl Session {
         });
         let tid = finished.tid;
         let others = match self.store.written_oids(tid, tid, usize::MAX) {
-            Ok(Some(oids)) => Others::Send(message::notify(
-                "invalidateTransaction",
-                vec![
-                    p64(tid.0),
-                    Value::Array(oids.into_iter().map(|oid| p64(oid.0)).collect()),
-                ],
-            )),
+            Ok(Some(oids)) => Others::Send(message::invalidation(tid, oids)),
             Ok(None) => Others::Close,
             Err(error) => {
                 tracing::warn!(
@@ -1012,9 +1020,20 @@ impl Session {
     /// `invalidation-age` gets every transaction after it, whatever their
     /// number. The index reads in slices, each a snapshot, so a commit
     /// never waits for the read.
+    ///
+    /// A store with a term also gives nil for a tid that it has no
+    /// transaction for (ADR 0075, section 7). After a promotion, a client can
+    /// know a commit that only the other server had, and no invalidation
+    /// names what it wrote.
     fn get_invalidations(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [tid] = args.exactly::<1>()?;
         let tid = u64_of(tid)?;
+        if tid != 0 && !self.store.terms().is_empty() {
+            let known = self.store.iterator(Some(Tid(tid)), Some(Tid(tid)))?.next();
+            if !matches!(known, Some(Ok(_))) {
+                return Ok(Value::Nil);
+            }
+        }
         // The connection gets the invalidation of each commit after `last`.
         let last = self.storage.invalidations.published();
         let queues = self.storage.queues;
