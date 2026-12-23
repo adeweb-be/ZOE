@@ -55,6 +55,7 @@ use zoe_core::vfs::MemVfs;
 use zoe_core::{Identity, Oid, Standby, Store, Tid};
 
 use super::Faults;
+use super::choices::{self, Choice};
 use super::common::{ADDR, OIDS};
 use super::disk::{Caches, START, SimVfs, StillClock};
 use super::executor::{Executor, Picked, Turns};
@@ -444,24 +445,51 @@ pub struct PairReport {
     pub trace: Vec<String>,
     /// The simulated time of the run.
     pub elapsed: Duration,
+    /// The choices of the run, after `Pair::keep_choices`.
+    choices: Vec<Choice>,
+}
+
+impl PairReport {
+    /// Return where the choices of this run and of `other`, a run of the
+    /// same seed, part, for a failure. Both runs kept their choices.
+    pub fn difference(&self, other: &PairReport) -> String {
+        choices::difference(&self.choices, &other.choices)
+    }
 }
 
 /// A run of a pair with a seed.
 #[derive(Clone, Copy, Debug)]
 pub struct Pair {
     seed: u64,
+    keeps_choices: bool,
 }
 
 impl Pair {
     /// Return the run of `seed`. The seed decides each event of it.
     pub fn new(seed: u64) -> Self {
-        Self { seed }
+        Self {
+            seed,
+            keeps_choices: false,
+        }
+    }
+
+    /// Keep the choices of the run for `PairReport::difference`. The run
+    /// stays the same.
+    pub fn keep_choices(mut self) -> Self {
+        self.keeps_choices = true;
+        self
     }
 
     /// Run the pair. The call panics when the run does not end, with the
     /// state of both servers.
     pub fn run(self) -> PairReport {
-        Driver::new(self.seed).run()
+        let mut driver = Driver::new(self.seed);
+        if self.keeps_choices {
+            let choices = Arc::default();
+            driver.rng.keep(&choices);
+            driver.shared.lock().rng.keep(&choices);
+        }
+        driver.run()
     }
 }
 
@@ -634,7 +662,7 @@ impl Driver {
         let disk = self.disks[FIRST].files.clone();
         // No process of the run has this number.
         let identity = Identity::from_bytes([u8::MAX; 16]);
-        let (clock, options) = (StillClock(START), self.settings.options());
+        let (clock, options) = (StillClock(START), self.settings.filled());
         let store =
             zoe_core::testing::with_identity(identity, || Store::open_full(disk, clock, options));
         let store = store.expect("a new store opens");
@@ -1382,6 +1410,7 @@ impl Driver {
             checked: self.snapshots.len(),
             trace: std::mem::take(&mut state.trace),
             elapsed: state.now,
+            choices: self.rng.choices().map_or_else(Vec::new, |kept| kept.take()),
         }
     }
 
@@ -1448,5 +1477,47 @@ impl Driver {
             text += "\n";
         }
         panic!("{text}{}\n{}", self.waiting(), self.executor.tail());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use zoe_core::vfs::Vfs;
+
+    use super::*;
+
+    /// Return each file of the disk of the first server of `seed` before the
+    /// run, and the number of the operations that a power loss can lose.
+    fn filled(seed: u64) -> (BTreeMap<String, Vec<u8>>, usize) {
+        let driver = Driver::new(seed);
+        driver.fill();
+        let disk = &driver.disks[FIRST].files;
+        let mut waiting = 0;
+        disk.crash_now(|pending| {
+            waiting = pending;
+            pending
+        });
+        let read = |name: String| {
+            let mut bytes = Vec::new();
+            let mut file = Vfs::read_file(disk, &name).unwrap();
+            file.read_to_end(&mut bytes).unwrap();
+            (name, bytes)
+        };
+        (disk.names().into_iter().map(read).collect(), waiting)
+    }
+
+    /// The seeds 1 and 3 have a small log.
+    #[test]
+    fn a_seed_fills_the_first_store_with_the_same_bytes() {
+        for seed in 0..4 {
+            let (first, second) = (filled(seed), filled(seed));
+            assert!(first.0.keys().eq(second.0.keys()), "seed {seed}: the files");
+            for (name, bytes) in &first.0 {
+                assert!(*bytes == second.0[name], "seed {seed}: the bytes of {name}");
+            }
+            assert_eq!(first.1, second.1, "seed {seed}: what waits for a sync");
+        }
     }
 }
