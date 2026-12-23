@@ -1,0 +1,134 @@
+{{- $pair := eq (int .Values.tier) 2 }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "zoe.labels" . | nindent 4 }}
+spec:
+  {{- if $pair }}
+  replicas: 2
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  serviceName: {{ .Release.Name }}
+  {{- else }}
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  serviceName: {{ .Release.Name }}-admin
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "zoe.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "zoe.labels" . | nindent 8 }}
+    spec:
+      {{- if $pair }}
+      serviceAccountName: {{ .Release.Name }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "zoe.labels" . | nindent 18 }}
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      terminationGracePeriodSeconds: {{ add .Values.shutdownTimeout 15 }}
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: zoe
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: ["serve"]
+          env:
+            {{- if $pair }}
+            # ZOE_CONFIG uses this variable, so it comes first.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ZOE_CONFIG
+              value: /etc/zoe/$(POD_NAME).toml
+            {{- else }}
+            - name: ZOE_CONFIG
+              value: /etc/zoe/zoe.toml
+            {{- end }}
+          ports:
+            - name: zeo
+              containerPort: 8100
+              protocol: TCP
+            - name: admin
+              containerPort: 8101
+              protocol: TCP
+            {{- if $pair }}
+            - name: replication
+              containerPort: 8103
+              protocol: TCP
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 360
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: {{ $pair | ternary "/readyz?standby=ok" "/readyz" }}
+              port: admin
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/zoe
+            - name: config
+              mountPath: /etc/zoe
+              readOnly: true
+            {{- if .Values.tls.secretName }}
+            - name: tls
+              mountPath: /etc/zoe-tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}
+        {{- if .Values.tls.secretName }}
+        {{- include "zoe.tls" . | nindent 8 }}
+        {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "zoe.labels" . | nindent 10 }}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: {{ .Values.storage.className | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size | quote }}

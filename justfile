@@ -881,6 +881,11 @@ plone scenario="zoe" command="start" *args:
 # servers themselves, and write
 # target/bench/zoe-bench/<command>-<started>.json. `--standby-dir DIR` puts
 # the store of the standby on another disk.
+# `just bench failover` builds `zoe` in release and runs the benchmark of a
+# failover (ADR 0075): it ends the leader of a pair, promotes its standby,
+# and measures the time until each client commits again. It writes
+# target/bench/failover/<started>.json and prints its rows. It fails when an
+# acknowledged commit is lost.
 # `just bench plone COMMAND` runs the Plone end-to-end benchmark of
 # bench/plone: Locust against a synthetic Plone site on ZEO and on zoe
 # serve (`prepare`, `run`, `campaign`, `report`, `serve`, `fixtures`), and
@@ -966,12 +971,12 @@ plone scenario="zoe" command="start" *args:
 # Each benchmark holds the bench lock, an exclusive flock(2) on
 # ZOE_BENCH_LOCK (target/bench/bench.lock by default), from before its
 # build to its end, so one benchmark runs at a time: `run`, `native`,
-# `client`, `load`, `saturate`, `pack`, `pair`, `catch-up`, `plone prepare`,
-# `plone run`, `plone campaign`, `catalog prepare`, `catalog plans`,
-# `catalog` with its scenarios, `replay RUN`, and `vectors` with its
-# commands. The showcase takes it for each of its runs. A child command of
-# a holder takes it through the open file that ZOE_BENCH_LOCK_FD names, so
-# it does not wait for its parent. The tests,
+# `client`, `failover`, `load`, `saturate`, `pack`, `pair`, `catch-up`,
+# `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`,
+# `catalog plans`, `catalog` with its scenarios, `replay RUN`, and `vectors`
+# with its commands. The showcase takes it for each of its runs. A child
+# command of a holder takes it through the open file that
+# ZOE_BENCH_LOCK_FD names, so it does not wait for its parent. The tests,
 # the reports, `index` and `publish` take no lock.
 [positional-arguments]
 bench *args="run":
@@ -1005,7 +1010,7 @@ bench *args="run":
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
-        "shootout run "* | "shootout client run" | "shootout native run" | zoe-bench\ *) lock=true ;;
+        "shootout run "* | "shootout client run" | "shootout native run" | "shootout failover "* | zoe-bench\ *) lock=true ;;
         "plone prepare "* | "plone run "* | "plone campaign "*) lock=true ;;
         "plone catalog prepare" | "plone catalog replay" | "plone catalog plans") lock=true ;;
         "plone catalog " | "plone catalog run" | "plone catalog -"*) lock=true ;;
@@ -1171,8 +1176,8 @@ _bench-zoe-bench command *args:
     PYTHONPATH=bench/common/src exec python3.13 -m benchcommon.zoebench \
         "$zoe_bench" target/bench/work/zoe-bench target/bench/zoe-bench "$@"
 
-# The zodbshootout baseline, the native gate, the client benchmark, and
-# the results trees of bench/shootout.
+# The zodbshootout baseline, the native gate, the client benchmark, the
+# benchmark of a failover, and the results trees of bench/shootout.
 [positional-arguments]
 _bench-shootout *args:
     #!/usr/bin/env bash
@@ -1188,7 +1193,7 @@ _bench-shootout *args:
     shootout=(uv run --locked --project bench/shootout)
     case "${1:-} ${2:-}" in
         "client report" | "native report") ;;
-        run\ * | test\ * | client\ * | native\ *)
+        run\ * | test\ * | client\ * | native\ * | failover\ *)
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;
@@ -1254,9 +1259,20 @@ loupe command="run":
 
 # Check the deployment files in deploy/. `just deploy check` runs the
 # tests of deploy/tests on CPython 3.13: the Tier 1 and Tier 2 manifests,
-# the systemd unit, the supervisor program and the Grafana dashboard. Its
-# environment goes to target/deploy/venv.
-deploy command="check":
+# the Helm chart, which they render and lint, the systemd unit, the
+# supervisor program, the Grafana dashboard and the parts of
+# `just deploy kind` that need no cluster. Its environment goes to
+# target/deploy/venv.
+#
+# `just deploy kind` runs a pair on a Kubernetes cluster in Docker, in the
+# profile `kind` of the shell: a kill of the leader, a lost node, a partition,
+# a rolling restart, a stop of the API server. It builds the static binary of
+# the checkout and makes an image of it, then removes the cluster and the
+# image. The arguments go to deploy/kind/run.py: `--binary FILE` or
+# `--image NAME` in the place of the build, and the names of the scenarios:
+# `just deploy kind --binary target/dist/zoe kill node`. Its clients are the
+# native client of the checkout, on CPython 3.13.
+deploy command="check" *args:
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{ command }}" in
@@ -1264,8 +1280,28 @@ deploy command="check":
             export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/deploy/venv"
             uv run --locked --project deploy --python 3.13 pytest -q deploy/tests
             ;;
+        kind)
+            for tool in docker kind kubectl helm; do
+                if ! command -v "$tool" >/dev/null; then
+                    echo "just deploy kind: no $tool. Docker comes from the host, the others" \
+                        "from the profile: devenv --profile kind shell -- just deploy kind" >&2
+                    exit 2
+                fi
+            done
+            args=({{ args }})
+            case " {{ args }} " in
+                *" --binary"* | *" --image"* | *" --help "*) ;;
+                *)
+                    just release binary target/deploy/kind/binary
+                    args+=(--binary target/deploy/kind/binary/zoe)
+                    ;;
+            esac
+            export UV_PROJECT_ENVIRONMENT=.venv-3.13
+            exec uv run --locked --project python --python 3.13 \
+                python deploy/kind/run.py "${args[@]}"
+            ;;
         *)
-            echo "just deploy: unknown command {{ command }}. Use check." >&2
+            echo "just deploy: unknown command {{ command }}. Use check or kind." >&2
             exit 2
             ;;
     esac

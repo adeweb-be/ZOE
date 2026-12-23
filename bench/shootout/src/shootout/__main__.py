@@ -9,7 +9,7 @@ from pathlib import Path
 import jsonschema
 from benchcommon import files
 
-from shootout import client, native, publish, run
+from shootout import client, failover, native, publish, run
 from shootout.layout import result_path, write_index
 from shootout.storages import STORAGES
 
@@ -86,7 +86,8 @@ def main(argv: list[str] | None = None) -> int:
         "checkout", metavar="CHECKOUT", help="a checkout of the results repository"
     )
 
-    # The options of a run of the client benchmark or of the native gate.
+    # The options of a run of the client benchmark, of the native gate or of
+    # the benchmark of a failover.
     family = argparse.ArgumentParser(add_help=False)
     family.add_argument(
         "--machine",
@@ -175,7 +176,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     native_report.add_argument("result", type=Path)
 
+    failover_cmd = commands.add_parser(
+        "failover",
+        parents=[family],
+        help="the time without a leader, and the commits that remain "
+        "(ADR 0075); fails when an acknowledged commit is lost",
+    )
+    failover_cmd.add_argument(
+        "--end",
+        nargs="+",
+        choices=failover.ENDS,
+        default=list(failover.ENDS),
+        help="the ends of a leader (default: all)",
+    )
+    failover_cmd.add_argument(
+        "--rounds",
+        type=_positive,
+        default=failover.ROUNDS,
+        help="the rounds of each end (default: %(default)s)",
+    )
+    failover_cmd.add_argument(
+        "--wait",
+        type=_positive,
+        default=int(failover.WAIT),
+        help="the longest time that a round waits for the first commit of a "
+        "client, in seconds (default: %(default)s)",
+    )
+
     args = parser.parse_args(argv)
+    if args.command == "failover":
+        return _failover(args)
     if args.command in FAMILIES:
         return _family(args, parser)
     if args.command == "index":
@@ -260,10 +290,7 @@ def _family(args, parser) -> int:
             machine=args.machine,
         )
     jsonschema.validate(result, schema)
-    output = args.output
-    if output is None:
-        stamp = result["run"]["started"].replace("-", "").replace(":", "")
-        output = Path("target/bench") / family / f"{stamp}.json"
+    output = args.output or _stamped(family, result)
     # A run that stops in the write leaves no part of the result.
     files.write_json(output, result)
     if family == "native":
@@ -274,6 +301,33 @@ def _family(args, parser) -> int:
     client.report(result, sys.stdout)
     print(output, flush=True)
     return 0
+
+
+def _failover(args) -> int:
+    """Run the benchmark of a failover, write its result and print its
+    rows."""
+    try:
+        result = failover.run(
+            ends=tuple(args.end),
+            rounds=args.rounds,
+            wait=args.wait,
+            workdir=args.workdir,
+            machine=args.machine,
+        )
+    except (OSError, RuntimeError) as error:
+        print(f"failover: {error}", file=sys.stderr)
+        return 1
+    output = args.output or _stamped("failover", result)
+    files.write_json(output, result)
+    code = failover.report(result, sys.stdout)
+    print(output, flush=True)
+    return code
+
+
+def _stamped(family: str, result: dict) -> Path:
+    """Return the default file of a result of `family`."""
+    stamp = result["run"]["started"].replace("-", "").replace(":", "")
+    return Path("target/bench") / family / f"{stamp}.json"
 
 
 def _native_cell(text: str) -> native.Cell:

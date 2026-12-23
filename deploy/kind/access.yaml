@@ -1,0 +1,57 @@
+# The way of `just deploy kind` to each server: the ZEO port and the admin
+# port of each pod, on a port of each node. `run.py` holds the same numbers.
+# The Services publish a pod that is not ready, because the run looks at a
+# server that starts, waits or follows too.
+apiVersion: v1
+kind: Service
+metadata:
+  name: run-zoe-0
+spec:
+  type: NodePort
+  publishNotReadyAddresses: true
+  selector:
+    statefulset.kubernetes.io/pod-name: zoe-0
+  ports:
+    - name: zeo
+      port: 8100
+      targetPort: zeo
+      nodePort: 30100
+    - name: admin
+      port: 8101
+      targetPort: admin
+      nodePort: 30101
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: run-zoe-1
+spec:
+  type: NodePort
+  publishNotReadyAddresses: true
+  selector:
+    statefulset.kubernetes.io/pod-name: zoe-1
+  ports:
+    - name: zeo
+      port: 8100
+      targetPort: zeo
+      nodePort: 30110
+    - name: admin
+      port: 8101
+      targetPort: admin
+      nodePort: 30111
+---
+# The policy of the pair closes the admin port to the run. Policies add up,
+# so this one opens it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: run-admin
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: zoe
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: admin
+          protocol: TCP

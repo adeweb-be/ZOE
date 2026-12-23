@@ -1,0 +1,53 @@
+# The values of the chart. The defaults give the manifests of deploy/tier1/,
+# and `tier: 2` gives those of deploy/tier2/. The files there explain each
+# field. The objects have the name of the release.
+
+# 1 is one server. 2 is a pair: a leader and a standby.
+tier: 1
+
+# The image that you pushed to your registry, with the tag of a release.
+image: ghcr.io/adeweb-be/zoe:latest
+
+# The volume of each server. Use an SSD class. Kubernetes refuses a change of
+# these two values after the install.
+storage:
+  className: ssd
+  size: 20Gi
+
+# The resources of each server.
+resources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    memory: 2Gi
+
+tls:
+  # The Secret with the certificate of the server: the keys `tls.crt`,
+  # `tls.key` and `ca.crt`. With it, the ZEO port and the replication port
+  # speak TLS, and each client shows a certificate that `ca.crt` signed.
+  # Without it, they have no TLS.
+  secretName: ""
+
+# The longest wait of a stop for the calls and the connections, in seconds.
+# The grace period of the pod is 15 seconds longer.
+shutdownTimeout: 30
+
+# More options of `zoe serve`, as in its configuration file. The chart writes
+# `admin-listen`, `shutdown-timeout`, the options of the pair and those of TLS
+# itself. The two servers of a pair get the same text.
+config: |
+  # One JSON object for each log line on stderr.
+  log-format = "json"
+
+prometheus:
+  # The ServiceMonitor needs the CRDs of the Prometheus Operator. Without
+  # them, set false.
+  serviceMonitor: true
+  # The labels that the serviceMonitorSelector of your Prometheus selects.
+  serviceMonitorLabels: {}
+  # The namespace of your Prometheus and the labels of its pods. The
+  # NetworkPolicy lets them reach the admin port.
+  namespace: monitoring
+  podLabels:
+    app.kubernetes.io/name: prometheus
