@@ -10,27 +10,39 @@
 //!   and the row goes.
 //! - A stop and a drain wait for the last confirmation inside their
 //!   timeout. A commit that nobody confirmed gets no reply.
+//! - A client certificate that is read-only is enough for a backup, and not
+//!   for a standby.
+//! - Two servers as a pair: the standby holds each commit that a client
+//!   saw. It is back in time after a restart of its leader. After its own
+//!   absence, the two stores are equal again.
 //!
-//! The test plays the standby by hand on the replication port. So the test
-//! decides when the standby confirms.
+//! Except in the last case, the test plays the standby by hand on the
+//! replication port. So the test decides when the standby confirms.
 
-use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, BufRead as _, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zoe_core::{Oid, Tid};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use zoe_core::testing::assert_same;
+use zoe_core::{Oid, Options, Standby, Store, Tid};
 
 mod common;
 
 use common::admin::{get_status, id_of, json_of, repr, request, sample};
 use common::frames::{encode, framed};
+use common::tls::certs;
 use common::{
     Conn, MAX, Server, TIMEOUT, Value, begin, commit, fresh_dir, items, last_tid, load, open_store,
-    p64, record, s, stage, status, u64_of, wait_until,
+    p64, record, s, spawn_lock, stage, status, u64_of, wait_until,
 };
+
+const LOCAL: &str = "127.0.0.1:0";
 
 /// The time after which a test takes the absence of a message as final.
 const QUIET: Duration = Duration::from_millis(500);
@@ -60,8 +72,12 @@ fn fill(path: &Path) -> u64 {
 /// Start a server that leads a pair, with `args`, a replication port and an
 /// admin port. Nothing listens at the address of its peer.
 fn lead(args: &[&str]) -> Server {
-    let ports = ["--replication-listen", "--admin-listen"];
-    let ports = ports.map(|port| [port, "127.0.0.1:0"]).concat();
+    lead_on(LOCAL, args)
+}
+
+/// Start a server as `lead` does, with its replication port at `port`.
+fn lead_on(port: &str, args: &[&str]) -> Server {
+    let ports = ["--replication-listen", port, "--admin-listen", LOCAL];
     let peer = ["--peer", "127.0.0.1:9"];
     Server::start(&[args, &ports, &peer].concat(), &[])
 }
@@ -83,9 +99,41 @@ fn in_sync(server: &Server, storage: &str) -> bool {
     gauge.expect("no gauge of the standby") == 1.0
 }
 
+/// Connect to the replication port of `server`.
+fn connect(server: &Server) -> TcpStream {
+    let port = server.replication.expect("no replication address");
+    let stream = TcpStream::connect_timeout(&port, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream
+}
+
+/// Connect as `connect` does, over TLS with the client certificate `name`
+/// of `certs`.
+fn connect_tls(server: &Server, name: &str) -> StreamOwned<ClientConnection, TcpStream> {
+    let cert = |name: &str| {
+        let file = certs().join(format!("{name}.pem"));
+        CertificateDer::from_pem_file(file).unwrap()
+    };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(cert("server-ca")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(certs().join(format!("{name}.key"))).unwrap();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![cert(name)], key)
+        .unwrap();
+    let stream = connect(server);
+    let host = ServerName::from(stream.peer_addr().unwrap().ip());
+    let tls = ClientConnection::new(Arc::new(config), host).unwrap();
+    StreamOwned::new(tls, stream)
+}
+
 /// A reader of the replication port.
-struct Reader {
-    stream: TcpStream,
+struct Reader<S = TcpStream> {
+    stream: S,
     /// The number of the last message.
     number: u64,
 }
@@ -94,9 +142,24 @@ impl Reader {
     /// Ask for the storage `storage` after `last`, as the standby of the
     /// server or as another reader.
     fn open(server: &Server, storage: &str, last: u64, standby: bool) -> Reader {
-        let port = server.replication.expect("no replication address");
-        let stream = TcpStream::connect_timeout(&port, TIMEOUT).unwrap();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        Reader::hello(connect(server), storage, last, standby)
+    }
+
+    fn standby(server: &Server, storage: &str, last: u64) -> Reader {
+        Reader::open(server, storage, last, true)
+    }
+
+    /// Connect as a standby that has nothing, and confirm the whole state.
+    fn whole(server: &Server, storage: &str) -> Reader {
+        let mut standby = Reader::standby(server, storage, 0);
+        standby.follow(0);
+        standby
+    }
+}
+
+impl<S: Read + Write> Reader<S> {
+    /// Send the first message on `stream`.
+    fn hello(stream: S, storage: &str, last: u64, standby: bool) -> Self {
         let mut reader = Reader { stream, number: 0 };
         let format = String::from_utf8(zoe_core::FORMAT_NAME.to_vec()).unwrap();
         let pairs = [
@@ -113,17 +176,6 @@ impl Reader {
         reader
     }
 
-    fn standby(server: &Server, storage: &str, last: u64) -> Reader {
-        Reader::open(server, storage, last, true)
-    }
-
-    /// Connect as a standby that has nothing, and confirm the whole state.
-    fn whole(server: &Server, storage: &str) -> Reader {
-        let mut standby = Reader::standby(server, storage, 0);
-        standby.follow(0);
-        standby
-    }
-
     /// Read the state and each transaction up to `last`, and confirm them.
     fn follow(&mut self, last: u64) {
         let mut tid = self.state();
@@ -136,6 +188,7 @@ impl Reader {
     fn send(&mut self, message: Vec<Value>) {
         let bytes = framed(&encode(&Value::Array(message)));
         self.stream.write_all(&bytes).unwrap();
+        self.stream.flush().unwrap();
     }
 
     /// Confirm each message that the reader read.
@@ -170,6 +223,19 @@ impl Reader {
                 return values;
             }
         }
+    }
+
+    /// Read the `welcome`, and return the first word of what follows, and
+    /// the code of a refusal.
+    fn follows(&mut self) -> Vec<String> {
+        let welcome = self.until("welcome");
+        let pairs = welcome[0].as_map().unwrap();
+        let follows = pairs
+            .iter()
+            .find(|(key, _)| key.as_str() == Some("follows"));
+        let words = items(&follows.unwrap().1);
+        let words = words.iter().take(2).filter_map(Value::as_str);
+        words.map(str::to_owned).collect()
     }
 
     /// Read messages up to the end of the state, and return the tid that
@@ -647,4 +713,146 @@ fn a_drain_waits_for_the_last_confirmation() {
     assert_eq!(status, 200, "{body}");
     let last = &json_of(&head, &body)["storages"][0]["last_tid"];
     assert_eq!(id_of(last.as_str().unwrap()), tid);
+}
+
+#[test]
+fn a_standby_needs_a_client_certificate_that_is_not_read_only() {
+    let dir = fresh_dir("read-only");
+    let path = dir.join("store");
+    let first = fill(&path);
+    let file = |name: &str| s(&certs().join(name)).to_owned();
+    let server = lead(&[
+        "--path",
+        s(&path),
+        "--replication-timeout",
+        "10m",
+        "--tls-cert",
+        &file("server.pem"),
+        "--tls-key",
+        &file("server.key"),
+        "--tls-client-ca",
+        &file("client-ca.pem"),
+        "--tls-read-only-client-ca",
+        &file("read-only-ca.pem"),
+    ]);
+    let hello = |name, last, standby| Reader::hello(connect_tls(&server, name), "1", last, standby);
+
+    // The refusal comes also when the server knows the last tid.
+    for last in [0, first] {
+        let mut refused = hello("reader", last, true);
+        assert_eq!(refused.follows(), ["refused", "read_only"]);
+        refused.ends();
+    }
+    let mut backup = hello("reader", 0, false);
+    assert_eq!(backup.state(), first);
+    assert!(!in_sync(&server, "1"));
+
+    // A server shows its own certificate to its leader.
+    let port = server.replication.unwrap().to_string();
+    let tls = [
+        "--tls-cert",
+        &file("writer.pem"),
+        "--tls-key",
+        &file("writer.key"),
+        "--peer-tls-ca",
+        &file("server-ca.pem"),
+    ];
+    let _standby = follow(&dir.join("standby"), &port, &tls);
+    wait_until("the standby in sync", || in_sync(&server, "1"));
+}
+
+/// Return an address for the replication port of a leader that starts more
+/// than once.
+fn free_port() -> String {
+    // The port of a listener that closed is free for the next one.
+    let port = TcpListener::bind(LOCAL).unwrap().local_addr().unwrap();
+    port.to_string()
+}
+
+/// Start a server on the store in `path` that follows the leader at `port`,
+/// with `args`.
+fn follow(path: &Path, port: &str, args: &[&str]) -> Server {
+    let ports = ["--replication-listen", LOCAL, "--admin-listen", LOCAL];
+    let peer = ["--path", s(path), "--peer", port];
+    let server = Server::start(&[&peer, &ports, args].concat(), &[]);
+    assert!(server.standby);
+    server
+}
+
+/// Check that the server `standby` holds the transaction `tid` now.
+fn assert_holds(standby: &Server, tid: u64) {
+    let admin = standby.admin.unwrap();
+    let applied = sample(admin, "zoe_replication_applied_tid", "storage=\"1\"");
+    // The sample has fewer digits than a tid. Two commits differ by more.
+    assert!(applied >= Some(tid as f64), "{applied:?} is before {tid}");
+}
+
+/// Open the store of a standby, which no server serves.
+fn open_standby(path: &Path) -> Store {
+    let _spawn = spawn_lock();
+    let options = Options {
+        open_standby: true,
+        ..Options::default()
+    };
+    Store::open_with(path, options).unwrap()
+}
+
+#[test]
+fn a_standby_server_holds_each_commit_that_a_client_saw() {
+    let dir = fresh_dir("pair");
+    let (path, copy) = (dir.join("leader"), dir.join("standby"));
+    let mut last = fill(&path);
+    let port = free_port();
+    let args = ["--path", s(&path), "--replication-timeout", "10m"];
+    let mut leader = lead_on(&port, &args);
+    let mut standby = follow(&copy, &port, &[]);
+    for _ in 0..2 {
+        // The standby finds a leader that starts again.
+        leader.kill();
+        leader = lead_on(&port, &args);
+        let mut client = leader.client("1");
+        for n in 0..10 {
+            last = commit(&mut client, 1, &[(OBJECT, last, record(&[n]))]).unwrap();
+            assert_holds(&standby, last);
+        }
+    }
+    leader.kill();
+    standby.kill();
+    assert_eq!(solo(&path), None);
+    let copy = open_standby(&copy);
+    assert_eq!(copy.standby(), Some(Standby::Complete));
+    assert_eq!(copy.last_transaction(), Tid(last));
+}
+
+#[test]
+fn a_leader_and_its_standby_server_are_equal_again_after_an_absence_of_the_standby() {
+    let dir = fresh_dir("absence");
+    let (path, copy) = (dir.join("leader"), dir.join("standby"));
+    let first = fill(&path);
+    let port = free_port();
+    let args = ["--path", s(&path), "--replication-timeout", "3"];
+    let mut leader = lead_on(&port, &args);
+    let mut standby = follow(&copy, &port, &[]);
+    let mut client = leader.client("1");
+    wait_until("the standby in sync", || in_sync(&leader, "1"));
+
+    standby.kill();
+    let mut last = first;
+    for n in 0..10 {
+        last = commit(&mut client, 1, &[(OBJECT, last, record(&[n]))]).unwrap();
+    }
+    assert!(!in_sync(&leader, "1"));
+    let mut standby = follow(&copy, &port, &[]);
+    wait_until("the standby in sync again", || in_sync(&leader, "1"));
+    last = commit(&mut client, 1, &[(OBJECT, last, record(b"both"))]).unwrap();
+    assert_holds(&standby, last);
+
+    drop(client);
+    for server in [&mut leader, &mut standby] {
+        let (status, _) = server.terminate(TIMEOUT);
+        assert_eq!(status.code(), Some(0));
+    }
+    assert_eq!(solo(&path), None);
+    let (leader, standby) = (open_store(&path), open_standby(&copy));
+    assert_same(&leader, &standby, true, "after the absence");
 }

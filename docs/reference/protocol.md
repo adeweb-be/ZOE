@@ -382,6 +382,7 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `tls` | the store is encrypted, and the connection has no TLS |
 | `identity` | the reader has the identity of another store |
 | `fork` | the store is a fork |
+| `read_only` | the reader says `standby`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate |
 
 A reader ignores a key of `hello` and of `welcome` that it does not know.
 
@@ -415,7 +416,7 @@ The first value of `rows` is `ephemeral`, `durable`, `outbox`, `consumers`, `mar
 
 A backup closes the connection at the end of the state.
 
-On the leader of a pair, a `hello` of the standby confirms each transaction up to its `last`, when `["follow"]` answers it. The standby is in sync once it confirmed the end of the state and each commit that a client saw. Whoever says `standby` can confirm, so give the port TLS and a client CA: a wrong confirmation makes the leader acknowledge a commit that no other server holds.
+On the leader of a pair, a `hello` of the standby confirms each transaction up to its `last`, when `["follow"]` answers it. The standby is in sync once it confirmed the end of the state and each commit that a client saw. Whoever says `standby` can confirm, except with a read-only client certificate. So give the port TLS and a client CA: a wrong confirmation makes the leader acknowledge a commit that no other server holds.
 
 ### The limits of a stream
 

@@ -675,6 +675,7 @@ fn a_stream_that_loses_notes_waits_until_the_fold_can_take_its_commits() {
     let store = waiting_store();
     let mut model = Model::default();
     let mut stream = open(&store, Tid::ZERO);
+    stream.announce();
     drain(&store, &mut stream, &mut model);
     let last = commit_with_row(&store, Oid(1), b"waits", "registry", b"a");
     drain(&store, &mut stream, &mut model);
@@ -682,7 +683,8 @@ fn a_stream_that_loses_notes_waits_until_the_fold_can_take_its_commits() {
     for n in 0..2_000 {
         store.sequence(&format!("s{n}")).next().unwrap();
     }
-    // The tables do not hold the commit yet, so no state comes.
+    // The tables do not hold the commit yet, so no state comes. The stream
+    // does not announce one either: the standby would confirm nothing.
     loop {
         let parts = store.stream_next(&mut stream, STEP).unwrap().unwrap();
         if parts.is_empty() {
@@ -696,6 +698,13 @@ fn a_stream_that_loses_notes_waits_until_the_fold_can_take_its_commits() {
     store.confirm(last);
     let parts = store.stream_next(&mut stream, STEP).unwrap().unwrap();
     assert!(!stream.is_live());
+    let start = parts.iter().find_map(|part| match part {
+        Streamed::Rows(rows) => Some(rows),
+        _ => None,
+    });
+    let start = start.expect("the start of the catch-up");
+    assert_eq!((&start.of, start.tid), (&RowsOf::Watermark, last));
+    assert!(start.items.is_empty());
     parts.into_iter().for_each(|part| model.apply(part));
     drain(&store, &mut stream, &mut model);
     check(&store, &model);

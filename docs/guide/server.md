@@ -218,7 +218,7 @@ standby 192.0.2.10:8102
 
 - **The role comes from the stores.** A server whose stores are empty, or are the stores of a standby, follows its peer. Another server leads. It does not ask its peer first, so never start two servers with `--peer` on two copies of one store: both would lead. Two servers whose stores are all empty wait for each other: start the first one once without `--peer`, and commit.
 - **The storages.** Each storage of the standby follows the storage of the same name. A server has one role for all of them.
-- **The certificate.** With `--tls-cert`, the standby shows its own certificate to its leader. So the CA of `--tls-client-ca` or of `--tls-read-only-client-ca` must sign it too.
+- **The certificate.** With `--tls-cert`, the standby shows its own certificate to its leader. So the CA of `--tls-client-ca` of the leader must sign it too. A certificate of `--tls-read-only-client-ca` is enough for a backup only: the leader refuses such a standby.
 - A fork, `--read-only` and `--shared-blob-dir` do not go with `--peer`.
 
 Give the replication port TLS and a client CA. Whoever connects as the standby can read the stores, and can confirm a commit that no other server holds.

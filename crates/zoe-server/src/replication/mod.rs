@@ -17,7 +17,7 @@ mod standby;
 
 pub(crate) use backup::{Settings, backup};
 pub(crate) use lag::{Lag, render};
-pub(crate) use leader::{Leader, STREAMS, serve};
+pub(crate) use leader::{Leader, STREAMS, Security, serve};
 pub(crate) use leading::{Confirmations, Leading};
 pub(crate) use standby::{Opened, Standby, dial};
 

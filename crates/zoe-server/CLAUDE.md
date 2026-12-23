@@ -185,6 +185,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The order of a confirmation is the store, then the hub (`Confirmations::confirmed`). The hub hands a published tid to readers that read the store up to it.
 - The row `solo` is durable before `go_alone`. After the way back, `wait_for_standby` sets the limit of the hub before `remove_solo`. A change of this order loses a commit that a client saw.
 - Give a commit that waits only to a reader that says `standby` (`Stream::confirmed_only`). A backup that holds a lost commit cannot go on after a failover.
+- Refuse a reader that says `standby` with a read-only client certificate before the `hello` reaches the store: a `hello` confirms its last tid.
 - No thread and no lock waits for a confirmation. The hub keeps the commits, and `Confirmations` the replies of the sequences.
 - Each new reply that shows a commit takes its tid from the hub, or reads the store without an exact serial. `tests/leader.rs` checks each call.
 - A message of the stream that ends a commit, a state or a block needs its `What`. Without it, its commit waits until the server goes alone.

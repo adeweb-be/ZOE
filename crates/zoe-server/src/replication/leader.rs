@@ -26,7 +26,9 @@
 //! server with a peer: its confirmations go to `leading`, and it gets each
 //! commit after its sync. Each other reader, such as a backup, gets a commit
 //! only after the standby confirmed it: a failover can lose the others. The
-//! leader does not use the confirmations of these readers.
+//! leader does not use the confirmations of these readers. A reader whose
+//! client certificate is read-only cannot say `standby`: its confirmation
+//! would publish a commit that no other server holds.
 //!
 //! The task holds no store while it waits. The code reaches its tasks, its
 //! threads and the time only through `Runtime`, and takes a stream of
@@ -161,6 +163,16 @@ impl End {
     }
 }
 
+/// What the TLS of a connection says about its reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Security {
+    /// The connection has no TLS.
+    Plain,
+    /// The bytes go through TLS. With `read_only`, the client certificate
+    /// gives no right to write.
+    Tls { read_only: bool },
+}
+
 /// The wait for the end of the messages of the reader.
 type Incoming = Pin<Box<dyn Future<Output = End> + Send>>;
 
@@ -168,13 +180,12 @@ type Incoming = Pin<Box<dyn Future<Output = End> + Send>>;
 type Seat = Arc<OnceLock<Standby>>;
 
 /// Serve the reader `peer` on `stream` until the connection ends, or until
-/// `stopping` tells that the server stops. `tls` tells if the bytes go
-/// through TLS. The connection has the bounds of `newcomer` until its
-/// `hello`.
+/// `stopping` tells that the server stops. The connection has the bounds
+/// of `newcomer` until its `hello`.
 pub(crate) async fn serve<S>(
     stream: S,
     peer: String,
-    tls: bool,
+    security: Security,
     leader: Arc<Leader>,
     mut newcomer: Newcomer,
     mut stopping: Stopping,
@@ -212,7 +223,7 @@ pub(crate) async fn serve<S>(
         .storages
         .iter()
         .find(|served| served.name == hello.storage);
-    let place = match (served, refused(&hello)) {
+    let place = match (served, refused(&hello, security)) {
         (_, Some(refusal)) => Err(refusal),
         (None, None) => Err(Refusal::new(
             "unknown_storage",
@@ -253,6 +264,7 @@ pub(crate) async fn serve<S>(
         live: false,
     };
     let last = hello.last;
+    let tls = security != Security::Plain;
     let end = match link.welcome(hello, tls, &peer).await {
         Ok(Some((stream, woken, share))) => {
             tracing::info!(
@@ -290,7 +302,7 @@ pub(crate) async fn serve<S>(
 }
 
 /// Return the refusal of `hello` that needs no store.
-fn refused(hello: &Hello) -> Option<Refusal> {
+fn refused(hello: &Hello, security: Security) -> Option<Refusal> {
     let ours = String::from_utf8_lossy(FORMAT_NAME);
     if hello.version < VERSION {
         Some(Refusal::new(
@@ -308,6 +320,12 @@ fn refused(hello: &Hello) -> Option<Refusal> {
                 "the store has the format {ours:?}, and the reader has {:?}",
                 hello.format
             ),
+        ))
+    } else if hello.standby && security == (Security::Tls { read_only: true }) {
+        Some(Refusal::new(
+            "read_only",
+            "the client certificate of the standby is read-only: the CA of --tls-client-ca must \
+             sign it, because a standby confirms the commits of its leader",
         ))
     } else {
         None
@@ -789,5 +807,33 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_certificate_that_can_write_makes_a_standby() {
+        let refusal = |standby, security| {
+            let hello = Hello {
+                version: VERSION,
+                format: String::from_utf8_lossy(FORMAT_NAME).into_owned(),
+                storage: "1".to_owned(),
+                identity: None,
+                term: 0,
+                last: Tid::ZERO,
+                standby,
+            };
+            refused(&hello, security).map(|refusal| refusal.code)
+        };
+        let writer = Security::Tls { read_only: false };
+        let reader = Security::Tls { read_only: true };
+        for security in [Security::Plain, writer] {
+            assert_eq!(refusal(true, security), None, "{security:?}");
+        }
+        assert_eq!(refusal(true, reader).as_deref(), Some("read_only"));
+        assert_eq!(refusal(false, reader), None, "a backup");
     }
 }

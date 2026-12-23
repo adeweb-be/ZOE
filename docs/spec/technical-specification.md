@@ -766,7 +766,7 @@ Each program that reaches the admin port can read the feed (see "Health, metrics
 - **A slow reader** waits alone: the store holds no queue for it. When the log moved past a live stream, the stream reads the tables again. The store notes which rows without history the later commits wrote, in a bounded list, and the stream sends only those, or the whole state when the list is full.
 - **A pack** of the storage waits for the end of a copy, in the queue of the packs. It does not wait for a live stream.
 - **A reader that stops leaves nothing** on the server, on disk or in memory.
-- **Whoever reaches the port reads the stores.** It takes the TLS options of the ZEO port, and an encrypted store needs TLS there. A certificate of `--tls-read-only-client-ca` is enough, because the stream changes nothing.
+- **Whoever reaches the port reads the stores.** It takes the TLS options of the ZEO port, and an encrypted store needs TLS there. A certificate of `--tls-read-only-client-ca` is enough for a backup, because the stream changes nothing. It is not enough for a standby: a confirmation makes the leader publish a commit, so the port refuses it.
 
 ### A leader and its standby
 
