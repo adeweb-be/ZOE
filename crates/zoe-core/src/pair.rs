@@ -130,7 +130,12 @@ impl Store {
             term,
             before: Tid::ZERO,
         };
-        let confirmed = self.backend.confirmed();
+        // The leader of a standby confirms what it published. The standby
+        // holds each commit up to its last tid.
+        let confirmed = match self.standby() {
+            Some(_) => Tid::MAX,
+            None => self.backend.confirmed(),
+        };
         self.write_pair(None, |rows, last| {
             if rows.standby == Some(Standby::Copying) {
                 return Err(ZoeError::Protocol(
@@ -190,14 +195,36 @@ impl Store {
         Ok(())
     }
 
+    /// Hide each later commit of a standby from its readers until `confirm`
+    /// gives its tid: the leader published it then (ADR 0075, section 7). The
+    /// commits that the store holds now stay visible. A write that cannot
+    /// wait for that tid shows its commits, after it ended the readers
+    /// (`Apply::ends_readers`).
+    ///
+    /// A standby that hides its commits already stays as it is. A store that
+    /// is no standby fails with `Protocol`, and a halted store with
+    /// `Halted`.
+    pub fn await_leader(&self) -> Result<()> {
+        let sequencer = self.lock_sequencer();
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
+        if self.standby().is_none() {
+            return Err(ZoeError::Protocol("only a standby has a leader"));
+        }
+        if !self.awaits_standby() {
+            self.backend.await_standby(last);
+        }
+        Ok(())
+    }
+
     /// Tell if the store holds its commits back until a standby confirms
-    /// them.
+    /// them, or until the leader of a standby published them.
     pub fn awaits_standby(&self) -> bool {
         self.backend.confirmed() != Tid::MAX
     }
 
     /// Take the confirmation of the standby: it holds each transaction up to
-    /// `tid`, with a sync. The fold and the readers of the store then take
+    /// `tid`, with a sync. For a standby (`await_leader`), its leader
+    /// published each transaction up to `tid`. The fold and the readers of the store then take
     /// them. The caller publishes them after this call. A tid after the last
     /// tid counts as the last tid, and a lower tid than before changes
     /// nothing.
@@ -289,9 +316,10 @@ impl Store {
         }
         write.commit()?;
         *sequencer = Some(last);
+        let led = pair.standby.is_none();
         *pair = rows;
-        if pair.standby.is_some() {
-            // A standby waits for the confirmation of nobody.
+        if led && pair.standby.is_some() {
+            // A new standby waits for the confirmation of nobody.
             self.backend.confirm(Tid::MAX);
         }
         change.map_or(Ok(()), IdentityChange::finish)

@@ -5,13 +5,20 @@
 //! the row `solo` and publishes. No read and no fold takes a commit before
 //! its confirmation, and in each crash image, a commit that a client saw is
 //! a commit that the standby holds, or the store has the row `solo`.
+//!
+//! The store of a standby hides its commits from its readers in the same
+//! way, until its leader published them (section 7). It then shows what the
+//! leader showed at that tid. A write that shows a commit before that ends
+//! the readers first.
 
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use common::pairs::{Link, standby_options};
 use common::stores::{held, options};
 use zoe_core::testing::{commit, commit_root, commit_txn, new_oid, wait_until};
 use zoe_core::vfs::{CrashImage, MemVfs};
@@ -322,6 +329,136 @@ fn a_pack_waits_for_the_confirmations_and_stops_on_request() {
         store.confirm(root);
         pack.join().unwrap().unwrap();
     });
+}
+
+/// Open an empty standby whose log has the settings `write_log`.
+fn following(write_log: WriteLog) -> Arc<Store> {
+    let options = Options {
+        write_log,
+        ..standby_options()
+    };
+    Arc::new(Store::open_full(MemVfs::new(), SystemClock, options).unwrap())
+}
+
+/// Connect `standby` to `leader`, and hide the commits that the leader did
+/// not publish. The list gets the last tid of the readers at each time that
+/// they must end.
+fn link(leader: &Store, standby: &Arc<Store>) -> (Link, Arc<Mutex<Vec<Tid>>>) {
+    let mut link = Link::open(leader, standby);
+    standby.await_leader().unwrap();
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let (store, ends) = (Arc::clone(standby), Arc::clone(&ended));
+    let ends_readers = move || ends.lock().unwrap().push(store.last_transaction());
+    link.apply.ends_readers(ends_readers);
+    (link, ended)
+}
+
+#[test]
+fn a_standby_shows_a_commit_once_its_leader_published_it() {
+    let leader = Store::open_full(MemVfs::new(), SystemClock, options(held())).unwrap();
+    let standby = following(held());
+    let (mut link, ended) = link(&leader, &standby);
+    let (oid, a, b) = (new_oid(&leader), new_oid(&leader), new_oid(&leader));
+    let oids = [oid, a, b];
+    leader.outbox_subscribe("mail", "sender").unwrap();
+    link.drain(&leader, &standby);
+    ended.lock().unwrap().clear();
+    let empty = seen(&leader, &oids);
+    assert_eq!(seen(&standby, &oids), empty);
+
+    let first = write_everything(&leader, oid, Tid::ZERO, a, "first");
+    link.drain(&leader, &standby);
+    assert_eq!(standby.last_committed(), first);
+    assert_eq!(seen(&standby, &oids), empty);
+    standby.confirm(first);
+    let published = seen(&leader, &oids);
+    assert_eq!(seen(&standby, &oids), published);
+
+    let second = write_everything(&leader, oid, first, b, "second");
+    link.drain(&leader, &standby);
+    standby.fold().unwrap();
+    assert_eq!(standby.last_committed(), second);
+    assert_eq!(seen(&standby, &oids), published);
+    standby.confirm(second);
+    assert_eq!(seen(&standby, &oids), seen(&leader, &oids));
+    assert_eq!(*ended.lock().unwrap(), []);
+}
+
+#[test]
+fn a_catch_up_ends_the_readers_before_it_shows_its_commits() {
+    let leader = Store::open_full(MemVfs::new(), SystemClock, options(held())).unwrap();
+    let standby = following(held());
+    let oid = new_oid(&leader);
+    let first = commit(&leader, oid, Tid::ZERO, b"first");
+    link(&leader, &standby).0.drain(&leader, &standby);
+    standby.confirm(first);
+
+    // A stream that brings no commit ends no reader.
+    let (mut again, ended) = link(&leader, &standby);
+    again.drain(&leader, &standby);
+    assert_eq!(*ended.lock().unwrap(), []);
+    drop(again);
+
+    let second = commit(&leader, oid, first, b"second");
+    let (mut again, ended) = link(&leader, &standby);
+    again.drain(&leader, &standby);
+    assert_eq!(*ended.lock().unwrap(), [first]);
+    assert_eq!(standby.last_transaction(), second);
+    // The next commit waits for its publication again.
+    let third = commit(&leader, oid, second, b"third");
+    again.drain(&leader, &standby);
+    assert_eq!(standby.last_transaction(), second);
+    assert_eq!(standby.last_committed(), third);
+
+    // A catch-up in parts leaves a store that is not whole for a while.
+    drop(again);
+    standby.confirm(third);
+    commit(&leader, oid, third, b"fourth");
+    let (mut again, ended) = link(&leader, &standby);
+    again.apply.hold_at_most(1, 1);
+    again.drain(&leader, &standby);
+    assert_eq!(ended.lock().unwrap().first(), Some(&third));
+}
+
+#[test]
+fn a_full_log_of_a_standby_ends_the_readers_only_without_a_publication() {
+    let small = WriteLog {
+        segment_bytes: 4096,
+        fold_bytes: 4096,
+        backlog_bytes: 16 << 10,
+        ..WriteLog::default()
+    };
+    for published in [true, false] {
+        let leader = Store::open_full(MemVfs::new(), SystemClock, options(held())).unwrap();
+        let standby = following(small.clone());
+        let (mut link, ended) = link(&leader, &standby);
+        link.drain(&leader, &standby);
+        ended.lock().unwrap().clear();
+        for _ in 0..64 {
+            let last = commit(&leader, new_oid(&leader), Tid::ZERO, &[7; 1024]);
+            link.drain(&leader, &standby);
+            assert_eq!(standby.last_committed(), last);
+            if published {
+                standby.confirm(last);
+            }
+        }
+        assert_eq!(ended.lock().unwrap().is_empty(), published);
+    }
+}
+
+#[test]
+fn a_promoted_standby_shows_each_commit_that_it_holds() {
+    let leader = Store::open_full(MemVfs::new(), SystemClock, options(held())).unwrap();
+    let standby = following(held());
+    let (mut link, _) = link(&leader, &standby);
+    link.drain(&leader, &standby);
+    let first = commit(&leader, new_oid(&leader), Tid::ZERO, b"first");
+    link.drain(&leader, &standby);
+    assert_eq!(standby.last_transaction(), Tid::ZERO);
+    standby.promote_alone(1).unwrap();
+    // The peer can lack each commit after the last tid of this server.
+    assert_eq!(standby.solo(), Some(first));
+    assert_eq!(standby.last_transaction(), first);
 }
 
 /// The highest `n` whose mark `<what> <n>` is before the crash.
