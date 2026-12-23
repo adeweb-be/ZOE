@@ -184,6 +184,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `mcp-principal-inactive` | `--mcp-principal-inactive` | If true, the principal of the listener sees inactive content. The default is false. It needs `mcp-principal`. |
 | `mcp-principal-history` | `--mcp-principal-history` | If true, the principal of the listener reads a tid before the last published tid. The default is false. It needs `mcp-principal`. |
 | `mcp-answers-memory` | `--mcp-answers-memory` | The most bytes of each answer cache of the MCP listener, such as `64MB`. The default is 64MB. 0 turns the caches and their tools off. |
+| `replication-listen` | `--replication-listen` | The address of the replication port, which `zoe backup --server` reads. Without it, the server opens no replication port. It takes the TLS keys of the ZEO port. An encrypted store needs `tls-cert` and `tls-key` there. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
 | `invalidation-queue-size` | `--invalidation-queue-size` | The most transactions that `getInvalidations` covers. |
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |

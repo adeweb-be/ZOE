@@ -28,6 +28,7 @@ mod redb;
 mod scrub;
 mod sequence;
 mod store;
+mod stream;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
@@ -53,7 +54,7 @@ pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
 pub use format::pair::{Identity, Standby, Term};
 pub use format::vectors::{Components as VectorComponents, Encoding as VectorEncoding, Vector};
 pub use format::window::{WindowHeader, WindowState};
-pub use format::{Codec, Compression};
+pub use format::{Codec, Compression, FORMAT_NAME};
 pub use guard::SizeLimit;
 pub use kv::{
     DurableRow, Flavour, KvCheck, KvFinding, MAX_TTL_SECONDS, SCAN_BYTES, SCAN_LIMIT,
@@ -74,6 +75,7 @@ pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactio
 pub use scrub::{Fault, Pace, Progress, Row, ScrubReport, Scrubbed, Space};
 pub use sequence::Sequence;
 pub use store::{Migrated, Options, Store, WriteLog};
+pub use stream::{Commit, Item, Rows, RowsOf, Stream, Streamed};
 pub use text::{LiveText, TextChange, TextCheck, TextDelta, TextFinding, check_rid};
 pub use types::{Oid, Tid};
 pub use undo::{UndoConflict, Undone, undo_id, undo_tid};

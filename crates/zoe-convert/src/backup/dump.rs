@@ -187,49 +187,20 @@ pub(super) fn write_dump(
         true => Some(store.wrapping_key().ok_or(ZoeError::KeyRequired)?),
         false => None,
     };
-    let io = |source| io_error(path, source);
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(io)?;
-    let out = match key {
-        None => Out::Plain(BufWriter::new(file)),
-        Some(key) => {
-            let sealed = SealedDumpWriter::new(file, key, after, last).map_err(io)?;
-            Out::Sealed(Box::new(sealed))
-        }
-    };
-    let mut out = DumpWriter {
-        path,
-        out,
-        hasher: blake3::Hasher::new(),
-    };
-    out.put(MAGIC)?;
-    out.put(&after.0.to_be_bytes())?;
-    out.put(&last.0.to_be_bytes())?;
-    // The pack watermark comes first, also when it is 0. So a reader has it
-    // without a read of the rest of the file.
-    out.put(&[WATERMARK])?;
-    out.put(&store.pack_watermark()?.0.to_be_bytes())?;
+    let mut out = DumpWriter::create(path, key, after, last, store.pack_watermark()?)?;
 
     for name in store.sequence_names()? {
         let Some(end) = store.sequence_end(&name)? else {
             continue;
         };
-        out.put(&[SEQUENCE])?;
-        out.bytes(name.as_bytes())?;
-        out.put(&end.to_be_bytes())?;
+        out.sequence(&name, end)?;
         report.sequences += 1;
     }
 
     // Every durable row, as the store holds it after its last tid. For an
     // exact dump, no writer changes the store during the call.
     each_durable_row(store, |row| {
-        out.put(&[DURABLE])?;
-        out.bytes(row.name.as_bytes())?;
-        out.bytes(&row.key)?;
-        out.bytes(&row.payload)?;
+        out.durable(&row)?;
         report.durable_rows += 1;
         Ok(())
     })?;
@@ -237,11 +208,7 @@ pub(super) fn write_dump(
     // Every mark and every kept revision, as the store holds them after its
     // last tid (ADR 0066, section 10).
     each_mark(store, |mark| {
-        out.put(&[MARK])?;
-        out.put(&mark.oid.0.to_be_bytes())?;
-        out.put(&mark.tid.0.to_be_bytes())?;
-        out.bytes(mark.owner.as_bytes())?;
-        out.put(&mark.set.0.to_be_bytes())?;
+        out.mark(&mark)?;
         report.marks += 1;
         Ok(())
     })?;
@@ -249,14 +216,8 @@ pub(super) fn write_dump(
         let (oid, tid) = (kept.oid, kept.tid);
         let data = store.load_serial(oid, tid)?;
         let blob = store.load_blob(oid, tid)?;
-        out.put(&[if blob.is_some() { KEPT_BLOB } else { KEPT }])?;
-        out.put(&oid.0.to_be_bytes())?;
-        out.put(&tid.0.to_be_bytes())?;
-        out.put(&kept.pack.0.to_be_bytes())?;
-        out.bytes(&data)?;
+        out.kept(oid, tid, kept.pack, &data, blob)?;
         if let Some(blob) = blob {
-            out.put(&blob.size.to_be_bytes())?;
-            out.put(&blob.hash)?;
             out.blob(store.open_blob(oid, tid)?, blob.size, oid, tid)?;
             report.blobs += 1;
             report.blob_bytes += blob.size;
@@ -268,37 +229,20 @@ pub(super) fn write_dump(
     // `after` is below `last`, so the next tid exists.
     for txn in store.iterator(Some(Tid(after.0 + 1)), Some(last))? {
         let txn = txn?;
-        out.put(&[TRANSACTION])?;
-        out.put(&txn.tid.0.to_be_bytes())?;
-        out.bytes(&txn.user)?;
-        out.bytes(&txn.description)?;
-        out.bytes(&txn.extension)?;
-        out.put(&(txn.records.len() as u64).to_be_bytes())?;
+        let row = [&txn.user[..], &txn.description, &txn.extension];
+        out.transaction(txn.tid, row, txn.records.len())?;
         for record in &txn.records {
-            let oid = record.oid.0.to_be_bytes();
-            let Some(data) = &record.data else {
-                out.put(&[DELETION])?;
-                out.put(&oid)?;
-                report.records += 1;
-                continue;
+            let data = record.data.as_deref();
+            let blob = match data {
+                Some(_) => store.load_blob(record.oid, txn.tid)?,
+                None => None,
             };
-            match store.load_blob(record.oid, txn.tid)? {
-                None => {
-                    out.put(&[RECORD])?;
-                    out.put(&oid)?;
-                    out.bytes(data)?;
-                }
-                Some(blob) => {
-                    out.put(&[BLOB])?;
-                    out.put(&oid)?;
-                    out.bytes(data)?;
-                    out.put(&blob.size.to_be_bytes())?;
-                    out.put(&blob.hash)?;
-                    let reader = store.open_blob(record.oid, txn.tid)?;
-                    out.blob(reader, blob.size, record.oid, txn.tid)?;
-                    report.blobs += 1;
-                    report.blob_bytes += blob.size;
-                }
+            out.record(record.oid, data, blob)?;
+            if let Some(blob) = blob {
+                let reader = store.open_blob(record.oid, txn.tid)?;
+                out.blob(reader, blob.size, record.oid, txn.tid)?;
+                report.blobs += 1;
+                report.blob_bytes += blob.size;
             }
             report.records += 1;
         }
@@ -315,16 +259,9 @@ pub(super) fn write_dump(
                 continue;
             };
             for model in store.delta_vectors(delta.catalog, &delta.index, rid, txn.tid)? {
-                for (number, row) in (0u32..).zip(&model.rows) {
-                    out.put(&[VECTOR])?;
-                    out.put(&delta.catalog.0.to_be_bytes())?;
-                    out.bytes(delta.index.as_bytes())?;
-                    out.put(&rid.to_be_bytes())?;
-                    out.bytes(model.model.as_bytes())?;
-                    out.put(&number.to_be_bytes())?;
-                    out.bytes(&row.payload)?;
-                    report.vectors += 1;
-                }
+                let payloads = model.rows.iter().map(|row| &row.payload[..]);
+                report.vectors +=
+                    out.vectors(delta.catalog, &delta.index, rid, &model.model, payloads)?;
             }
         }
         report.transactions += 1;
@@ -332,8 +269,157 @@ pub(super) fn write_dump(
     out.finish()
 }
 
-/// The file of a dump that a backup writes: plain, or sealed.
-enum Out {
+/// The layout of the entries of a dump. `DumpWriter` writes them into a
+/// dump file, and `Scratch` into a scratch file, which goes into a dump
+/// file later.
+pub(super) trait Entries {
+    /// Write `bytes`.
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Return the path that an error names.
+    fn path(&self) -> &Path;
+
+    /// Write the length of `bytes` in 4 bytes, then `bytes`.
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            let error = io::Error::new(ErrorKind::InvalidInput, "a field of 4 GiB or more");
+            return Err(io_error(self.path(), error));
+        };
+        self.put(&len.to_be_bytes())?;
+        self.put(bytes)
+    }
+
+    /// Write the end `end` of the sequence `name`.
+    fn sequence(&mut self, name: &str, end: u64) -> Result<(), Error> {
+        self.put(&[SEQUENCE])?;
+        self.bytes(name.as_bytes())?;
+        self.put(&end.to_be_bytes())
+    }
+
+    fn durable(&mut self, row: &DurableRow) -> Result<(), Error> {
+        self.put(&[DURABLE])?;
+        self.bytes(row.name.as_bytes())?;
+        self.bytes(&row.key)?;
+        self.bytes(&row.payload)
+    }
+
+    fn mark(&mut self, mark: &Mark) -> Result<(), Error> {
+        self.put(&[MARK])?;
+        self.put(&mark.oid.0.to_be_bytes())?;
+        self.put(&mark.tid.0.to_be_bytes())?;
+        self.bytes(mark.owner.as_bytes())?;
+        self.put(&mark.set.0.to_be_bytes())
+    }
+
+    /// Write a kept revision. The bytes of its blob follow.
+    fn kept(
+        &mut self,
+        oid: Oid,
+        tid: Tid,
+        pack: Tid,
+        data: &[u8],
+        blob: Option<BlobRecord>,
+    ) -> Result<(), Error> {
+        self.put(&[if blob.is_some() { KEPT_BLOB } else { KEPT }])?;
+        self.put(&oid.0.to_be_bytes())?;
+        self.put(&tid.0.to_be_bytes())?;
+        self.put(&pack.0.to_be_bytes())?;
+        self.bytes(data)?;
+        self.blob_record(blob)
+    }
+
+    /// Write the header of a transaction with `records` records. `row`
+    /// holds its user, its description and its extension.
+    fn transaction(&mut self, tid: Tid, row: [&[u8]; 3], records: usize) -> Result<(), Error> {
+        self.put(&[TRANSACTION])?;
+        self.put(&tid.0.to_be_bytes())?;
+        for field in row {
+            self.bytes(field)?;
+        }
+        self.put(&(records as u64).to_be_bytes())
+    }
+
+    /// Write a record, or a deletion for no data. The bytes of its blob
+    /// follow.
+    fn record(
+        &mut self,
+        oid: Oid,
+        data: Option<&[u8]>,
+        blob: Option<BlobRecord>,
+    ) -> Result<(), Error> {
+        let tag = match (data, blob) {
+            (None, _) => DELETION,
+            (Some(_), None) => RECORD,
+            (Some(_), Some(_)) => BLOB,
+        };
+        self.put(&[tag])?;
+        self.put(&oid.0.to_be_bytes())?;
+        match data {
+            Some(data) => {
+                self.bytes(data)?;
+                self.blob_record(blob)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn blob_record(&mut self, blob: Option<BlobRecord>) -> Result<(), Error> {
+        let Some(blob) = blob else {
+            return Ok(());
+        };
+        self.put(&blob.size.to_be_bytes())?;
+        self.put(&blob.hash)
+    }
+
+    /// Write the entry of `delta`: `X` for a text delta, `Y` for an
+    /// unindex, `C` for a clear delta. The rid is a signed 32-bit
+    /// big-endian int.
+    fn delta(&mut self, delta: &TextDelta) -> Result<(), Error> {
+        let tag = match (delta.rid, &delta.text) {
+            (None, _) => CLEAR,
+            (Some(_), None) => UNINDEX,
+            (Some(_), Some(_)) => TEXT,
+        };
+        self.put(&[tag])?;
+        self.put(&delta.catalog.0.to_be_bytes())?;
+        self.bytes(delta.index.as_bytes())?;
+        if let Some(text) = &delta.text {
+            self.bytes(text.language.as_bytes())?;
+            self.bytes(text.text.as_bytes())?;
+        }
+        if let Some(rid) = delta.rid {
+            self.put(&rid.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Write the vectors of one text delta and one model, with the numbers
+    /// 0 to n − 1, and return n.
+    fn vectors<'p>(
+        &mut self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        model: &str,
+        payloads: impl Iterator<Item = &'p [u8]>,
+    ) -> Result<u64, Error> {
+        let mut written = 0;
+        for (number, payload) in (0u32..).zip(payloads) {
+            self.put(&[VECTOR])?;
+            self.put(&catalog.0.to_be_bytes())?;
+            self.bytes(index.as_bytes())?;
+            self.put(&rid.to_be_bytes())?;
+            self.bytes(model.as_bytes())?;
+            self.put(&number.to_be_bytes())?;
+            self.bytes(payload)?;
+            written += 1;
+        }
+        Ok(written)
+    }
+}
+
+/// A file that a backup writes: plain, or sealed.
+pub(super) enum Out {
     Plain(BufWriter<File>),
     /// The writer seals each chunk of the plain dump, and keeps at most
     /// one chunk of plain bytes in memory. Its key and its hasher make it
@@ -342,9 +428,23 @@ enum Out {
 }
 
 impl Out {
+    /// Write into `file`, a new file of the tids after `after` up to
+    /// `last`: plain, or sealed under `key`.
+    pub(super) fn new(
+        file: File,
+        key: Option<&WrappingKey>,
+        after: Tid,
+        last: Tid,
+    ) -> io::Result<Self> {
+        Ok(match key {
+            None => Out::Plain(BufWriter::new(file)),
+            Some(key) => Out::Sealed(Box::new(SealedDumpWriter::new(file, key, after, last)?)),
+        })
+    }
+
     /// Write the bytes that the writer holds, the last chunk and the
     /// trailer of a sealed dump included, and return the file.
-    fn finish(self) -> io::Result<File> {
+    pub(super) fn finish(self) -> io::Result<File> {
         match self {
             Out::Plain(out) => out.into_inner().map_err(|e| e.into_error()),
             Out::Sealed(out) => out.finish(),
@@ -370,14 +470,13 @@ impl Write for Out {
 
 /// The writer of a dump file. It hashes each byte of the plain dump that
 /// it writes.
-struct DumpWriter<'a> {
+pub(super) struct DumpWriter<'a> {
     path: &'a Path,
     out: Out,
     hasher: blake3::Hasher,
 }
 
-impl DumpWriter<'_> {
-    /// Write `bytes`.
+impl Entries for DumpWriter<'_> {
     fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.hasher.update(bytes);
         self.out
@@ -385,41 +484,52 @@ impl DumpWriter<'_> {
             .map_err(|source| io_error(self.path, source))
     }
 
-    /// Write the length of `bytes` in 4 bytes, then `bytes`.
-    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let Ok(len) = u32::try_from(bytes.len()) else {
-            let error = io::Error::new(ErrorKind::InvalidInput, "a field of 4 GiB or more");
-            return Err(io_error(self.path, error));
-        };
-        self.put(&len.to_be_bytes())?;
-        self.put(bytes)
+    fn path(&self) -> &Path {
+        self.path
     }
+}
 
-    /// Write the entry of `delta`: `X` for a text delta, `Y` for an
-    /// unindex, `C` for a clear delta. The rid is a signed 32-bit
-    /// big-endian int.
-    fn delta(&mut self, delta: &TextDelta) -> Result<(), Error> {
-        let tag = match (delta.rid, &delta.text) {
-            (None, _) => CLEAR,
-            (Some(_), None) => UNINDEX,
-            (Some(_), Some(_)) => TEXT,
+impl<'a> DumpWriter<'a> {
+    /// Create the dump file `path` of the tids after `after` up to `last`,
+    /// sealed under `key` when there is one. Write its header and the pack
+    /// watermark.
+    pub(super) fn create(
+        path: &'a Path,
+        key: Option<&WrappingKey>,
+        after: Tid,
+        last: Tid,
+        watermark: Tid,
+    ) -> Result<Self, Error> {
+        let io = |source| io_error(path, source);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(io)?;
+        let mut out = Self {
+            path,
+            out: Out::new(file, key, after, last).map_err(io)?,
+            hasher: blake3::Hasher::new(),
         };
-        self.put(&[tag])?;
-        self.put(&delta.catalog.0.to_be_bytes())?;
-        self.bytes(delta.index.as_bytes())?;
-        if let Some(text) = &delta.text {
-            self.bytes(text.language.as_bytes())?;
-            self.bytes(text.text.as_bytes())?;
-        }
-        if let Some(rid) = delta.rid {
-            self.put(&rid.to_be_bytes())?;
-        }
-        Ok(())
+        out.put(MAGIC)?;
+        out.put(&after.0.to_be_bytes())?;
+        out.put(&last.0.to_be_bytes())?;
+        // The pack watermark comes first, also when it is 0. So a reader
+        // has it without a read of the rest of the file.
+        out.put(&[WATERMARK])?;
+        out.put(&watermark.0.to_be_bytes())?;
+        Ok(out)
     }
 
     /// Copy the `size` bytes of the blob of `oid` at `tid` from `blob`.
     /// The reader of the store checks the size and the hash at the end.
-    fn blob(&mut self, mut blob: impl Read, size: u64, oid: Oid, tid: Tid) -> Result<(), Error> {
+    pub(super) fn blob(
+        &mut self,
+        mut blob: impl Read,
+        size: u64,
+        oid: Oid,
+        tid: Tid,
+    ) -> Result<(), Error> {
         let mut buf = vec![0; CHUNK];
         let mut copied = 0u64;
         loop {
@@ -440,7 +550,7 @@ impl DumpWriter<'_> {
 
     /// Write the end tag and the hash of every byte before it, and sync
     /// the file.
-    fn finish(mut self) -> Result<(), Error> {
+    pub(super) fn finish(mut self) -> Result<(), Error> {
         self.put(&[END])?;
         let hash = self.hasher.finalize();
         let path = self.path;

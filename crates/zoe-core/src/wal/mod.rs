@@ -18,6 +18,7 @@ mod read;
 mod replay;
 mod scrub;
 mod segments;
+mod stream;
 mod table;
 
 use std::io;

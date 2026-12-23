@@ -23,7 +23,7 @@
 //! its overlay (`fork`, ADR 0064, section 11). Each frame carries the
 //! branch id of the store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "testing")]
@@ -38,6 +38,7 @@ use crate::error::{Result, ZoeError};
 use crate::format::outbox::{self, DerivationKey, MAX_NAME_LEN, PART_LEN};
 use crate::format::{self, Frames, KeySpace};
 use crate::store::Store;
+use crate::stream::Derived as Noted;
 use crate::types::{Oid, Tid};
 
 /// The most values that `Store::derivation_list` gives.
@@ -286,6 +287,12 @@ impl Store {
             before_commit: hook.as_deref(),
         })?;
         self.derivations.mark();
+        self.notes.derived(|| Noted::Derivation {
+            oid,
+            tid,
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+        });
         Ok(())
     }
 
@@ -419,6 +426,42 @@ impl Store {
     /// once. A fork tells it of its overlay.
     pub fn has_derivations(&self) -> Result<bool> {
         self.backend.has_derivations()
+    }
+
+    /// Add the key of each value of the record of `oid` at `tid` to `found`.
+    /// A key that does not parse is `CorruptDerivation`.
+    pub(crate) fn derivations_at(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        found: &mut VecDeque<Noted>,
+    ) -> Result<()> {
+        let prefix = format::record_key(oid, tid);
+        let to: Bound<Vec<u8>> = after(&prefix).map_or(Unbounded, Excluded);
+        let mut from: Bound<Vec<u8>> = Included(prefix.to_vec());
+        loop {
+            let (start, end) = bounds(&from, &to);
+            let rows = self
+                .backend
+                .derivation_rows(start, end, false, SCAN_CHUNK)?;
+            for (key, _) in &rows {
+                let parsed = outbox::split_derivation_key(key)
+                    .filter(|_| key.starts_with(&prefix))
+                    .ok_or_else(|| corrupt(oid, tid, "", ""))?;
+                if parsed.part == 0 {
+                    found.push_back(Noted::Derivation {
+                        oid,
+                        tid,
+                        kind: parsed.kind.to_owned(),
+                        name: parsed.name.to_owned(),
+                    });
+                }
+            }
+            match rows.last() {
+                Some((key, _)) if rows.len() == SCAN_CHUNK => from = Excluded(key.clone()),
+                _ => return Ok(()),
+            }
+        }
     }
 
     /// Return the number of values of the record of `oid` at `tid`. A

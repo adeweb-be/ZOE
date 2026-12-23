@@ -147,6 +147,7 @@ zoe serve --path var/zoe --listen 10.0.0.5:8100 \
 
 - `--tls-client-ca FILE` asks each client for a certificate that chains to one of these CA certificates.
 - `--tls-read-only-client-ca FILE` adds a second CA. The holder of a certificate of this CA connects read-only only. Use it for tools that only read.
+- The MCP listener and the [replication port](backup-restore.md#back-up-a-running-server) take the same options.
 - The admin port stays plain HTTP.
 - The server reads the files at its start only. To change a certificate, restart the server.
 

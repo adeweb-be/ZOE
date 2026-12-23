@@ -128,7 +128,7 @@ pub(crate) fn corrupt_mark(key: &[u8]) -> ZoeError {
 }
 
 /// Decode the mark `key` with its frame `bytes`, as `frames` read it.
-fn decode_mark(key: &[u8], bytes: &[u8], frames: &Frames) -> Result<Mark> {
+pub(crate) fn decode_mark(key: &[u8], bytes: &[u8], frames: &Frames) -> Result<Mark> {
     let (oid, tid, owner) = window::split_mark_key(key).ok_or_else(|| corrupt_mark(key))?;
     let frame = frames
         .decode(KeySpace::PackMarks, key, bytes)

@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+use zoe_core::crypt::WrappingKey;
 use zoe_core::{Store, Tid, ZoeError};
 
 use super::chain::{DumpFile, Kind, chain, dump_name, parse_name};
@@ -47,6 +48,27 @@ pub struct Backup {
     pub kept: u64,
     /// The rows of `vectors` of the dump: the vectors of its text deltas.
     pub vectors: u64,
+}
+
+impl Backup {
+    /// Return the report of a backup that wrote nothing.
+    pub(super) fn empty(after: Tid, last: Tid) -> Self {
+        Self {
+            dump: None,
+            after,
+            last,
+            transactions: 0,
+            records: 0,
+            blobs: 0,
+            blob_bytes: 0,
+            sequences: 0,
+            durable_rows: 0,
+            deltas: 0,
+            marks: 0,
+            kept: 0,
+            vectors: 0,
+        }
+    }
 }
 
 /// Write a dump of `store` into the backup directory `dir`, and return
@@ -113,33 +135,16 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
         return Err(Error::Store(ZoeError::KeyRequired));
     }
     outside_open_store(store, dir)?;
-    create_dirs(dir).map_err(|source| io_error(dir, source))?;
-    let _lock = lock_dir(dir)?;
-    remove_temp_files(dir)?;
-    let dumps = chain(dir)?;
+    let (_lock, dumps) = start(dir)?;
     let after = dumps.last().map_or(Tid::ZERO, |dump| dump.last);
     let last = store.last_transaction();
-    let mut report = Backup {
-        dump: None,
-        after,
-        last,
-        transactions: 0,
-        records: 0,
-        blobs: 0,
-        blob_bytes: 0,
-        sequences: 0,
-        durable_rows: 0,
-        deltas: 0,
-        marks: 0,
-        kept: 0,
-        vectors: 0,
-    };
+    let mut report = Backup::empty(after, last);
     if let (Some(full), Some(dump)) = (dumps.first(), dumps.last()) {
-        same_kind(store, dir, dump)?;
+        same_kind(store.wrapping_key(), dir, dump)?;
         if last != after {
             continues(store, dir, after, last)?;
         }
-        not_reverted(store, dir, full)?;
+        not_reverted(store.pack_watermark()?, store.wrapping_key(), dir, full)?;
         if last == after {
             return Ok(report);
         }
@@ -195,7 +200,8 @@ fn continues(store: &Store, dir: &Path, after: Tid, last: Tid) -> Result<(), Err
 }
 
 /// Check that no revert of a pack gave back rows that the chain of the
-/// full dump `full` lacks.
+/// full dump `full` lacks. `watermark` is the pack watermark of the store,
+/// and `key` the key of the dumps.
 ///
 /// Only a revert lowers the pack watermark. The full dump lacks what a pack
 /// at or before its watermark removed, and the later dumps hold only their
@@ -203,9 +209,13 @@ fn continues(store: &Store, dir: &Path, after: Tid, last: Tid) -> Result<(), Err
 /// watermark of its full dump is at or before the one that the revert gives
 /// back. Neither the store nor a dump tells whether the pack removed
 /// something, so the revert of an empty pack refuses too.
-fn not_reverted(store: &Store, dir: &Path, full: &DumpFile) -> Result<(), Error> {
-    let dumps = DumpReader::open(full, store.wrapping_key())?.watermark;
-    let watermark = store.pack_watermark()?;
+pub(super) fn not_reverted(
+    watermark: Tid,
+    key: Option<&WrappingKey>,
+    dir: &Path,
+    full: &DumpFile,
+) -> Result<(), Error> {
+    let dumps = DumpReader::open(full, key)?.watermark;
     if watermark < dumps {
         return Err(Error::BackupReverted {
             path: dir.to_owned(),
@@ -216,16 +226,20 @@ fn not_reverted(store: &Store, dir: &Path, full: &DumpFile) -> Result<(), Error>
     Ok(())
 }
 
-/// Check that the next dump of `store` has the kind of the last dump
+/// Check that the next dump of a store has the kind of the last dump
 /// `dump` of `dir`: plain for a plain store, sealed under the wrapping key
-/// of the store for an encrypted store. The chain holds one kind and one
-/// key id, so the last dump gives them.
-fn same_kind(store: &Store, dir: &Path, dump: &DumpFile) -> Result<(), Error> {
+/// `key` for an encrypted store. The chain holds one kind and one key id,
+/// so the last dump gives them.
+pub(super) fn same_kind(
+    key: Option<&WrappingKey>,
+    dir: &Path,
+    dump: &DumpFile,
+) -> Result<(), Error> {
     let kind = |sealed| Error::BackupKind {
         path: dir.to_owned(),
         sealed,
     };
-    match (dump.kind, store.wrapping_key()) {
+    match (dump.kind, key) {
         (Kind::Plain, None) => Ok(()),
         (Kind::Plain, Some(_)) => Err(kind(false)),
         (Kind::Sealed(_), None) => Err(kind(true)),
@@ -236,6 +250,15 @@ fn same_kind(store: &Store, dir: &Path, dump: &DumpFile) -> Result<(), Error> {
         }),
         (Kind::Sealed(_), Some(_)) => Ok(()),
     }
+}
+
+/// Create the backup directory `dir` when it is missing, take its lock,
+/// remove what a stopped backup left, and return the lock and the chain.
+pub(super) fn start(dir: &Path) -> Result<(File, Vec<DumpFile>), Error> {
+    create_dirs(dir).map_err(|source| io_error(dir, source))?;
+    let lock = lock_dir(dir)?;
+    remove_temp_files(dir)?;
+    Ok((lock, chain(dir)?))
 }
 
 /// Take the lock of the backup directory `dir`: an exclusive `flock` on a

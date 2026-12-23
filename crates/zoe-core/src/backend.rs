@@ -18,6 +18,7 @@ use crate::format::{self, Codec, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 pub(crate) use crate::redb::Walk;
 use crate::scrub::{LogItem, ScanRow, Table};
+use crate::stream::Commit;
 use crate::types::{Oid, Tid};
 
 /// The bytes of a pickle or of a metadata field.
@@ -235,6 +236,23 @@ pub trait Backend: Send + Sync {
     /// has no log: it gives 0.
     fn backlog_bytes(&self) -> u64 {
         0
+    }
+
+    /// Return the whole commits after `after` and at or before `to` that the
+    /// log did not fold yet, in tid order, until the bytes of their ops
+    /// reach `bytes`, and at least one when there is one. `None` tells that
+    /// the log does not hold each of them: then the tables do. This default
+    /// has no log: it gives `None`.
+    fn logged_commits(&self, _after: Tid, _to: Tid, _bytes: u64) -> Result<Option<Vec<Commit>>> {
+        Ok(None)
+    }
+
+    /// Return a backend for reads over one snapshot of the tables. It reads
+    /// neither the log nor a later write, and its `last_tid` is the last tid
+    /// of the snapshot. While it exists, the writes make the database file
+    /// longer. This default has no such snapshot: it fails.
+    fn frozen(&self) -> Result<Box<dyn Backend>> {
+        Err(ZoeError::Unsupported("the backend gives no snapshot"))
     }
 
     /// Return the previous tid and the last tid of the entry of the log

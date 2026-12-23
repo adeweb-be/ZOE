@@ -1117,6 +1117,15 @@
         answer_store. The default is 64MB. 0 turns the cache and its tools off.
       </description>
     </key>
+    <key name="replication-listen" datatype="string">
+      <description>
+        The address of the replication port, as HOST:PORT. zoe backup
+        --server reads the stores there while the server runs. Without it,
+        the server opens no replication port. The port takes tls-cert and
+        the client CA keys as the ZEO port does. An encrypted store needs
+        tls-cert there.
+      </description>
+    </key>
     <key name="feed-connections" datatype="string">
       <description>
         The most streams of the feed that the admin port serves at once,

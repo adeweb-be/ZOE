@@ -37,6 +37,7 @@ use crate::format::vectors::{
 };
 use crate::format::{Codec, Compression, Frames, KeySpace, text};
 use crate::store::Store;
+use crate::stream::Derived;
 use crate::types::{Oid, Tid};
 
 /// The most rows that one read of a scan holds.
@@ -557,6 +558,7 @@ impl Store {
             before_commit: hook.as_deref(),
         })?;
         self.derivations.mark();
+        self.note_vectors(catalog, index, rid, tid, model);
         Ok(())
     }
 
@@ -863,7 +865,19 @@ impl Store {
             before_commit: None,
         })?;
         self.derivations.mark();
+        self.note_vectors(catalog, index, rid, tid, model);
         Ok(())
+    }
+
+    /// Note a put of the vectors of a delta for the streams of the store.
+    fn note_vectors(&self, catalog: Oid, index: &str, rid: i32, tid: Tid, model: &str) {
+        self.notes.derived(|| Derived::Vectors {
+            catalog,
+            index: index.to_owned(),
+            rid,
+            tid,
+            model: Some(model.to_owned()),
+        });
     }
 
     /// Check every row of `vectors`, for `zoe verify` (ADR 0071, section

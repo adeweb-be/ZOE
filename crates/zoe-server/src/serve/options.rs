@@ -185,6 +185,7 @@ pub struct ServeOptions {
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
+    pub(super) replication_listen: Option<SocketAddr>,
     pub(super) mcp_principal: Option<zoe_mcp::Principal>,
     pub(super) mcp_answers_memory: usize,
     pub(super) feed_connections: NonZeroUsize,
@@ -230,6 +231,7 @@ impl ServeOptions {
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
             mcp_listen: None,
+            replication_listen: None,
             mcp_principal: None,
             mcp_answers_memory: defaults::MCP_ANSWERS_MEMORY,
             feed_connections: defaults::FEED_CONNECTIONS,
@@ -285,6 +287,19 @@ impl ServeOptions {
     #[must_use]
     pub fn mcp_listen(mut self, addr: SocketAddr) -> Self {
         self.mcp_listen = Some(addr);
+        self
+    }
+
+    /// Open the replication port on `addr` (ADR 0075): it gives a whole
+    /// copy of each store, then each later commit, to `zoe backup --server`.
+    /// A port of 0 takes a free port. Without this call, the server opens no
+    /// replication port.
+    ///
+    /// The port speaks TLS with the files of [`ServeOptions::tls`]. It
+    /// refuses the stream of an encrypted store without TLS.
+    #[must_use]
+    pub fn replication_listen(mut self, addr: SocketAddr) -> Self {
+        self.replication_listen = Some(addr);
         self
     }
 

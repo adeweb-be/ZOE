@@ -8,7 +8,6 @@ use std::path::{Component, Path, PathBuf};
 use zoe_core::Store;
 
 use crate::Error;
-#[cfg(feature = "parquet")]
 use crate::blobs::LAYOUT_FILE;
 
 /// The size of the buffer of a blob copy or a blob comparison.
@@ -94,7 +93,6 @@ pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Re
 /// with `InBlobDir`. A store does not record its blob directory, so a
 /// caller that does not get it finds it so. The check resolves the paths
 /// as `outside_open_store` does. It writes nothing.
-#[cfg(feature = "parquet")]
 pub(crate) fn outside_blob_dirs(target: &Path) -> Result<(), Error> {
     let file = resolved(target)?;
     for folder in file.ancestors().skip(1) {

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Result, ZoeError};
 use crate::store::Store;
+use crate::stream::Note;
 
 /// The number of values that one reservation reserves.
 const BLOCK: u64 = 100;
@@ -147,7 +148,13 @@ impl<'a> Sequence<'a> {
     fn write_end(&self, end: u64) -> Result<()> {
         let mut write = self.store.backend.begin_write()?;
         write.put_sequence_end(&self.counter.name, end)?;
-        write.commit()
+        write.commit()?;
+        self.store.notes.state(Note::Sequence {
+            name: self.counter.name.clone(),
+            end,
+        });
+        self.store.notes.wake();
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Block>> {

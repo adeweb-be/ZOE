@@ -1,0 +1,14 @@
+//! The replication port (ADR 0075): `--replication-listen` opens it, and a
+//! server gives its stores there as streams.
+//!
+//! `leader` serves the port. `message` holds the messages of the stream.
+//! `reader` reads a stream, and `backup` writes it into a dump, for
+//! `zoe backup --server`.
+
+mod backup;
+mod leader;
+mod message;
+mod reader;
+
+pub(crate) use backup::{Settings, backup};
+pub(crate) use leader::{Leader, STREAMS, serve};

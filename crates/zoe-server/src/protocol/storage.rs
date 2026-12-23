@@ -6,10 +6,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use zoe_core::Store;
+use tokio::sync::watch;
+use zoe_core::{Store, Tid};
 
 use super::catalog::Catalog;
 use super::compress::Compressor;
@@ -22,6 +23,7 @@ use super::session::maintenance::Maintenance;
 use super::status::{self, Stats};
 use crate::conflicts::ConflictLog;
 use crate::defaults;
+use crate::replication;
 
 /// The bounds of the queues of a storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,15 @@ impl Queues {
         client: defaults::CLIENT_QUEUE_SIZE,
     };
 }
+
+/// What `NamedStorage::replicated` gives.
+pub(crate) type Replicated = (
+    String,
+    Weak<Store>,
+    Arc<Metrics>,
+    watch::Receiver<Tid>,
+    Places,
+);
 
 /// A store that the server serves under a name, with its counters and its
 /// invalidations. All the connections of the store share it.
@@ -93,7 +104,9 @@ pub(crate) struct NamedStorage {
     /// time, so one pack holds a thread and the next ones wait for it. A
     /// pack in its place can still wait for the sweep, which holds the lock
     /// of a pack while it closes the retention windows. That wait has no
-    /// bound in time.
+    /// bound in time. A stream of the replication port holds a share of the
+    /// place while it gives a copy, so a pack waits for the end of the copy
+    /// (ADR 0075, section 2).
     pub(super) packs: Places,
     /// The place of the writes of the clients outside a transaction
     /// (`method::Lane::Write`). The store takes one write at a time, so one
@@ -145,7 +158,7 @@ impl NamedStorage {
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
             maintenance: Arc::new(maintenance),
-            packs: Places::new(1),
+            packs: Places::shared(replication::STREAMS),
             writes: Places::new(1),
             embedder: None,
             #[cfg(feature = "sim")]
@@ -272,6 +285,19 @@ impl NamedStorage {
             maintenance: Arc::clone(&self.maintenance),
             embedder: self.embedder.clone(),
         }
+    }
+
+    /// Return what the replication port needs of the storage: its name, a
+    /// weak reference to its store, its metrics, a watch of its last
+    /// published tid and the place of its packs.
+    pub(crate) fn replicated(&self) -> Replicated {
+        (
+            self.name.clone(),
+            Arc::downgrade(&self.store),
+            Arc::clone(&self.metrics),
+            self.invalidations.watch(),
+            self.packs.clone(),
+        )
     }
 
     /// Return the status of the storage. It reads the store.

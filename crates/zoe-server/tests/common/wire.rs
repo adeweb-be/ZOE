@@ -11,7 +11,8 @@
 //!
 //! `zoe serve` writes the line `listening <address>` to stdout when it
 //! accepts connections. With `--admin-listen`, it writes `admin <address>`
-//! before that line, and with `--mcp-listen`, `mcp <address>`.
+//! before that line, with `--mcp-listen`, `mcp <address>`, and with
+//! `--replication-listen`, `replication <address>`.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -59,6 +60,8 @@ pub struct Server {
     pub admin: Option<SocketAddr>,
     /// The address of the MCP listener, when the server has one.
     pub mcp: Option<SocketAddr>,
+    /// The address of the replication port, when the server has one.
+    pub replication: Option<SocketAddr>,
 }
 
 impl Server {
@@ -96,6 +99,7 @@ impl Server {
             addr: "127.0.0.1:0".parse().unwrap(),
             admin: None,
             mcp: None,
+            replication: None,
         };
         server.spawn();
         server
@@ -144,6 +148,7 @@ impl Server {
         let (mut child, mut stdout) = spawn_until_output(&mut command);
         self.admin = None;
         self.mcp = None;
+        self.replication = None;
         loop {
             let mut line = String::new();
             let read = stdout.read_line(&mut line).unwrap();
@@ -159,6 +164,8 @@ impl Server {
                 self.admin = Some(addr.parse().unwrap());
             } else if let Some(addr) = line.strip_prefix("mcp ") {
                 self.mcp = Some(addr.parse().unwrap());
+            } else if let Some(addr) = line.strip_prefix("replication ") {
+                self.replication = Some(addr.parse().unwrap());
             } else if let Some(addr) = line.strip_prefix("listening ") {
                 self.addr = addr.parse().unwrap();
                 break;

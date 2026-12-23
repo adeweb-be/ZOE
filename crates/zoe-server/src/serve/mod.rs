@@ -45,6 +45,7 @@ mod listener;
 mod mask;
 mod mcp;
 mod options;
+mod replication;
 
 use std::fmt;
 use std::io;
@@ -62,6 +63,7 @@ use crate::conflicts::ConflictLog;
 use crate::feed::Feeds;
 use crate::protocol::scrub::Scrubber;
 use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
+use crate::replication::Leader;
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
 use listener::{Listener, SocketFile, Tasks, accept, bind_tcp};
@@ -97,6 +99,8 @@ pub enum Error {
     AdminListen(SocketAddr, io::Error),
     /// The server cannot listen on the address of the MCP listener.
     McpListen(SocketAddr, io::Error),
+    /// The server cannot listen on the address of the replication port.
+    ReplicationListen(SocketAddr, io::Error),
     /// The address of the MCP listener is not a loopback address, and the
     /// server has no TLS with a client CA.
     McpNeedsClientCa(SocketAddr),
@@ -132,6 +136,12 @@ impl fmt::Display for Error {
             }
             Self::McpListen(addr, error) => {
                 write!(f, "cannot listen on the MCP address {addr}: {error}")
+            }
+            Self::ReplicationListen(addr, error) => {
+                write!(
+                    f,
+                    "cannot listen on the replication address {addr}: {error}"
+                )
             }
             Self::McpNeedsClientCa(addr) => write!(
                 f,
@@ -172,6 +182,8 @@ pub struct Server {
     admin: Option<SocketAddr>,
     /// The address of the MCP listener, when the server has one.
     mcp: Option<SocketAddr>,
+    /// The address of the replication port, when the server has one.
+    replication: Option<SocketAddr>,
     /// The MCP server of the listener. The stop waits for its calls.
     mcp_server: Option<Arc<zoe_mcp::Http>>,
     /// The sender of the stop to the accept loop and to each connection.
@@ -302,6 +314,18 @@ impl Server {
                 let addr = listener
                     .local_addr()
                     .map_err(|error| Error::McpListen(mcp_listen, error))?;
+                Some((listener, addr))
+            }
+            None => None,
+        };
+        // The replication port binds before the stores open and accepts
+        // after, as the MCP listener does.
+        let replication_listener = match options.replication_listen {
+            Some(listen) => {
+                let _enter = runtime.enter();
+                let failed = |error| Error::ReplicationListen(listen, error);
+                let listener = bind_tcp(listen).map_err(failed)?;
+                let addr = listener.local_addr().map_err(failed)?;
                 Some((listener, addr))
             }
             None => None,
@@ -476,6 +500,7 @@ impl Server {
             stopping.clone(),
             options.feed_connections,
         ));
+        let leader = Arc::new(Leader::new(&storages));
         let storages = Storages::new(storages, options.queues.client).with_pool(pool);
         let storages = Arc::new(storages);
         // The expired keys of the ephemeral namespaces go once a minute.
@@ -506,13 +531,22 @@ impl Server {
             Arc::clone(&storages),
             options.max_frame_size.get(),
             (!options.idle_timeout.is_zero()).then_some(options.idle_timeout),
-            stopping,
+            stopping.clone(),
             Arc::clone(&tasks),
-            tls,
+            tls.clone(),
         );
         runtime.spawn(async move {
             accept.await;
             drop(accepting);
+        });
+        let replication = replication_listener.map(|(listener, addr)| {
+            let accepting = tasks.start();
+            let accept = replication::accept(listener, leader, tls, stopping, Arc::clone(&tasks));
+            runtime.spawn(async move {
+                accept.await;
+                drop(accepting);
+            });
+            addr
         });
         // Each open loaded the last tid of its store.
         health.opened(stores);
@@ -523,6 +557,7 @@ impl Server {
             socket_file,
             admin,
             mcp,
+            replication,
             mcp_server,
             stop_signal,
             scrubber,
@@ -564,6 +599,11 @@ impl Server {
     /// The address of the MCP listener, when the server has one.
     pub fn mcp_addr(&self) -> Option<SocketAddr> {
         self.mcp
+    }
+
+    /// The address of the replication port, when the server has one.
+    pub fn replication_addr(&self) -> Option<SocketAddr> {
+        self.replication
     }
 
     /// Stop the server. Accept no more connections. Commit each
@@ -716,7 +756,10 @@ fn qdrant(
 /// Build the multi-thread runtime of a server with `options`. Its blocking
 /// pool has the threads that `protocol::server_threads` counts.
 fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
-    let places = options.storages.len() * NamedStorage::PLACES;
+    let mut places = options.storages.len() * NamedStorage::PLACES;
+    if options.replication_listen.is_some() {
+        places += Leader::threads(options.storages.len());
+    }
     let threads = protocol::server_threads(options.pool_threads(), places);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

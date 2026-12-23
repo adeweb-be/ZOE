@@ -174,6 +174,18 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_MCP_LISTEN", value_name = "HOST:PORT")]
     mcp_listen: Option<SocketAddr>,
 
+    /// The address of the replication port, as HOST:PORT: it gives a whole
+    /// copy of each store, then each later commit, to zoe backup --server.
+    /// A port of 0 takes a free port. Without it, the server opens no
+    /// replication port.
+    ///
+    /// The port speaks TLS with --tls-cert, and checks the client
+    /// certificates as the ZEO port does. Without --tls-client-ca, each
+    /// host that reaches the port can read the stores. The port refuses the
+    /// stream of an encrypted store without --tls-cert.
+    #[arg(long, env = "ZOE_REPLICATION_LISTEN", value_name = "HOST:PORT")]
+    replication_listen: Option<SocketAddr>,
+
     /// The principal of each session of the MCP listener: the tokens of
     /// allowedRolesAndUsers of one user of the sites, separated by commas,
     /// such as Anonymous or user:ID,Member,Authenticated. Each token is 1
@@ -1485,7 +1497,8 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
 
 /// Serve until SIGTERM or SIGINT, then stop. Write the line
 /// `admin <address>` when the server has an admin port, the line
-/// `mcp <address>` when it has an MCP listener, then the line
+/// `mcp <address>` when it has an MCP listener, the line
+/// `replication <address>` when it has a replication port, then the line
 /// `listening <address>`, to `out`. Handle both signals from before the
 /// start: a signal during the start stops the server when the start ends.
 #[cfg(feature = "serve")]
@@ -1587,6 +1600,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.mcp_listen {
         options = options.mcp_listen(addr);
     }
+    if let Some(addr) = args.replication_listen {
+        options = options.replication_listen(addr);
+    }
     if let Some(tokens) = &args.mcp_principal {
         let principal = zoe_mcp::Principal::parse(
             tokens,
@@ -1625,6 +1641,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     }
     if let Some(mcp) = server.mcp_addr() {
         writeln!(out, "mcp {mcp}")?;
+    }
+    if let Some(replication) = server.replication_addr() {
+        writeln!(out, "replication {replication}")?;
     }
     server.serve_until_signal(|addr| {
         writeln!(out, "listening {addr}")?;

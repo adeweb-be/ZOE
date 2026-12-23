@@ -59,8 +59,8 @@ mod walk;
 mod writer;
 
 pub use backup::{
-    Backup, BackupCheck, DumpInfo, Restored, backup, dumps, restore, restore_with,
-    restore_with_keys, verify_backup, verify_backup_with,
+    Backup, BackupCheck, DumpInfo, Restored, Source, StreamBackup, backup, dumps, restore,
+    restore_with, restore_with_keys, verify_backup, verify_backup_with,
 };
 pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
@@ -284,6 +284,11 @@ pub enum Error {
         /// The pack watermark of the store.
         watermark: Tid,
     },
+
+    /// The stream of a backup breaks its rules, or ends too early. The
+    /// backup writes nothing.
+    #[error("the stream of the store: {0}")]
+    Stream(String),
 
     /// The dumps of the backup directory are sealed and the store is
     /// plain, or the reverse (ADR 0065, section 11). A chain holds one kind

@@ -279,6 +279,8 @@ pub(crate) struct Metrics {
     pub(crate) feed_clients: AtomicU64,
     /// The messages that the streams of the feed of the storage wrote.
     pub(crate) feed_messages: AtomicU64,
+    /// The open streams of the replication port of the storage.
+    pub(crate) replication_streams: AtomicU64,
     /// The locks held longer than `lock-warn`.
     pub(crate) long_locks: AtomicU64,
     /// The transactions open longer than `transaction-warn`.
@@ -569,6 +571,7 @@ impl Default for Metrics {
             shadow_verifications: Default::default(),
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
+            replication_streams: AtomicU64::new(0),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
             scrub_frames: AtomicU64::new(0),
@@ -1086,6 +1089,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     scalar(
         &mut out,
+        "zoe_replication_streams",
+        "gauge",
+        "The number of open streams of the storage on the replication port: a standby or a backup.",
+        &|s| get(&s.metrics.replication_streams),
+    );
+    scalar(
+        &mut out,
         "zoe_maintenance",
         "gauge",
         "1 while the storage drains or is drained (zoe admin drain), 0 while it serves.",
@@ -1409,7 +1419,11 @@ mod tests {
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 52);
+        assert_eq!(text.matches("# TYPE ").count(), 53);
+        assert!(
+            text.contains("zoe_replication_streams{storage=\"1\"} 0\n"),
+            "{text}"
+        );
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),

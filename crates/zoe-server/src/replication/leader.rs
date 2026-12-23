@@ -1,0 +1,702 @@
+//! The leader side of the stream: one task for each connection of the
+//! replication port, and one storage for each connection.
+//!
+//! After the `hello` of the reader, the task takes a share of the place of
+//! the packs, so no pack starts until the end of the copy. It answers
+//! `welcome`, then gives the parts of `zoe_core::Stream`: the transactions,
+//! the state, and each new commit after its sync. When the stream goes back
+//! to the tables, the task takes a share again.
+//!
+//! **The bounds.** At most `STREAMS` connections stream one storage at
+//! once. The bounds of `protocol::newcomer` hold until the `hello`. A step
+//! of a stream reads about `STEP_BYTES` on a thread of the pool of the
+//! port, which has one thread for each stream, so no load waits for a
+//! stream. The task then writes the step, and holds no thread while it
+//! waits for the reader. So a slow reader makes no commit wait. It makes a
+//! pack wait during a copy only. A write that waits `WRITE_WAIT` ends the
+//! connection. The task holds one step and one blob part in memory. A
+//! transaction is whole in a step, also when it is larger.
+//!
+//! **The state** comes from one snapshot of the tables. While the snapshot
+//! is open, the file of the store grows with each commit. `WRITE_WAIT`
+//! bounds a reader that stops there.
+//!
+//! **The reader** sends only `confirm` after its `hello`. The leader reads
+//! it and does not use it. Any other bytes end the connection.
+//!
+//! The task holds no store while it waits. The code reaches its tasks, its
+//! threads and the time only through `Runtime`, and takes a stream of
+//! bytes. So the simulator can run it.
+
+use std::io;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, WriteHalf};
+use tokio::sync::{Notify, watch};
+use zoe_core::{
+    BlobReader, BlobRecord, FORMAT_NAME, Item, Oid, Rows, Store, Stream, Streamed, Tid, ZoeError,
+    fill,
+};
+
+use super::message::{
+    self, Follows, FromLeader, FromReader, Hello, MAX_READER_FRAME, Refusal, VERSION, Welcome,
+};
+use crate::protocol::metrics::Metrics;
+use crate::protocol::newcomer::{self, Newcomer};
+use crate::protocol::{NamedStorage, Place, Places, Pool, Stopping, frame};
+use crate::runtime::Runtime;
+
+/// The most streams of one storage at once: a standby, a backup, and the
+/// connections of the two that did not end yet.
+pub(crate) const STREAMS: u32 = 4;
+
+/// The bytes after which a step of a stream ends.
+const STEP_BYTES: usize = 1 << 20;
+
+/// The bytes of one part of a blob.
+const BLOB_PART: usize = 256 << 10;
+
+/// The most bytes of one write.
+const WRITE_CHUNK: usize = 64 << 10;
+
+/// The longest time that a write waits for the reader. Then the connection
+/// ends.
+const WRITE_WAIT: Duration = Duration::from_secs(60);
+
+/// The time between two messages `beat`.
+const BEAT: Duration = Duration::from_secs(1);
+
+/// The replication port of a server: its storages and its bounds.
+pub(crate) struct Leader {
+    storages: Vec<Served>,
+    /// One thread for each stream.
+    pool: Pool,
+}
+
+/// A storage of the replication port. It holds no store.
+struct Served {
+    name: String,
+    store: Weak<Store>,
+    metrics: Arc<Metrics>,
+    /// The last published tid.
+    published: watch::Receiver<Tid>,
+    /// The place of the packs. A copy holds a share of it.
+    packs: Places,
+    /// The places of the streams.
+    streams: Places,
+}
+
+impl Leader {
+    /// Return the replication port of `storages`.
+    pub(crate) fn new(storages: &[Arc<NamedStorage>]) -> Self {
+        let served = storages.iter().map(|storage| storage.replicated());
+        let storages: Vec<_> = served
+            .map(|(name, store, metrics, published, packs)| Served {
+                name,
+                store,
+                metrics,
+                published,
+                packs,
+                streams: Places::new(STREAMS as usize),
+            })
+            .collect();
+        Self {
+            pool: Pool::new(
+                NonZeroUsize::new(Self::threads(storages.len())).unwrap_or(NonZeroUsize::MIN),
+            ),
+            storages,
+        }
+    }
+
+    /// Return the blocking threads of the port of a server with `storages`
+    /// storages.
+    pub(crate) fn threads(storages: usize) -> usize {
+        storages * STREAMS as usize
+    }
+}
+
+/// Why a connection ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// The stop signal came.
+    Stop,
+    /// The reader closed its side, or the connection failed.
+    Reader,
+    /// The reader sent bytes that are no message of a reader.
+    Bad,
+    /// A write waited `WRITE_WAIT` for the reader.
+    Slow,
+    /// A pack removed something that the reader does not hold yet.
+    Packed,
+    /// The store closed.
+    Closed,
+    /// A read of the store failed.
+    Failed,
+}
+
+impl End {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Stop => "the server stops",
+            Self::Reader => "the reader closed the connection",
+            Self::Bad => "the reader sent bytes that are no message",
+            Self::Slow => "the reader read nothing for 60 seconds",
+            Self::Packed => "a pack removed transactions that the reader does not hold",
+            Self::Closed => "the store closed",
+            Self::Failed => "a read of the store failed",
+        }
+    }
+}
+
+/// The wait for the end of the messages of the reader.
+type Incoming = Pin<Box<dyn Future<Output = End> + Send>>;
+
+/// Serve the reader `peer` on `stream` until the connection ends, or until
+/// `stopping` tells that the server stops. `tls` tells if the bytes go
+/// through TLS. The connection has the bounds of `newcomer` until its
+/// `hello`.
+pub(crate) async fn serve<S>(
+    stream: S,
+    peer: String,
+    tls: bool,
+    leader: Arc<Leader>,
+    mut newcomer: Newcomer,
+    mut stopping: Stopping,
+    runtime: Arc<dyn Runtime>,
+) where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut reader, writer) = tokio::io::split(stream);
+    let first = tokio::select! {
+        biased;
+        () = stopping.wait() => return,
+        first = frame::read(&mut reader, MAX_READER_FRAME) => first,
+        () = newcomer.late(&*runtime) => {
+            newcomer::log_late(&peer);
+            return;
+        }
+    };
+    newcomer.arrived();
+    let hello = match first {
+        Ok(Some(payload)) => match FromReader::decode(&payload) {
+            Ok(FromReader::Hello(hello)) => hello,
+            Ok(FromReader::Confirm(_)) | Err(_) => {
+                tracing::warn!(client = peer.as_str(), "{}: closing", End::Bad.text());
+                return;
+            }
+        },
+        // A frame that is too long is no message.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            tracing::warn!(client = peer.as_str(), "{}: closing", End::Bad.text());
+            return;
+        }
+        Ok(None) | Err(_) => return,
+    };
+    let served = leader
+        .storages
+        .iter()
+        .find(|served| served.name == hello.storage);
+    let place = match (served, refused(&hello)) {
+        (_, Some(refusal)) => Err(refusal),
+        (None, None) => Err(Refusal::new(
+            "unknown_storage",
+            format!("the server serves no storage {:?}", hello.storage),
+        )),
+        (Some(served), None) => match served.streams.take() {
+            Some(place) => Ok((served, place)),
+            None => Err(Refusal::new(
+                "busy",
+                "the streams of the storage are at their bound",
+            )),
+        },
+    };
+    let now = runtime.now();
+    let mut connection = Connection {
+        writer,
+        incoming: Box::pin(incoming(reader)),
+        runtime,
+        stopping,
+        number: 0,
+        beaten: now,
+        published: served.map(|served| served.published.clone()),
+    };
+    let (served, _place) = match place {
+        Ok(place) => place,
+        Err(refusal) => {
+            connection.refuse(refusal, &peer).await;
+            return;
+        }
+    };
+    let _open = Open::new(&served.metrics);
+    let mut link = Link {
+        connection,
+        served,
+        pool: &leader.pool,
+    };
+    let last = hello.last;
+    let end = match link.welcome(hello, tls, &peer).await {
+        Ok(Some((stream, woken, share))) => {
+            tracing::info!(
+                storage = served.name.as_str(),
+                client = peer.as_str(),
+                from = stream.position().repr().as_str(),
+                "a stream of the replication port starts"
+            );
+            link.run(stream, &woken, share).await
+        }
+        Ok(None) => return,
+        Err(end) => end,
+    };
+    let from = last.repr();
+    match end {
+        End::Bad | End::Slow | End::Packed => tracing::warn!(
+            storage = served.name.as_str(),
+            client = peer.as_str(),
+            from = from.as_str(),
+            "a stream of the replication port ends: {}",
+            end.text()
+        ),
+        _ => tracing::info!(
+            storage = served.name.as_str(),
+            client = peer.as_str(),
+            from = from.as_str(),
+            "a stream of the replication port ends: {}",
+            end.text()
+        ),
+    }
+    let _ = link.connection.writer.shutdown().await;
+}
+
+/// Return the refusal of `hello` that needs no store.
+fn refused(hello: &Hello) -> Option<Refusal> {
+    let ours = String::from_utf8_lossy(FORMAT_NAME);
+    if hello.version < VERSION {
+        Some(Refusal::new(
+            "version",
+            format!(
+                "the server speaks the version {VERSION} of the stream, and the reader the \
+                 version {}: upgrade the reader first",
+                hello.version
+            ),
+        ))
+    } else if hello.format != ours {
+        Some(Refusal::new(
+            "format",
+            format!(
+                "the store has the format {ours:?}, and the reader has {:?}",
+                hello.format
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Read the messages of the reader until its side ends, or until it sends
+/// something else than `confirm`.
+async fn incoming<R: AsyncRead + Unpin>(mut reader: R) -> End {
+    loop {
+        match frame::read(&mut reader, MAX_READER_FRAME).await {
+            Ok(Some(payload)) => match FromReader::decode(&payload) {
+                Ok(FromReader::Confirm(_)) => {}
+                Ok(FromReader::Hello(_)) | Err(_) => return End::Bad,
+            },
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return End::Bad,
+            Ok(None) | Err(_) => return End::Reader,
+        }
+    }
+}
+
+/// The count of an open stream in the gauge of its storage.
+struct Open(Arc<Metrics>);
+
+impl Open {
+    fn new(metrics: &Arc<Metrics>) -> Self {
+        metrics.replication_streams.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(metrics))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.replication_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The connection of a reader: the messages that go out, and the wait for
+/// those that come in.
+struct Connection<S> {
+    writer: WriteHalf<S>,
+    incoming: Incoming,
+    runtime: Arc<dyn Runtime>,
+    stopping: Stopping,
+    /// The number of the last message.
+    number: u64,
+    /// The time of the last `beat`.
+    beaten: Duration,
+    /// The last published tid of the storage. A connection without a
+    /// storage sends no `beat`.
+    published: Option<watch::Receiver<Tid>>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
+    /// Write `message`, then a `beat` when one is due.
+    async fn send(&mut self, message: FromLeader) -> Result<(), End> {
+        self.write(message).await?;
+        if self.runtime.now().saturating_sub(self.beaten) >= BEAT {
+            self.beat().await?;
+        }
+        Ok(())
+    }
+
+    async fn beat(&mut self) -> Result<(), End> {
+        self.beaten = self.runtime.now();
+        let published = self.published.as_ref().map(|last| *last.borrow());
+        match published {
+            Some(last) => self.write(FromLeader::Beat(last)).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Write the frame of `message`. The end of the reader, the stop and a
+    /// wait of `WRITE_WAIT` end the write.
+    async fn write(&mut self, message: FromLeader) -> Result<(), End> {
+        self.number += 1;
+        let frame = message.frame(self.number).map_err(|error| {
+            tracing::error!("a message of the replication port: {error}");
+            End::Failed
+        })?;
+        for chunk in frame.chunks(WRITE_CHUNK) {
+            // The flush gives the bytes of a TLS stream to its socket.
+            let written = async {
+                self.writer.write_all(chunk).await?;
+                self.writer.flush().await
+            };
+            tokio::select! {
+                biased;
+                () = self.stopping.wait() => return Err(End::Stop),
+                end = &mut self.incoming => return Err(end),
+                written = written => written.map_err(|_| End::Reader)?,
+                () = self.runtime.sleep(WRITE_WAIT) => return Err(End::Slow),
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for `work`. Send each `beat` that is due meanwhile. The end of
+    /// the reader and the stop end the wait.
+    async fn wait<T>(&mut self, work: impl Future<Output = T> + Send) -> Result<T, End> {
+        let mut work = std::pin::pin!(work);
+        loop {
+            let since = self.runtime.now().saturating_sub(self.beaten);
+            tokio::select! {
+                biased;
+                () = self.stopping.wait() => return Err(End::Stop),
+                end = &mut self.incoming => return Err(end),
+                output = &mut work => return Ok(output),
+                () = self.runtime.sleep(BEAT.saturating_sub(since)) => {}
+            }
+            self.beat().await?;
+        }
+    }
+
+    /// Send a `welcome` that refuses the reader, and close.
+    async fn refuse(&mut self, refusal: Refusal, peer: &str) {
+        tracing::warn!(
+            client = peer,
+            "the replication port refuses a reader: {}",
+            refusal.text
+        );
+        let welcome = Welcome {
+            version: VERSION,
+            identity: None,
+            terms: Vec::new(),
+            last: Tid::ZERO,
+            watermark: Tid::ZERO,
+            encrypted: false,
+            follows: Follows::Refused(refusal),
+        };
+        if self.write(FromLeader::Welcome(welcome)).await.is_ok() {
+            let _ = self.writer.shutdown().await;
+        }
+    }
+}
+
+/// Why a read of the store gives nothing.
+enum Failure {
+    /// The store closed.
+    Closed,
+    Store(ZoeError),
+}
+
+impl From<ZoeError> for Failure {
+    fn from(error: ZoeError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The start of a stream: its `welcome`, and the stream unless the welcome
+/// refuses it.
+type Started = (Welcome, Option<Stream>);
+
+/// Check `hello` against `store`, and open the stream of its reader.
+/// `woken` gets a permit after each write of the store.
+fn start(
+    store: &Weak<Store>,
+    hello: &Hello,
+    tls: bool,
+    woken: &Arc<Notify>,
+) -> Result<Started, Failure> {
+    let store = store.upgrade().ok_or(Failure::Closed)?;
+    let identity = store.identity();
+    let encrypted = store.is_encrypted();
+    let mut welcome = Welcome {
+        version: VERSION,
+        identity: Some(identity),
+        terms: store.terms(),
+        last: store.last_transaction(),
+        watermark: store.pack_watermark()?,
+        encrypted,
+        follows: Follows::Copy,
+    };
+    let refusal = if store.fork_info().is_some() {
+        Some(Refusal::new("fork", "a fork gives no stream"))
+    } else if encrypted && !tls {
+        Some(Refusal::new(
+            "tls",
+            "the store is encrypted: its stream needs TLS on the replication port",
+        ))
+    } else if hello.identity.is_some_and(|theirs| theirs != identity) {
+        Some(Refusal::new(
+            "identity",
+            "the store of the reader is another store",
+        ))
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal {
+        welcome.follows = Follows::Refused(refusal);
+        return Ok((welcome, None));
+    }
+    let mut from = Tid::ZERO;
+    if hello.last != Tid::ZERO && store.stream_goes_on(hello.last)? {
+        welcome.follows = Follows::Follow;
+        from = hello.last;
+    }
+    let woken = Arc::clone(woken);
+    let stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
+    Ok((welcome, Some(stream)))
+}
+
+/// Read the next parts of `stream`.
+fn step(
+    store: &Weak<Store>,
+    mut stream: Stream,
+) -> Result<(Stream, Option<Vec<Streamed>>), Failure> {
+    let store = store.upgrade().ok_or(Failure::Closed)?;
+    let parts = store.stream_next(&mut stream, STEP_BYTES)?;
+    Ok((stream, parts))
+}
+
+/// Open the blob of `oid` at `tid`. Return `None` when a pack removed it.
+fn open_blob(store: &Weak<Store>, oid: Oid, tid: Tid) -> Result<Option<BlobReader>, Failure> {
+    let store = store.upgrade().ok_or(Failure::Closed)?;
+    match store.open_blob(oid, tid) {
+        Ok(reader) => Ok(Some(reader)),
+        Err(_) if store.pack_watermark()? >= tid => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read the next part of the blob of `oid` at `tid`. The reader checks the
+/// size and the hash of the blob at the end of the file.
+fn read_blob(mut reader: BlobReader, oid: Oid, tid: Tid) -> Result<(BlobReader, Vec<u8>), Failure> {
+    let mut bytes = vec![0; BLOB_PART];
+    let read = fill(&mut reader, &mut bytes).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => ZoeError::CorruptBlob { oid, tid },
+        _ => error.into(),
+    })?;
+    bytes.truncate(read);
+    Ok((reader, bytes))
+}
+
+/// A connection with the storage that it streams.
+struct Link<'a, S> {
+    connection: Connection<S>,
+    served: &'a Served,
+    pool: &'a Pool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
+    /// Run `work`, a read of the store, on a thread of the port.
+    async fn read<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&Weak<Store>) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, End> {
+        let store = self.served.store.clone();
+        let runtime = Arc::clone(&self.connection.runtime);
+        let run = self.pool.run(&*runtime, move || work(&store));
+        match self.connection.wait(run).await? {
+            Some(Ok(output)) => Ok(output),
+            Some(Err(Failure::Closed)) => Err(End::Closed),
+            Some(Err(Failure::Store(error))) => {
+                tracing::error!(
+                    storage = self.served.name.as_str(),
+                    "a stream of the replication port cannot read the store: {error}"
+                );
+                Err(End::Failed)
+            }
+            // The read panicked, or the runtime stops.
+            None => Err(End::Failed),
+        }
+    }
+
+    /// Take a share of the place of the packs, open the stream that `hello`
+    /// asks for and send its `welcome`. Return `None` after a refusal. The
+    /// share comes first, so no pack runs between the check of the last tid
+    /// of the reader and the first read.
+    async fn welcome(
+        &mut self,
+        hello: Hello,
+        tls: bool,
+        peer: &str,
+    ) -> Result<Option<(Stream, Arc<Notify>, Place)>, End> {
+        let share = self.connection.wait(self.served.packs.share()).await?;
+        let woken = Arc::new(Notify::new());
+        let wake = Arc::clone(&woken);
+        let (welcome, stream) = self
+            .read(move |store| start(store, &hello, tls, &wake))
+            .await?;
+        if let Some(stream) = stream {
+            self.connection.send(FromLeader::Welcome(welcome)).await?;
+            return Ok(Some((stream, woken, share)));
+        }
+        if let Follows::Refused(refusal) = welcome.follows {
+            self.connection.refuse(refusal, peer).await;
+        }
+        Ok(None)
+    }
+
+    /// Send the parts of the stream until the connection ends. `share` is
+    /// the share of the place of the packs.
+    async fn run(&mut self, mut stream: Stream, woken: &Notify, share: Place) -> End {
+        let mut share = Some(share);
+        loop {
+            match self.next(stream, &mut share, woken).await {
+                Ok(next) => stream = next,
+                Err(end) => return end,
+            }
+        }
+    }
+
+    /// Read one step of `stream` and send it, or wait for the next write of
+    /// the store when nothing waits.
+    async fn next(
+        &mut self,
+        stream: Stream,
+        share: &mut Option<Place>,
+        woken: &Notify,
+    ) -> Result<Stream, End> {
+        if share.is_none() && !stream.is_live() {
+            *share = Some(self.connection.wait(self.served.packs.share()).await?);
+        }
+        let (stream, parts) = self.read(move |store| step(store, stream)).await?;
+        let parts = parts.ok_or(End::Packed)?;
+        let waits = parts.is_empty() && stream.is_live();
+        for part in parts {
+            self.part(part).await?;
+        }
+        // The blobs of the step are sent too, so a pack can run.
+        if stream.is_live() {
+            *share = None;
+        }
+        if waits {
+            self.connection.wait(woken.notified()).await?;
+        }
+        Ok(stream)
+    }
+
+    /// Send the messages of `part`, after the blobs that it names.
+    async fn part(&mut self, part: Streamed) -> Result<(), End> {
+        match part {
+            Streamed::Commit(commit) => {
+                let tid = commit.tid;
+                for item in &commit.items {
+                    if let Item::Record {
+                        oid,
+                        blob: Some(blob),
+                        ..
+                    } = item
+                    {
+                        self.blob(*oid, tid, *blob).await?;
+                    }
+                }
+                for message in message::transaction(commit) {
+                    self.connection.send(message).await?;
+                }
+            }
+            Streamed::Rows(rows) => self.rows(rows).await?,
+            Streamed::Sequence { name, end } => {
+                let message = FromLeader::Sequence { name, end };
+                self.connection.send(message).await?;
+            }
+            Streamed::Packed { tid, garbage } => {
+                let message = FromLeader::Packed { tid, garbage };
+                self.connection.send(message).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn rows(&mut self, rows: Rows) -> Result<(), End> {
+        for item in &rows.items {
+            if let Item::Kept {
+                oid,
+                tid,
+                blob: Some(blob),
+                ..
+            } = item
+            {
+                self.blob(*oid, *tid, *blob).await?;
+            }
+        }
+        for message in message::rows(rows) {
+            self.connection.send(message).await?;
+        }
+        Ok(())
+    }
+
+    /// Send the blob of `oid` at `tid` in parts. No thread waits for the
+    /// reader between two parts.
+    async fn blob(&mut self, oid: Oid, tid: Tid, record: BlobRecord) -> Result<(), End> {
+        if record.size == 0 {
+            return Ok(());
+        }
+        let reader = self.read(move |store| open_blob(store, oid, tid)).await?;
+        let mut reader = reader.ok_or(End::Packed)?;
+        let mut offset = 0;
+        loop {
+            let (next, bytes) = self.read(move |_| read_blob(reader, oid, tid)).await?;
+            reader = next;
+            let read = bytes.len();
+            if read > 0 {
+                let message = FromLeader::Blob {
+                    oid,
+                    tid,
+                    offset,
+                    bytes,
+                };
+                self.connection.send(message).await?;
+                offset += read as u64;
+            }
+            // A short part is the last one.
+            if read < BLOB_PART {
+                return Ok(());
+            }
+        }
+    }
+}

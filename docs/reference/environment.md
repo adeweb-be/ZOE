@@ -52,11 +52,12 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_DRY_RUN` | `zoe pack`, `zoe rename-class` | a boolean: report and change nothing |
 | `ZOE_CATALOG` | `zoe catalog rebuild-text`, `zoe catalog rebuild-vectors` | the oid of the one catalog whose text index, vectors or vector indexes the command rebuilds |
 | `ZOE_INDEX_ONLY` | `zoe catalog rebuild-vectors` | a boolean: make the vector indexes again from the vectors of the store, with no provider |
-| `ZOE_STORAGE` | `zoe serve`, `zoe mcp` | `zoe serve`: one store, as `NAME=PATH`; `zoe mcp`: the storage name on the server of `--server` |
+| `ZOE_STORAGE` | `zoe serve`, `zoe mcp`, `zoe backup` | `zoe serve`: one store, as `NAME=PATH`; `zoe mcp` and `zoe backup`: the storage name on the server of `--server` |
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
 | `ZOE_LISTEN` | `zoe serve` | the address of the ZEO port |
 | `ZOE_ADMIN_LISTEN` | `zoe serve` | the address of the admin port |
 | `ZOE_MCP_LISTEN` | `zoe serve` | the address of the MCP listener |
+| `ZOE_REPLICATION_LISTEN` | `zoe serve` | the address of the replication port |
 | `ZOE_MCP_PRINCIPAL` | `zoe serve` | the tokens of the principal of the MCP listener |
 | `ZOE_MCP_PRINCIPAL_INACTIVE` | `zoe serve` | the principal of the MCP listener sees inactive content |
 | `ZOE_MCP_PRINCIPAL_HISTORY` | `zoe serve` | the principal of the MCP listener reads older tids |
@@ -83,9 +84,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_SCRUB_RATE` | `zoe serve` | the most bytes that a walk of the scrub reads in a second; `16MB` when not set |
 | `ZOE_BLOCKING_THREADS` | `zoe serve` | the threads of the read pool |
 | `ZOE_SHARED_BLOB_DIR` | `zoe serve` | a boolean: accept `storeBlobShared` |
-| `ZOE_TLS_CERT` | `zoe serve`, `zoe mcp` | `zoe serve`: the certificate chain of the server; `zoe mcp`: the certificate chain of the client |
-| `ZOE_TLS_KEY` | `zoe serve`, `zoe mcp` | the private key of the certificate of `ZOE_TLS_CERT` |
-| `ZOE_TLS_CA` | `zoe mcp` | the CA certificates that the certificate of the server must chain to |
+| `ZOE_TLS_CERT` | `zoe serve`, `zoe mcp`, `zoe backup` | `zoe serve`: the certificate chain of the server; `zoe mcp` and `zoe backup`: the certificate chain of the client |
+| `ZOE_TLS_KEY` | `zoe serve`, `zoe mcp`, `zoe backup` | the private key of the certificate of `ZOE_TLS_CERT` |
+| `ZOE_TLS_CA` | `zoe mcp`, `zoe backup` | the CA certificates that the certificate of the server must chain to |
 | `ZOE_SERVER` | `zoe mcp` | the address of the server that the command reads |
 | `ZOE_PRINCIPAL` | `zoe mcp` | the tokens of the principal of the session |
 | `ZOE_PRINCIPAL_INACTIVE` | `zoe mcp` | the principal of the session sees inactive content |
@@ -108,6 +109,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_ATTRIBUTE` | `zoe export` | the attributes to export, separated by commas |
 | `ZOE_AS_OF` | `zoe export` | the tid of the view of the export; the last tid when not set |
 | `ZOE_TO` | `zoe backup` | the backup directory |
+| `ZOE_BACKUP_SERVER` | `zoe backup` | the replication port of the server that holds the store |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
 | `ZOE_BASE` | `zoe fork` | the directory of the base store |
 | `ZOE_AT` | `zoe fork` | the tid of the fork: the newest tid of the base at or before it; the last tid when not set |
