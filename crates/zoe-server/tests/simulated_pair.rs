@@ -51,6 +51,10 @@ use common::simulated;
 /// The seeds that a pull request runs.
 const SEEDS: u64 = 50;
 
+/// The number of failing seeds that ends the test. One run of the test shows
+/// them all, because each one can be another fault.
+const MOST: usize = 12;
+
 /// The seeds that run twice.
 const TWICE: u64 = 4;
 
@@ -92,27 +96,44 @@ fn run(seed: u64) -> PairReport {
     Pair::new(seed).run()
 }
 
+/// Run the pair with `seed`, and check the rules.
+fn checked(seed: u64) -> PairReport {
+    let report = run(seed);
+    let end = report.trace.len().saturating_sub(40);
+    assert!(
+        report.faults.is_empty(),
+        "ZOE_SIM_SEED={seed}: {:#?}\nafter {:?}, the trace ends with\n{}",
+        &report.faults[..report.faults.len().min(20)],
+        report.events,
+        report.trace[end..].join("\n")
+    );
+    assert!(report.acknowledged > 0, "ZOE_SIM_SEED={seed}: no commit");
+    // Both stores at the end of each round, at the least.
+    assert!(report.checked >= 4, "ZOE_SIM_SEED={seed}: no check");
+    report
+}
+
 #[test]
 fn the_standby_is_a_prefix_of_its_leader_and_equal_once_the_faults_end() {
     let seeds = simulated::seeds(SEEDS);
     let mut events = BTreeMap::new();
+    let mut failed = Vec::new();
     for &seed in &seeds {
-        let report = run(seed);
-        let end = report.trace.len().saturating_sub(40);
-        assert!(
-            report.faults.is_empty(),
-            "ZOE_SIM_SEED={seed}: {:#?}\nafter {:?}, the trace ends with\n{}",
-            &report.faults[..report.faults.len().min(20)],
-            report.events,
-            report.trace[end..].join("\n")
-        );
-        assert!(report.acknowledged > 0, "ZOE_SIM_SEED={seed}: no commit");
-        // Both stores at the end of each round, at the least.
-        assert!(report.checked >= 4, "ZOE_SIM_SEED={seed}: no check");
-        for (event, count) in report.events {
-            *events.entry(event).or_insert(0) += count;
+        match std::panic::catch_unwind(|| checked(seed)) {
+            Ok(report) => {
+                for (event, count) in report.events {
+                    *events.entry(event).or_insert(0) += count;
+                }
+            }
+            // The output of the test has the whole text of the panic.
+            Err(_) => failed.push(seed),
+        }
+        // A run that failed keeps its memory until the end of the test.
+        if failed.len() == MOST {
+            break;
         }
     }
+    assert!(failed.is_empty(), "the seeds {failed:?} fail");
     println!("{} seeds: {events:?}", seeds.len());
     if seeds.len() as u64 >= SEEDS {
         for event in EVENTS {
