@@ -4,8 +4,8 @@
 //!
 //! The store reads the rows once, at its open, and keeps them in memory.
 //! Each write here is one backend write of its own under the commit
-//! sequencer, with a sync. It writes only the rows that change, and it
-//! never waits for the fold of the write-ahead log.
+//! sequencer, with a sync. It writes only the rows that change. It folds
+//! nothing, and waits at most for the slice of the fold that runs.
 //!
 //! The blob directory holds the identity too. A change of the identity
 //! first removes that file, then writes the row, then writes the file

@@ -133,7 +133,7 @@ In `crates/zoe-core/src/`:
 - The rows of `format/pair.rs` change only in `Store::write_pair` and in the last batch of a revert: one backend write with a sync under the sequencer. `Store::pair` changes after the commit, and holds what the tables hold.
 - The order of a change of the identity: remove `.identity` and sync `blobs/`, commit the row, write the file. The other order leaves, after a crash, a file with an identity that the store does not have, and the store no longer opens for writes.
 - The order of the locks: the sequencer, then `Store::pair`, then `BlobStore::ready`.
-- A write of these rows never folds the log and never waits for the fold: a leader writes `solo` while the fold waits for its standby.
+- A write of these rows never folds the log, and waits at most for the slice of the fold that runs: a leader writes `solo` while the fold waits for its standby.
 - Only `Options::open_standby` opens a store with the row `standby` for writes. The refusal comes before the open creates `wal/`.
 
 ### The object count and the transaction index

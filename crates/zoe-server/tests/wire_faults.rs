@@ -137,7 +137,7 @@ fn an_interrupted_blob_upload_leaves_no_file() {
 
     let leftovers: Vec<_> = walk(&path.join("blobs"))
         .into_iter()
-        .filter(|file| !file.ends_with(".layout"))
+        .filter(|file| !file.ends_with(".layout") && !file.ends_with(".identity"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
