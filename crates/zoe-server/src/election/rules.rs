@@ -16,6 +16,14 @@
 //! and asks its peer after that. It then has `takes` in its facts, and only
 //! then comes the write.
 //!
+//! **Solo and back.** To go alone, the leader first writes the Lease without
+//! a standby. When that write landed, its stores get the row `solo`, and only
+//! then it publishes alone. On the way back, it first waits for the
+//! confirmations. When the standby is in sync, the row goes, and only then
+//! the Lease names the standby. So a store has the row only while the Lease
+//! says that no standby is in sync. A leader that another one replaced then
+//! has no row, and its store can follow again.
+//!
 //! What keeps the data:
 //!
 //! - Only the server that the Lease names as in sync takes the Lease. So a
@@ -95,6 +103,10 @@ pub(crate) enum Role {
         /// The time since when something waits for the standby. Zero when
         /// nothing does.
         waited: Duration,
+        /// The time since when the standby owes an answer. The leader sends
+        /// it a message each second, also when no commit waits. Zero when it
+        /// answered the last one.
+        silent: Duration,
         solo: Solo,
         /// Its ZEO port is open.
         open: bool,
@@ -145,19 +157,17 @@ pub(crate) enum Order {
     Follow { leader: String },
     /// Another server leads in a higher term. Close the clients and stop to
     /// lead at once, then become a standby (ADR 0075, section 5).
-    ///
-    /// With `keep_solo` false, the row `solo` says nothing: no client saw a
-    /// commit that the new leader does not hold. Remove it before section 5
-    /// reads it.
-    StepDown { keep_solo: bool },
-    /// Write the row `solo`, with a sync.
+    StepDown,
+    /// The Lease says that no standby is in sync. Write the row `solo`, with
+    /// a sync.
     WriteSolo,
-    /// The Lease says that no standby is in sync. Publish the commits that
-    /// wait, and go on alone.
+    /// The stores have the row, and the Lease still names no standby. Publish
+    /// the commits that wait, and go on alone.
     GoAlone,
     /// Wait for the confirmations again, before the next publication.
     WaitForStandby,
-    /// The Lease names the standby again. Remove the row `solo`.
+    /// The standby holds each commit that a client saw. Remove the row
+    /// `solo`. The Lease names the standby after that.
     RemoveSolo,
     /// This leader has neither its standby nor the Lease. Close the clients
     /// and the ZEO port. It is still the leader, and publishes nothing.
@@ -172,6 +182,18 @@ pub(crate) enum Order {
 pub(crate) struct Decision {
     pub(crate) order: Option<Order>,
     pub(crate) request: Option<Request>,
+}
+
+/// How a leader stands with its standby.
+#[derive(Clone, Copy)]
+struct Waits {
+    /// The standby can be in sync in a moment.
+    near: bool,
+    /// Something waits for the standby for the whole timeout.
+    late: bool,
+    /// The leader has neither the standby nor the Lease for the whole
+    /// timeout.
+    neither: bool,
 }
 
 /// The rules of one server, and what they remember of the Lease.
@@ -202,8 +224,6 @@ pub(crate) struct Rules {
     in_doubt: Option<String>,
     /// The time before which this server takes no Lease.
     rests_until: Duration,
-    /// Clients can have seen commits that no standby holds.
-    published_alone: bool,
 }
 
 impl Rules {
@@ -223,7 +243,6 @@ impl Rules {
             sent: None,
             in_doubt: None,
             rests_until: Duration::ZERO,
-            published_alone: true,
         }
     }
 
@@ -237,7 +256,6 @@ impl Rules {
                 blank,
                 takes,
             } => {
-                self.published_alone = true;
                 let (order, request) = self.not_leading(now, facts, *row, *hears_leader, *blank);
                 let leads = matches!(order, Some(Order::Lead { .. }))
                     || request.as_ref().is_some_and(|r| *r != Request::Read);
@@ -252,11 +270,22 @@ impl Rules {
                 standby,
                 near,
                 waited,
+                silent,
                 solo,
                 open,
             } => {
-                let standby = standby.as_deref().filter(|_| *waited < self.timeout);
-                self.leading(now, facts, standby, (*near, *waited), *solo, *open)
+                let late = *waited >= self.timeout;
+                // A silent standby can be gone behind a connection that
+                // stays. It matters only when it can take the Lease.
+                let apart = now >= self.held_at + self.timeout;
+                let silent = apart && *silent >= self.timeout;
+                let waits = Waits {
+                    near: *near,
+                    late,
+                    neither: apart && (late || silent),
+                };
+                let standby = standby.as_deref().filter(|_| !late && !silent);
+                self.leading(now, facts, standby, waits, *solo, *open)
             }
         };
         let request = request.filter(|request| {
@@ -339,7 +368,7 @@ impl Rules {
 
     /// The decision of a server that does not lead.
     fn not_leading(
-        &mut self,
+        &self,
         now: Duration,
         facts: &Facts,
         row: StandbyRow,
@@ -401,11 +430,11 @@ impl Rules {
 
     /// The decision of a leader.
     fn leading(
-        &mut self,
+        &self,
         now: Duration,
         facts: &Facts,
         standby: Option<&str>,
-        (near, waited): (bool, Duration),
+        waits: Waits,
         solo: Solo,
         open: bool,
     ) -> (Option<Order>, Option<Request>) {
@@ -424,16 +453,10 @@ impl Rules {
             Some(in_sync) => in_sync.is_none() && !self.can_name_a_standby(),
             None => lease.is_none() && solo == Solo::Alone,
         };
-        match solo {
-            Solo::No => self.published_alone = false,
-            Solo::Row => {}
-            Solo::Alone => self.published_alone = true,
-        }
         let replaced =
             lease.is_some_and(|l| l.record.leader != self.name && l.record.term > facts.term);
         if replaced || facts.peer_term > facts.term {
-            let keep_solo = self.published_alone;
-            return (Some(Order::StepDown { keep_solo }), None);
+            return (Some(Order::StepDown), None);
         }
 
         // The standby to write in the Lease, when a write is due.
@@ -442,49 +465,35 @@ impl Rules {
             let named = held
                 .as_ref()
                 .is_some_and(|in_sync| in_sync.as_deref() == Some(standby));
-            // The leader waits for the confirmations before the Lease names
-            // the standby.
-            if !named && solo != Solo::Alone && (held.is_some() || missing) {
+            // The Lease names the standby only when no store has the row.
+            if !named && solo == Solo::No && (held.is_some() || missing) {
                 write = Some(Some(standby.to_owned()));
             }
             match solo {
                 Solo::Alone => Some(Order::WaitForStandby),
-                Solo::Row if named => {
-                    // The standby holds the commits of the time alone.
-                    self.published_alone = false;
-                    Some(Order::RemoveSolo)
-                }
-                Solo::No | Solo::Row => (!open).then_some(Order::Open),
+                // The standby holds the commits of the time alone.
+                Solo::Row => Some(Order::RemoveSolo),
+                Solo::No => (!open).then_some(Order::Open),
             }
+        } else if alone {
+            if missing {
+                write = Some(None);
+            }
+            match solo {
+                Solo::Alone => (!open).then_some(Order::Open),
+                // The standby confirms the last commits in a moment.
+                _ if waits.near && !waits.late => None,
+                Solo::No => Some(Order::WriteSolo),
+                Solo::Row => Some(Order::GoAlone),
+            }
+        } else if solo == Solo::Alone {
+            Some(Order::WaitForStandby)
         } else {
-            let waited = waited >= self.timeout;
-            let neither = waited && now >= self.held_at + self.timeout;
-            if alone {
-                if missing {
-                    write = Some(None);
-                }
-                match solo {
-                    Solo::No => Some(Order::WriteSolo),
-                    // The standby confirms the last commits in a moment.
-                    Solo::Row if near && !waited => None,
-                    Solo::Row => Some(Order::GoAlone),
-                    Solo::Alone => (!open).then_some(Order::Open),
-                }
-            } else {
-                // The row comes before the record in the Lease.
-                if waited && solo == Solo::Row && held.is_some() {
-                    write = Some(None);
-                }
-                if solo == Solo::Alone {
-                    Some(Order::WaitForStandby)
-                } else if open && neither {
-                    Some(Order::Close)
-                } else if waited && solo == Solo::No && held.is_some() {
-                    Some(Order::WriteSolo)
-                } else {
-                    None
-                }
+            // The record in the Lease comes before the row.
+            if waits.late && held.is_some() {
+                write = Some(None);
             }
+            (open && waits.neither).then_some(Order::Close)
         };
         if write.is_none() && now >= self.held_at + RENEW_EVERY {
             write.clone_from(&held);

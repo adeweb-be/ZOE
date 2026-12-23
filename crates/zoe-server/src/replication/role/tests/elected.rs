@@ -4,7 +4,10 @@
 //!
 //! - **The API server is gone** and the standby confirms: the pair goes on.
 //! - **A leader with neither** its standby nor the Lease publishes nothing
-//!   and closes its clients. Its standby takes the lead.
+//!   and closes its clients. Its standby takes the lead. The old leader
+//!   follows it, also when its process ended meanwhile.
+//! - **An idle leader on a dead connection** goes on with the Lease, and
+//!   closes its clients without it.
 //! - **A paused leader** acknowledges nothing after the promotion of the
 //!   other one.
 //! - **A leader that is alone** goes on without the API server, and the
@@ -12,7 +15,8 @@
 //! - **An empty server** waits for its peer, and a server with data does not.
 //! - **Two empty servers** come to one leader.
 //!
-//! Each step checks that no two servers serve clients in the same term.
+//! Each step checks that no two servers serve clients in the same term, and
+//! that no leader has the row `solo` while the Lease names its standby.
 
 use std::io::ErrorKind;
 use std::sync::Weak;
@@ -42,6 +46,9 @@ enum Link {
     Up,
     /// The connections stay. A new one gets no answer.
     Silent,
+    /// The connections stay, and give nothing more, as behind a proxy that
+    /// lost one side. No new one comes.
+    Dead,
     /// Each connection ends, and no new one comes.
     Down,
 }
@@ -204,7 +211,8 @@ impl World {
                     let none: BoxFuture<_> = Box::pin(async { Err("no route".to_owned()) });
                     return none;
                 }
-                let (near, far) = tokio::io::duplex(1 << 16);
+                let (near, mut inner) = tokio::io::duplex(1 << 16);
+                let (mut outer, far) = tokio::io::duplex(1 << 16);
                 let (_, stopping) = Stopping::new();
                 let newcomers = Arc::new(Newcomers::default());
                 let serving = serve(
@@ -216,11 +224,15 @@ impl World {
                     stopping,
                     Arc::new(clock.clone()),
                 );
+                tokio::spawn(serving);
                 tokio::spawn(async move {
+                    let ends = |link: &Link| matches!(link, Link::Dead | Link::Down);
                     tokio::select! {
-                        () = serving => {}
-                        _ = link.wait_for(|link| *link == Link::Down) => {}
+                        _ = tokio::io::copy_bidirectional(&mut inner, &mut outer) => return,
+                        _ = link.wait_for(ends) => {}
                     }
+                    // Both servers keep a dead connection.
+                    let _ = link.wait_for(|link| *link == Link::Down).await;
                 });
                 let near: Box<dyn Stream> = Box::new(near);
                 let connected: BoxFuture<_> = Box::pin(async { Ok(near) });
@@ -322,6 +334,13 @@ impl World {
         if self.serves(0) && self.serves(1) {
             let term = |store: &Store| last_term(&store.terms());
             assert_ne!(self.led(0, term), self.led(1, term), "two leaders");
+        }
+        for n in [0, 1] {
+            // The record can change beside the read of the row.
+            let record = self.record();
+            let row = self.sides[n].is_some() && self.led(n, Store::solo).flatten().is_some();
+            let named = !record.2.is_empty() && self.record() == record;
+            assert!(!(row && named), "{n} has the row solo beside {record:?}");
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
         let paused = *self.paused.lock().unwrap();
@@ -484,6 +503,80 @@ async fn a_leader_with_neither_closes_its_clients_and_its_standby_leads() {
             w.side(0).promotions.can_take_over()
         })
         .await;
+    assert_eq!(world.ends().await, [1, 2]);
+}
+
+#[tokio::test]
+async fn a_leader_that_ended_with_neither_follows_when_it_starts_again() {
+    let mut world = World::in_sync().await;
+    let first = world.commit(0);
+    world.until("a commit", |w| w.shows(0, first)).await;
+    world.cut_lease(0, true);
+    world.links(Link::Down);
+    let lost = world.commit(0);
+    world.until("no clients", |w| !w.serves(0)).await;
+    world.until("a new leader", |w| w.serves(1)).await;
+    // The standby led while the commit waited. No client saw the commit, so
+    // no row says it.
+    world
+        .during(TIMEOUT, "no row solo", |w| {
+            !w.shows(0, lost) && w.led(0, Store::solo) == Some(None)
+        })
+        .await;
+    let second = world.commit(1);
+    world.until("a commit", |w| w.shows(1, second)).await;
+
+    // The old leader is killed. Its disk holds the lost commit.
+    let disk = world.side(0).vfs.durable_copy();
+    world.stops(0).await;
+    let machine = Machine {
+        vfs: disk.clone(),
+        seen: Arc::default(),
+    };
+    let standing = machine.standing(0).unwrap().unwrap();
+    assert_eq!((standing.last, standing.solo), (lost, None));
+
+    // It starts again, and follows without a person.
+    world.ports[0] = port();
+    world.cut_lease(0, false);
+    world.links(Link::Up);
+    world.start(0, disk);
+    world
+        .until("the old leader in sync", |w| {
+            w.record() == ("zoe-1", 2, "zoe-0")
+        })
+        .await;
+    assert_eq!(world.says(0), STANDBY);
+    assert_eq!(world.ends().await, [1, 2]);
+}
+
+#[tokio::test]
+async fn an_idle_leader_on_a_dead_connection_closes_its_clients_without_the_lease() {
+    let world = World::in_sync().await;
+    let first = world.commit(0);
+    world.until("a commit", |w| w.shows(0, first)).await;
+    // No commit waits from here on. With the Lease, nobody can lead.
+    world.links(Link::Dead);
+    world
+        .during(2 * TIMEOUT, "a leader that serves", |w| {
+            w.serves(0) && w.record() == ("zoe-0", 1, "zoe-1")
+        })
+        .await;
+    world.cut_lease(0, true);
+    world.until("no clients", |w| !w.serves(0)).await;
+    world.until("a new leader", |w| w.serves(1)).await;
+    assert_eq!(world.record(), ("zoe-1", 2, ""));
+    let second = world.commit(1);
+    world.until("a commit", |w| w.shows(1, second)).await;
+
+    // The dead connection stays. The old leader finds its peer on a new one.
+    world.links(Link::Up);
+    world
+        .until("the old leader in sync", |w| {
+            w.record() == ("zoe-1", 2, "zoe-0")
+        })
+        .await;
+    assert_eq!(world.says(0), STANDBY);
     assert_eq!(world.ends().await, [1, 2]);
 }
 

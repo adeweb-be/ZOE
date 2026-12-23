@@ -3,7 +3,7 @@
 //!
 //! `http` tests the client alone, and `pair` one or two servers. A
 //! [`Server`] is the loop that a server runs around the rules, over a model
-//! of the server: it does each order at once, and checks after each step
+//! of the server: it does each order at once, and checks after each one
 //! what must never happen. The time of the rules goes forward only when the
 //! test says so.
 
@@ -106,6 +106,7 @@ impl World {
                 },
             },
             lost: None,
+            silent: None,
             solo_row: Solo::No,
             follows: None,
             orders: Vec::new(),
@@ -186,6 +187,8 @@ struct Server {
     facts: Facts,
     /// The time since when no standby confirms.
     lost: Option<Duration>,
+    /// The time since when the standby owes an answer.
+    silent: Option<Duration>,
     /// `Row` when the stores hold the row `solo` at the start.
     solo_row: Solo,
     /// The leader of the last order `Follow`.
@@ -201,11 +204,12 @@ impl Server {
             self.waits(now);
             let decision = self.rules.decide(now, &self.facts);
             let changed = decision.order.is_some_and(|order| self.obey(order));
+            self.check();
             if let Some(request) = decision.request {
                 let answer = self.send(request).await;
+                self.check();
                 self.rules.answered(now, answer);
             } else if !changed {
-                self.check();
                 return;
             }
         }
@@ -237,10 +241,12 @@ impl Server {
         if let Role::Leading {
             standby,
             waited,
+            silent,
             solo,
             ..
         } = &mut self.facts.role
         {
+            *silent = self.silent.map_or(Duration::ZERO, |since| now - since);
             if standby.is_some() || *solo == Solo::Alone {
                 self.lost = None;
                 *waited = Duration::ZERO;
@@ -274,11 +280,12 @@ impl Server {
                     standby: None,
                     near: false,
                     waited: Duration::ZERO,
+                    silent: Duration::ZERO,
                     solo: if new { Solo::Alone } else { self.solo_row },
                     open: true,
                 };
             }
-            (Order::StepDown { .. }, Role::Leading { .. }) => {
+            (Order::StepDown, Role::Leading { .. }) => {
                 self.facts.role = Role::NotLeading {
                     row: StandbyRow::Absent,
                     hears_leader: false,
@@ -301,10 +308,11 @@ impl Server {
         true
     }
 
-    /// Check what holds at the end of each step: while this server
-    /// publishes alone, the Lease says that nobody can take its place.
+    /// Check what holds after each order and after each write of the Lease,
+    /// so at each point of a crash: while the stores of this server have the
+    /// row `solo`, the Lease says that nobody can take its place.
     fn check(&self) {
-        if self.solo() != Solo::Alone {
+        if self.solo() == Solo::No {
             return;
         }
         if let Some(lease) = self.network.api.lease() {
@@ -332,6 +340,12 @@ impl Server {
             Role::Leading { standby, .. } => *standby = name.map(str::to_owned),
             role => panic!("{role:?}"),
         }
+    }
+
+    /// Let the standby of this leader answer nothing from the time `since`
+    /// on, or answer again.
+    fn silent_since(&mut self, since: Option<Duration>) {
+        self.silent = since;
     }
 
     /// Set whether the standby of this leader can be in sync in a moment.
