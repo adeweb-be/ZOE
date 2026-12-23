@@ -221,6 +221,12 @@ def test_the_mirror_and_the_text_index_of_a_fork_follow_the_view_of_the_fork(
         assert answers(storage, oid, after(tid)) == expected
         # The snapshot at the fork tid still gives the answers of the base.
         assert answers(storage, oid, at_fork) == of_base
+        # The build of the index runs beside the queries, and a close stops
+        # it.
+        deadline = time.monotonic() + TIMEOUT
+        while not os.path.isdir(os.path.join(fork, "text")):
+            assert time.monotonic() < deadline, "the fork builds no text index"
+            time.sleep(0.05)
     finally:
         db.close()
 
