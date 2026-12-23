@@ -1054,7 +1054,7 @@ mod tests {
     use super::super::reads::testing::NoPort;
     use super::*;
     use crate::protocol::sending::Sending;
-    use crate::protocol::testing::{Clock, fresh_dir};
+    use crate::protocol::testing::{Clock, Fresh, fresh_dir};
     use crate::protocol::{Queues, message};
 
     const INDEX: &str = "SearchableText";
@@ -1196,6 +1196,8 @@ mod tests {
         standby: Arc<NamedStorage>,
         apply: Apply,
         gate: NoPort,
+        /// The stores close before their directory goes.
+        _dir: Fresh,
     }
 
     impl Reading {
@@ -1214,6 +1216,7 @@ mod tests {
                 standby,
                 apply,
                 gate,
+                _dir: dir,
             }
         }
 

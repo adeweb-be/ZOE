@@ -224,10 +224,10 @@ impl Store {
 
     /// Take the confirmation of the standby: it holds each transaction up to
     /// `tid`, with a sync. For a standby (`await_leader`), its leader
-    /// published each transaction up to `tid`. The fold and the readers of the store then take
-    /// them. The caller publishes them after this call. A tid after the last
-    /// tid counts as the last tid, and a lower tid than before changes
-    /// nothing.
+    /// published each transaction up to `tid`. The fold and the readers of
+    /// the store then take them. The caller publishes them after this call. A
+    /// tid after the last tid counts as the last tid, and a lower tid than
+    /// before changes nothing.
     ///
     /// The call takes no lock of the commit path and waits for nothing.
     pub fn confirm(&self, tid: Tid) {
