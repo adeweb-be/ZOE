@@ -64,6 +64,10 @@ pub struct Client {
 /// One attempt of `Client::open_first` to open a client.
 type Attempt<'a> = Pin<Box<dyn Future<Output = Result<Client, Error>> + Send + 'a>>;
 
+/// The time before `Client::open_first` tries a server again whose
+/// connection failed.
+const AGAIN: Duration = Duration::from_millis(100);
+
 /// What `Client::open` declares to the server in `register`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -247,6 +251,12 @@ impl Client {
     /// writable, or when `wait` passes. The client closes each other
     /// connection, so it holds one connection at the end.
     ///
+    /// A connect to a host that is gone takes long to fail. A server whose
+    /// connection failed gets a new attempt each `AGAIN` meanwhile. So a
+    /// standby that takes the lead gets its clients at once, and does not
+    /// wait until they gave up its old leader. The open ends when the first
+    /// attempt at each server ended.
+    ///
     /// When no server opens, the open fails with the most specific error:
     /// the first error that is not of the connection, else the last error
     /// of a TLS handshake or of a bad stream (`InvalidData`), else the last
@@ -264,12 +274,11 @@ impl Client {
         if endpoints.is_empty() {
             return Err(Error::Invalid("no address to connect to".into()));
         }
-        let mut attempts: Vec<Option<Attempt<'_>>> = endpoints
+        let open = |endpoint| Client::open_endpoint(runtime.clone(), endpoint, storage, options);
+        // The attempt that runs at each server, and true for the first one.
+        let mut attempts: Vec<Option<(Attempt<'_>, bool)>> = endpoints
             .iter()
-            .map(|endpoint| {
-                let attempt = Client::open_endpoint(runtime.clone(), endpoint, storage, options);
-                Some(Box::pin(attempt) as Attempt<'_>)
-            })
+            .map(|endpoint| Some((Box::pin(open(endpoint)) as Attempt<'_>, true)))
             .collect();
         let mut timeout = runtime.sleep(wait);
         let mut fallback: Option<Client> = None;
@@ -277,22 +286,22 @@ impl Client {
         loop {
             // The attempts come first, in their order, then the timeout.
             let next = poll_fn(|cx| {
-                for slot in &mut attempts {
-                    if let Some(attempt) = slot
+                for (at, slot) in attempts.iter_mut().enumerate() {
+                    if let Some((attempt, _)) = slot
                         && let Poll::Ready(result) = attempt.as_mut().poll(cx)
                     {
                         *slot = None;
-                        return Poll::Ready(Some(result));
+                        return Poll::Ready(Some((at, result)));
                     }
                 }
-                if attempts.iter().all(Option::is_none) {
+                if !attempts.iter().flatten().any(|(_, first)| *first) {
                     return Poll::Ready(None);
                 }
                 timeout.as_mut().poll(cx).map(|()| None)
             })
             .await;
             match next {
-                Some(Ok(client)) if client.read_only && !options.read_only => {
+                Some((_, Ok(client))) if client.read_only && !options.read_only => {
                     // A read-only fallback waits for a writable server.
                     if fallback.is_none() {
                         fallback = Some(client);
@@ -300,8 +309,16 @@ impl Client {
                 }
                 // The drop of the other attempts and of a fallback closes
                 // their connections.
-                Some(Ok(client)) => return Ok(client),
-                Some(Err(error)) => {
+                Some((_, Ok(client))) => return Ok(client),
+                Some((at, Err(error))) => {
+                    if is_of_the_connection(&error) {
+                        let (pause, again) = (runtime.sleep(AGAIN), open(&endpoints[at]));
+                        let attempt = Box::pin(async move {
+                            pause.await;
+                            again.await
+                        });
+                        attempts[at] = Some((attempt, false));
+                    }
                     if failure.as_ref().is_none_or(|kept| keeps(&error, kept)) {
                         failure = Some(error);
                     }
