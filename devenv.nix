@@ -98,6 +98,8 @@ in
     pkgs.mdbook
     pkgs.nodejs_24
     pkgs.git
+    # `just deploy check` renders and lints the Helm chart.
+    pkgs.kubernetes-helm
     dagger
   ] ++ lib.optionals isLinux [
     setpriv

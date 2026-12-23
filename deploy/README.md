@@ -1,6 +1,6 @@
 # Deployment
 
-This directory holds the files that run `zoe serve`: the Tier 1 and Tier 2 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built, such as a Helm chart.
+This directory holds the files that run `zoe serve`: the Tier 1 and Tier 2 manifests for Kubernetes, a Helm chart with the same objects, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built.
 
 The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md) and [Monitoring](../docs/guide/monitoring.md).
 
@@ -8,6 +8,7 @@ The user guide gives the steps for a user: [Deploy on a host](../docs/guide/depl
 | --- | --- |
 | `tier1/` | the Tier 1 manifests: one server as a StatefulSet |
 | `tier2/` | the Tier 2 manifests: a leader and a standby as a StatefulSet of two |
+| `helm/` | the Helm chart, with the values for Tier 1 and Tier 2 |
 | `systemd/zoe.service` | the systemd unit of `zoe serve` on a host |
 | `supervisor/zoe.conf` | the supervisor program of `zoe serve` on a host |
 | `zoe.toml` | an example of the configuration file on a host |
@@ -60,6 +61,15 @@ Tier 2 is a pair of `zoe serve`, a leader and a standby (ADR 0075). It has the o
 - **The Lease is not in the manifests.** The servers make it, because it must live as long as the volumes. A delete of the manifests that removes it lets an old leader come back with an old state. So the Role gives `create`, in a rule of its own: Kubernetes cannot limit it to a name.
 - **No TLS on the replication port.** The certificates come from the site, and the ZEO port takes them too. The NetworkPolicy lets only the pair reach the port. The ConfigMap holds the keys as comments.
 - **No rule for the traffic that the pods send.** A wrong address of the API server in such a rule stops the election without a word.
+
+## The Helm chart
+
+`helm/` gives the objects of `tier1/` by default, and those of `tier2/` with the value `tier: 2`. [The guide](../docs/guide/deploy-helm.md) lists the values.
+
+- **The plain manifests come first.** They hold the comments that explain each field. A change of a manifest needs the same change in the template: `tests/test_helm.py` compares the two.
+- **A value is there only when a site must set it.** Another field needs the plain manifests.
+- **The release gives the names.** Its name is the name of the objects and the label `app.kubernetes.io/name`, so two releases can share a namespace.
+- **The volume of the certificate is in `templates/_helpers.tpl`.** `tests/test_tier1.py` refuses its key in each YAML file here.
 
 ## A host with systemd or supervisor
 

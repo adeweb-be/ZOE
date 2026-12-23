@@ -1247,8 +1247,9 @@ loupe command="run":
 
 # Check the deployment files in deploy/. `just deploy check` runs the
 # tests of deploy/tests on CPython 3.13: the Tier 1 and Tier 2 manifests,
-# the systemd unit, the supervisor program and the Grafana dashboard. Its
-# environment goes to target/deploy/venv.
+# the Helm chart, which they render and lint, the systemd unit, the
+# supervisor program and the Grafana dashboard. Its environment goes to
+# target/deploy/venv.
 deploy command="check":
     #!/usr/bin/env bash
     set -euo pipefail

@@ -55,7 +55,7 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 The store and the server:
 
 - a backup of a store that a server holds, a continuous backup, and dumps to a bucket;
-- reads from the standby of a pair, a Helm chart, and a backup job in the manifests for Kubernetes;
+- reads from the standby of a pair, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;
 - a converter from RelStorage;

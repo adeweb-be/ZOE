@@ -12,7 +12,7 @@ The repository holds manifests for two shapes of a server. `just deploy check` t
 
 Choose Tier 1 when the site can wait for a pod that starts again. Choose Tier 2 when it cannot, or when the loss of a volume must lose no commit. You can start with Tier 1 and [go to Tier 2](#from-tier-1-to-tier-2) later, with the same store. A pair replaces no backup: it copies a wrong change too.
 
-There is no Helm chart (see [Known issues](known-issues.md#not-built-yet)). The next parts are about Tier 1. [A pair of servers](#a-pair-of-servers) is about Tier 2.
+[The Helm chart](deploy-helm.md) gives the same objects for both tiers. The next parts are about Tier 1. [A pair of servers](#a-pair-of-servers) is about Tier 2.
 
 ## One server
 
@@ -267,7 +267,7 @@ The pod `zoe-0` of the pair takes the volume `data-zoe-0` of Tier 1, with the st
 6. Set `replicas: 2` and apply `statefulset.yaml` again. The second server copies the stores, which takes the time and the network of the whole store. The site goes on meanwhile.
 7. Wait until the Lease names `zoe-1` as in sync. From now on, the pair survives the loss of a server.
 
-`replicas: 1` in step 2 makes sure that the server with the store is the first one that writes the Lease. A new pair without a store starts with `replicas: 2` at once.
+`replicas: 1` in step 2 lets the site work before the copy starts. An empty server never leads beside a server with a store: it waits until its peer answers. So a new pair starts with `replicas: 2` at once.
 
 ### Who reaches the ports of the pair
 

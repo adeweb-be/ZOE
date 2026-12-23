@@ -1,0 +1,45 @@
+{{- $pair := eq (int .Values.tier) 2 }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "zoe.labels" . | nindent 4 }}
+spec:
+  {{- if $pair }}
+  clusterIP: None
+  publishNotReadyAddresses: true
+  {{- else }}
+  type: ClusterIP
+  {{- end }}
+  selector:
+    {{- include "zoe.labels" . | nindent 4 }}
+  ports:
+    - name: zeo
+      port: 8100
+      targetPort: zeo
+      protocol: TCP
+    {{- if $pair }}
+    - name: replication
+      port: 8103
+      targetPort: replication
+      protocol: TCP
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-admin
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}
+    app.kubernetes.io/component: admin
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "zoe.labels" . | nindent 4 }}
+  ports:
+    - name: admin
+      port: 8101
+      targetPort: admin
+      protocol: TCP
