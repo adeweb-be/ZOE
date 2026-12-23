@@ -404,7 +404,7 @@ fn build(dir: &Path, settings: &PackSettings) -> Result<Vec<Oid>, PackError> {
 
 /// Commit `stores`, `PER_TXN` records in each transaction. Return the tid
 /// of each oid.
-fn commit(
+pub(crate) fn commit(
     store: &Store,
     stores: Vec<(Oid, Tid, Vec<u8>)>,
 ) -> Result<std::collections::HashMap<Oid, Tid>, PackError> {
@@ -425,7 +425,7 @@ fn commit(
 }
 
 /// Copy the directory `from` and what it holds to the new directory `to`.
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;

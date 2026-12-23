@@ -9,6 +9,9 @@
 //!   `zoe-bench saturate`.
 //! - `pack` measures the reads and the commits of a store in the process
 //!   while a full pack and a pack in steps run: `zoe-bench pack`.
+//! - `pair` measures what a standby costs on two servers that it starts:
+//!   `zoe-bench pair` and `zoe-bench catch-up`.
+//! - `process` starts and stops a `zoe serve`.
 //! - `schedule` gives each client its transactions from a seed.
 //! - `vectors` runs the retrieval benchmark of the vectors against
 //!   `zoe serve`: `zoe-bench vectors agree`, `lag` and `asof`.
@@ -21,6 +24,8 @@ pub mod hot;
 pub mod load;
 pub mod machine;
 pub mod pack;
+pub mod pair;
+pub mod process;
 pub mod schedule;
 pub mod vectors;
 
