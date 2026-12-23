@@ -30,6 +30,7 @@
 //! Only the dev-dependency of this crate on itself turns the feature `sim`
 //! on, so only test builds have this module.
 
+mod choices;
 mod client;
 mod common;
 mod disk;
