@@ -21,7 +21,7 @@
 //! replication port. So the test decides when the standby confirms.
 
 use std::io::{self, BufRead as _, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -37,6 +37,7 @@ mod common;
 
 use common::admin::{get_status, id_of, json_of, repr, request, sample};
 use common::frames::{encode, framed};
+use common::ports::free_address;
 use common::tls::certs;
 use common::{
     Conn, MAX, Server, TIMEOUT, Value, begin, commit, fresh_dir, items, last_tid, load, open_store,
@@ -809,14 +810,6 @@ fn a_standby_needs_a_client_certificate_that_is_not_read_only() {
     wait_until("the standby in sync", || in_sync(&server, "1"));
 }
 
-/// Return an address for the replication port of a leader that starts more
-/// than once.
-fn free_port() -> String {
-    // The port of a listener that closed is free for the next one.
-    let port = TcpListener::bind(LOCAL).unwrap().local_addr().unwrap();
-    port.to_string()
-}
-
 /// Start a server on the store in `path` that follows the leader at `port`,
 /// with `args`.
 fn follow(path: &Path, port: &str, args: &[&str]) -> Server {
@@ -850,7 +843,7 @@ fn a_standby_server_holds_each_commit_that_a_client_saw() {
     let dir = fresh_dir("pair");
     let (path, copy) = (dir.join("leader"), dir.join("standby"));
     let mut last = fill(&path);
-    let port = free_port();
+    let port = free_address().to_string();
     let args = ["--path", s(&path), "--replication-timeout", "10m"];
     let mut leader = lead_on(&port, &args);
     let mut standby = follow(&copy, &port, &[]);
@@ -877,7 +870,7 @@ fn a_leader_and_its_standby_server_are_equal_again_after_an_absence_of_the_stand
     let dir = fresh_dir("absence");
     let (path, copy) = (dir.join("leader"), dir.join("standby"));
     let first = fill(&path);
-    let port = free_port();
+    let port = free_address().to_string();
     let args = ["--path", s(&path), "--replication-timeout", "3"];
     let mut leader = lead_on(&port, &args);
     let mut standby = follow(&copy, &port, &[]);
