@@ -2,29 +2,25 @@
 //! its memory, its `/metrics`, the drop of the pages of a store from the
 //! page cache, and the mode of the text indexes of the store.
 
-use std::io::{BufRead, BufReader};
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use zoe_client::admin::{self, Request};
 use zoe_core::{Flavour, Oid, Store};
 
+use crate::process::Process;
+
 /// The durable namespace of the settings of the text indexes.
 pub const TEXT_SETTINGS: &str = "zoe.text";
-
-/// The longest wait for `zoe serve` to listen, and to stop.
-const START_TIMEOUT: Duration = Duration::from_secs(300);
-const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The longest wait for each read of `/metrics`.
 const SCRAPE_WAIT: Duration = Duration::from_secs(60);
 
 /// A `zoe serve` that the run started.
 pub struct Server {
-    child: Child,
+    process: Process,
     /// The ZEO address.
     pub addr: SocketAddr,
     /// The admin address, for `/metrics`.
@@ -53,109 +49,47 @@ impl Server {
     /// 127.0.0.1. No `ZOE_*` variable of this process reaches it. Its
     /// stderr goes to the file `<store>.serve.log`.
     pub fn start(launch: &Launch) -> Result<Server, String> {
-        let log = log_path(&launch.store);
-        let stderr = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .map_err(|e| format!("{}: {e}", log.display()))?;
-        let mut command = Command::new(&launch.binary);
-        command.arg("serve").arg("--path").arg(&launch.store).args([
-            "--listen",
-            "127.0.0.1:0",
-            "--admin-listen",
-            "127.0.0.1:0",
-        ]);
+        let store = launch.store.as_os_str();
+        let mut args: Vec<OsString> = vec!["--path".into(), store.into()];
+        args.extend(["--listen", "127.0.0.1:0"].map(OsString::from));
+        args.extend(["--admin-listen", "127.0.0.1:0"].map(OsString::from));
         if let Some(memory) = &launch.catalog_memory {
-            command.args(["--catalog-memory", memory]);
+            args.extend(["--catalog-memory".into(), memory.into()]);
         }
         if let Some(rows) = launch.rebase_rows {
-            command.arg("--catalog-rebase-rows").arg(rows.to_string());
+            args.extend(["--catalog-rebase-rows".into(), rows.to_string().into()]);
         }
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("ZOE_") {
-                command.env_remove(key);
-            }
-        }
-        let started = Instant::now();
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| format!("{}: {e}", launch.binary.display()))?;
-        let stdout = child.stdout.take().expect("a piped stdout");
-        let (lines, received) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if lines.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let process = Process::serve(&launch.binary, args, &log_path(&launch.store))?;
         let mut admin = None;
         loop {
-            let wait = START_TIMEOUT.saturating_sub(started.elapsed());
-            match received.recv_timeout(wait) {
-                Ok(line) => {
-                    if let Some(rest) = line.strip_prefix("admin ") {
-                        admin = rest.trim().parse().ok();
-                    } else if let Some(rest) = line.strip_prefix("listening ") {
-                        let addr = rest.trim().parse().map_err(|e| format!("{rest}: {e}"))?;
-                        let Some(admin) = admin else {
-                            let _ = child.kill();
-                            return Err("zoe serve gave no admin address".into());
-                        };
-                        return Ok(Server {
-                            child,
-                            addr,
-                            admin,
-                            started,
-                            listening: started.elapsed(),
-                        });
-                    }
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let tail = std::fs::read_to_string(&log).unwrap_or_default();
-                    let tail: Vec<&str> = tail.lines().rev().take(20).collect();
-                    return Err(format!(
-                        "zoe serve did not listen:\n{}",
-                        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-                    ));
-                }
+            let line = process.next_line()?;
+            if let Some(rest) = line.strip_prefix("admin ") {
+                admin = rest.trim().parse().ok();
+            } else if let Some(rest) = line.strip_prefix("listening ") {
+                return Ok(Server {
+                    addr: rest.trim().parse().map_err(|e| format!("{rest}: {e}"))?,
+                    admin: admin.ok_or("zoe serve gave no admin address")?,
+                    started: process.started,
+                    listening: process.started.elapsed(),
+                    process,
+                });
             }
         }
     }
 
     /// The pid of the server process.
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.process.pid()
     }
 
     /// The memory of the server process now.
     pub fn memory(&self) -> Memory {
-        Memory::of(self.child.id())
+        Memory::of(self.pid())
     }
 
-    /// Stop the server: SIGTERM, then SIGKILL after a wait.
-    pub fn stop(mut self) {
-        let term = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status();
-        if term.is_ok_and(|s| s.success()) {
-            let deadline = Instant::now() + STOP_TIMEOUT;
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Stop the server.
+    pub fn stop(self) {
+        self.process.stop();
     }
 }
 

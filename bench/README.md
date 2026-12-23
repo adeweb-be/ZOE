@@ -31,6 +31,8 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench vectors prepare` | the fixtures of the retrieval benchmark: downloads the model of the runs and the stand-in set into `target/bench/vectors`, loads the set as the documents of a synthetic site with `ZoeTextIndex` and the policy of the vectors, gives a copy of the B5 fixture `small` the same profiles, and embeds both (see [The retrieval benchmark of the vectors](#the-retrieval-benchmark-of-the-vectors)) |
 | `just bench vectors` | prepares the fixtures that are missing, then runs `agree` (G2 of ADR 0073), `lag` (G4) and `asof` (G5) through `zoe serve`; `just bench vectors SCENARIO` runs one of them |
 | `just bench pack` | `zoe-bench pack`: the p50 and the p99 of the reads and of the commits during a full pack and during a pack in steps, on a store of its own (F26); writes `target/bench/zoe-bench/pack-<started>.json` (see [The pack benchmark](#the-pack-benchmark)) |
+| `just bench pair` | `zoe-bench pair`: the latency and the rate of the commits on a server alone, on a leader whose standby is away and on a leader with its standby (B4); writes `target/bench/zoe-bench/pair-<started>.json` (see [What a standby costs](#what-a-standby-costs)) |
+| `just bench catch-up` | `zoe-bench catch-up`: the time until a standby that was away is in sync again; writes `target/bench/zoe-bench/catch-up-<started>.json` |
 | `just bench load` | `zoe-bench load`: clients against `zoe serve` on a new store; gives the throughput, the latency of `loadBefore` and the contention, and writes `target/bench/zoe-bench/load-<started>.json` |
 | `just bench saturate` | `zoe-bench saturate`: adds clients step by step until the p99 of `loadBefore` passes a ceiling, on `zoe serve` with a new store; writes `target/bench/zoe-bench/saturate-<started>.json` |
 | `just bench replay RUN` | the log replay (B6): the transactions of a B5 run that kept its store, at 1x, 4x and 16x against ZEO and against `zoe serve`, with the conflicts of each stack; writes `target/bench/replay/<started>.json` (see [The log replay](#the-log-replay)) |
@@ -41,7 +43,7 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 
 Every harness of `bench/` (the baseline, the Plone end-to-end benchmark, the log replay, the retrieval benchmark of the vectors, the showcase and `publish`) starts and stops its servers, and records where its numbers come from, through `bench/common`, the package `benchcommon`. It uses the standard library only, so the log replay, which runs in the interpreter of a Plone instance, takes it from `PYTHONPATH`; the other harnesses take it as an editable path source. It holds a free port; the start of a ZEO server, and the start of `zoe serve`, which waits for its line `listening <address>`; the stop of a server: SIGTERM, then a wait, then SIGKILL; the `zoe` binary; the environment of a server, without the `ZOE_*` variables of the caller; the atomic write of a result; the bench lock; and the provenance of a result: the machine, its CPU model, the commit and whether the tree differs from it. `just check` checks that the harnesses that build zoedb pin the forks of `persistent`, `zodbpickle` and `BTrees` that `python/` pins.
 
-**The bench lock.** One benchmark runs at a time. Each benchmark of `just bench` holds an exclusive `flock(2)` on `ZOE_BENCH_LOCK` (`target/bench/bench.lock` by default) from before its build to its end: `run`, `native`, `client`, `load`, `saturate`, `pack`, `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`, `catalog replay` (also `--text`), `catalog plans`, `catalog` and its scenarios, `replay RUN`, `replay conflicts`, and `vectors` with its commands. When another holds it, the recipe says `wait for the bench lock` and waits. The showcase holds it for each of its runs. A child command of a holder, such as the native gate of a run of the showcase, takes the lock through the open file of its parent, which `ZOE_BENCH_LOCK_FD` names, so it does not wait for its parent. The tests, the reports, `gate`, `index`, `publish` and `--plan` take no lock.
+**The bench lock.** One benchmark runs at a time. Each benchmark of `just bench` holds an exclusive `flock(2)` on `ZOE_BENCH_LOCK` (`target/bench/bench.lock` by default) from before its build to its end: `run`, `native`, `client`, `load`, `saturate`, `pack`, `pair`, `catch-up`, `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`, `catalog replay` (also `--text`), `catalog plans`, `catalog` and its scenarios, `replay RUN`, `replay conflicts`, and `vectors` with its commands. When another holds it, the recipe says `wait for the bench lock` and waits. The showcase holds it for each of its runs. A child command of a holder, such as the native gate of a run of the showcase, takes the lock through the open file of its parent, which `ZOE_BENCH_LOCK_FD` names, so it does not wait for its parent. The tests, the reports, `gate`, `index`, `publish` and `--plan` take no lock.
 
 The bench project takes `python/zoedb` as an editable path source, as the uv workspace of the Python tests does. So the harness runs the Python code of the tree. uv builds the extension with maturin in the release profile, and the cache keys in `python/zoedb/pyproject.toml` tell uv to build it again when the Rust code changes.
 
@@ -284,6 +286,58 @@ just bench pack --pack-step 1000 --pack-pause 0    # other steps
 **The modes.** The run copies the store once for each mode. `full` is the pack of `zoe pack`: batches of 1,000 rows and no pause. `steps` is the pack of `zoe serve`, of ZEO and of `zoe.Storage`: steps of `--pack-step` rows (100) with a pause of `--pack-pause` milliseconds (2) after each. In each copy, `--readers` threads (4) load random live objects, and `--writers` threads (2) commit new revisions of their own live objects, one record a transaction: first for `--baseline-seconds` (5) without a pack, then while the pack runs. A read is one `loadBefore` of the current record. A commit is the time from its begin to the return of its finish, so it holds the wait for a batch or a step of the pack.
 
 **The result.** One JSON document on stdout and in `target/bench/zoe-bench/pack-<started>.json`: the machine, the commit, the settings, and for each mode the time of the pack, the rows that it removed, and for the baseline and for the time of the pack the count, the p50, the p99, the p99.9 and the most of the reads and of the commits. The p99 of the reads and of the commits during the pack in the mode `steps` against the baseline is the number of F26. A full pack slows few commits, each by a whole batch, so its waits show in the p99.9 and the most rather than in the p99. A copy goes at the end of its mode, and the run removes its directory at its end.
+
+## What a standby costs
+
+B4 of the test plan: a commit of a leader waits until its standby holds it too (ADR 0075, section 3). `zoe-bench pair` (`crates/zoe-bench/src/pair/`) gives the price of this wait, and `zoe-bench catch-up` the time that a standby needs to come back. Both start their servers themselves, on ports of 127.0.0.1, and use the native client of the crate `zoe-client`.
+
+```sh
+just bench pair                                     # 1, 4, 16 and 50 clients, then 4 clients with blobs
+just bench pair --clients 16 --rounds 8             # one row, with more rounds
+just bench pair --standby-dir /mnt/second/standby   # the store of the standby on another disk
+just bench catch-up --rows 1000000                  # a leader with a large state
+```
+
+**The setups.** `single` is a server without `--peer`. `solo` is a leader whose standby is away: the run stops the standby, and measures only after the leader gave the reply of a commit alone. `pair` is a leader with its standby in sync. Apart from the options of a pair, the servers run with their defaults. The servers of all setups run from the start to the end, and only one setup gets the load at a time.
+
+**The load.** Each client has a connection and objects of its own, so no commit meets a conflict. A transaction writes `--txn-size` records (1) with a value of `--record-size` bytes (1,000). The time of a commit runs from its begin to the reply of its finish. The row `blob` runs `--blob-clients` clients (4) whose transactions hold one blob of `--blob-size` bytes (100,000); 0 leaves it out. With records of 64 KiB or more, `single` and `solo` can write a commit straight into the tables (ADR 0056, section 4), and a leader with a standby writes each commit into the log first. The ratio then holds this difference too.
+
+**The rounds.** A round measures each setup once, for `--seconds` (5) after `--warmup-seconds` (1) that do not count. The next round has the reverse order, so a drift of the machine hits each setup alike with an even number of `--rounds` (4). A measure starts when no server has a commit in its log that its tables do not hold, so no fold of one measure runs during the next. This wait takes about as long as the measure itself, so the default run takes about 11 minutes.
+
+**What counts.** A round counts only when each setup stayed what it is. In `pair`, the leader says that its standby is in sync before, after and every 250 ms during the measure, no commit takes as long as `--replication-timeout` (5), and the standby confirmed at least as many commits as the clients made. In `solo`, the leader is never in sync and gets no confirmation. A line on stderr and `problem` in the result name each round that does not count. A row without a round that counts fails the run. There is no threshold and no verdict.
+
+**The result.** For each row, `summary` holds the median over the rounds that count of the commits per second and of the p50, the p95 and the p99 of a commit, for each setup. `pair_to_single` is the price of a confirmed commit: the ratio inside each round, as the median, the lowest and the highest of the rounds. `solo_to_single` should be near 1. Where it is not, the machine is too noisy for the other ratio too. `rounds` holds each measure, with what the servers counted, its warm-up included:
+
+| Key | From | Tells |
+| --- | --- | --- |
+| `commits_per_sync`, `standby_commits_per_sync` | `zoe_fsync_batch_size` | how many commits share one sync, on the server of the clients and on the standby |
+| `finish_mean_seconds` | `zoe_finish_latency_seconds` | the finish on the server up to the end of its own sync, without the wait for the standby |
+| `confirm_mean_seconds` | `zoe_replication_confirm_seconds` | the network and the sync of the standby |
+| `backlog_wait_seconds` | `zoe_backlog_wait_seconds` | the time that the commits waited for the fold |
+
+**What the numbers can tell.** They compare the setups on one machine: the price of a second sync and of the way through a second server, and how the batches of many clients share it.
+
+**What they cannot tell.**
+
+- Both servers of a pair run on one machine. The network is the loopback, so the round trip between two hosts is missing: add it to each time of `pair`.
+- Without `--standby-dir`, both servers sync to one disk, and the syncs wait for each other. Two hosts have two disks, so `pair` looks worse here than there. `same_filesystem` says if both stores were on one filesystem. False does not prove two disks: two partitions of one disk are two filesystems.
+- The clients and both servers share the processors. With many clients, a part of the ratio is the processor and not the wait.
+- The p99 of a measure with a few hundred commits is one of its slowest commits. Give more `--seconds` before you quote it.
+- The time of a sync is the time of the disk under `target/`. Run `zoe-bench pair --zoe FILE --dir DIR` for another disk, such as a cloud disk.
+
+**The disk.** A run writes four stores, the standby of `pair` included, and each one keeps each revision and each blob of its commits. The row `blob` writes the most: about 100 KB for each commit and store. A run that succeeds removes what it wrote. A run that fails leaves the stores and the logs of the servers, `<store>.serve.log`. The next `just bench` removes them from `target/bench/work/zoe-bench`, and nothing removes them from `--standby-dir`.
+
+**The catch-up.** The leader of `zoe-bench catch-up` holds `--rows` rows (100,000) of a namespace. Each of the `--rounds` (3) has three cases. In each, the standby stops, the leader goes alone, and the standby starts again:
+
+| Case | The standby missed |
+| --- | --- |
+| `reconnect` | one transaction. The leader still sends its whole state after it, so the rows count |
+| `catch-up` | `--transactions` transactions (10,000) |
+| `copy` | everything: its store is gone |
+
+`live_seconds` is the time from the start of the process of the standby until the leader has it in sync, and `opened_seconds` the part until its store was open. The leader looks at its standby every 100 ms, so the times are not more exact than that.
+
+**Not built.** The time from a kill of the leader to the first commit on the new one.
 
 ## The catalog fixture
 
