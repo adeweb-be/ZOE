@@ -17,7 +17,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -179,6 +179,17 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The leader keeps only weak references to the stores, and upgrades one for one step. Else a stream keeps a store open at a stop.
 - A change of a message is a change of the wire: `VERSION` of `message.rs`, and a reader also reads the version before it. An unknown key of `hello` or `welcome` is not an error.
 - `zoe backup --server` ends the connection before it writes the dump, so a pack waits for the stream only.
+
+### The leader of a pair
+
+- The order of a confirmation is the store, then the hub (`Confirmations::confirmed`). The hub hands a published tid to readers that read the store up to it.
+- The row `solo` is durable before `go_alone`. After the way back, `wait_for_standby` sets the limit of the hub before `remove_solo`. A change of this order loses a commit that a client saw.
+- Give a commit that waits only to a reader that says `standby` (`Stream::confirmed_only`). A backup that holds a lost commit cannot go on after a failover.
+- No thread and no lock waits for a confirmation. The hub keeps the commits, and `Confirmations` the replies of the sequences.
+- Each new reply that shows a commit takes its tid from the hub, or reads the store without an exact serial. `tests/leader.rs` checks each call.
+- A message of the stream that ends a commit, a state or a block needs its `What`. Without it, its commit waits until the server goes alone.
+- The replication port of a leader stops after the tasks of the clients (`pair_tasks`). Else the last commits get no confirmation.
+- The ports for the clients open through `Gate`. A new port for clients needs it too.
 
 ### TLS and the read-only clients
 

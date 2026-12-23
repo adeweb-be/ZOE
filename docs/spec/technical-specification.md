@@ -234,7 +234,7 @@ Each table of a store is a *key space*, with its own keys and one kind of value.
 
 **The identity** (ADR 0075). Each store has an identity, 16 random bytes, and its blob directory holds the same one. The creation of a store makes it, and so does `zoe migrate` for a store of an older format. A fork, a restore, a conversion and the revert of a pack make a new one, because the store no longer has the history of the other. A copy of the files keeps it: [`zoe new-identity`](../reference/cli.md#zoe-new-identity) gives the copy its own.
 
-**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. No server uses them yet.
+**The rows of a pair of servers** (ADR 0075). `terms` holds each term with the last tid before it, `standby` the state of a standby, and `solo` the last tid that a standby confirmed. The core reads and writes them, and an open for writes of a store with the row `standby` fails with `Standby`, except with `Options::open_standby`. The leader of a pair writes the row `solo` before it acknowledges alone (see "A leader and its standby").
 
 ### KV namespaces (F31, ADR 0043)
 
@@ -766,6 +766,24 @@ Each program that reaches the admin port can read the feed (see "Health, metrics
 - **A pack** of the storage waits for the end of a copy, in the queue of the packs. It does not wait for a live stream.
 - **A reader that stops leaves nothing** on the server, on disk or in memory.
 - **Whoever reaches the port reads the stores.** It takes the TLS options of the ZEO port, and an encrypted store needs TLS there. A certificate of `--tls-read-only-client-ca` is enough, because the stream changes nothing.
+
+### A leader and its standby
+
+With `--peer`, a server whose stores are no standby leads a pair (ADR 0075, sections 3 and 4). It publishes a commit only after its standby confirmed it, or after the row `solo` is durable.
+
+- **The order of a commit.** The leader syncs the commit in its log. The stream gives it to the reader that says `standby`. The standby syncs it and sends `confirm`. The leader gives the confirmed tid to the store, then to the hub, which publishes each commit up to it: the replies, the invalidations, the feed, the mirrors and the consumers. No thread waits, and no lock is held. The hub keeps the commits that wait.
+- **The store knows the confirmed tid** (`Options::await_standby`, `Store::confirm`). The last tid, the reads without an exact serial, the fold, a pack and a backup stop at it. So the tables never hold a commit that the standby lacks, unless the row `solo` is there. While the store waits, each commit goes through the log, also a large one.
+- **The one exception**: a vote can return the serial of a commit that waits, because the vote checks each commit of the store. The reply of that vote comes before the confirmation, and its own commit waits after the other one.
+- **A sequence** gives a value after the standby holds the end of its block.
+- **In sync** means that the standby confirmed a whole state and each commit that this server published. A standby that copies or catches up is not in sync.
+- **Solo.** After `--replication-timeout` without a confirmation or without a standby in sync, the leader writes the row `solo` with the last published tid, with a sync, into each store. Then it publishes the commits that wait, and waits for none. When the standby caught up, the leader waits for the confirmations again first, and removes the row once the standby holds each commit that a client saw. So at each point of a crash, the row is there when a client saw a commit that the standby lacks.
+- **One state for the server.** A server leads all its storages or none, and one standby takes over all of them. So one storage without its standby puts each storage alone. The row stays a fact of each store.
+- **A full log.** The commits that wait stay in the write-ahead log. At the bound of the log, a commit waits for room without the sequencer, so the server can still write the row `solo`. The timeout then ends the wait of each commit.
+- **A pack** waits for the standby before it takes its place, because a standby that comes back needs a share of that place.
+- **The start.** The ports for the clients and `/readyz` open when the standby is in sync, or when the server is alone. A store with the row `solo` is alone at its open.
+- **A stop** closes the replication port after the clients, so the last commits get their confirmation inside `--shutdown-timeout`. A commit without one gets no reply and stays in the log.
+
+Not built: the promotion of a standby. [The guide](../guide/server.md#a-leader-and-its-standby) says what to do when a server acknowledges alone.
 
 ### Blob streaming
 

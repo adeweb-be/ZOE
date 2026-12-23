@@ -195,6 +195,35 @@ zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
 
 The mode does not survive a restart: a server that starts serves every storage. A SIGTERM during a drain stops the server as usual. [The zoe command](../reference/cli.md#zoe-admin) gives the options.
 
+## A leader and its standby
+
+With `--peer`, the server leads a pair (ADR 0075): a second server, its standby, reads its [replication port](../reference/protocol.md#the-replication-port) and keeps a copy of each store. No command makes the standby a leader yet, so keep your [backups](backup-restore.md).
+
+**A commit waits for the standby.** The server syncs a commit, and the standby syncs it too and confirms it. Only then does the client get its reply, and only then do the other clients, the feed, the consumers of the outbox and a backup see the commit. A value of a sequence waits in the same way. So each commit costs one more trip over the network and one more sync. `zoe_replication_confirm_seconds` gives this time.
+
+**Without its standby, the server goes on alone.** When a commit waits longer than `--replication-timeout`, 5 seconds by default, or no standby is there for that time, the server:
+
+1. writes into each store that it acknowledges alone, with a sync: the row `solo`;
+2. gives the waiting commits their replies, and does not wait for the later ones.
+
+It does this for all its storages at once, also when only one of them lost its standby. The log has an ERROR line, and `zoe_replication_in_sync` is 0. From then on, a loss of the server loses the commits that the standby does not hold. A connection of the standby that comes back within the time changes nothing.
+
+**When the standby is back**, it copies what it misses. The server waits for its confirmations again before it removes the row. An INFO line says so, and the metric is 1.
+
+**The start.** The server opens its ports for the clients when the standby holds the whole store, or after `--replication-timeout`. Until then, `/readyz` gives 503. A server that acknowledged alone before its stop does so at once at its next start.
+
+**A stop and a drain** wait for the last confirmations, a stop inside `--shutdown-timeout` and a drain inside `--timeout`. A commit that nobody confirmed by then gets no reply. It stays in the store, and waits for the standby again at the next start.
+
+What to do when the server acknowledges alone:
+
+1. Read the ERROR line. It gives the storage and the reason: no standby is connected, the standby does not confirm, or it still copies.
+2. Start the standby again, or repair its disk or its network. A standby whose disk is slower than the commits also ends here.
+3. Wait for `zoe_replication_in_sync` 1 in each storage before you stop the leader for longer than a restart.
+
+A larger `--replication-timeout` holds the site longer when the standby stops. A smaller one makes the server go alone at a short break of the network.
+
+Give the replication port TLS and a client CA. Whoever connects as the standby can read the stores, and can confirm a commit that no other server holds.
+
 ## Stop
 
 SIGTERM and SIGINT stop the server. At a stop, the server:

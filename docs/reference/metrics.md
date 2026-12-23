@@ -66,6 +66,8 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_replication_streams` | gauge | `storage` | The open streams of the replication port (`--replication-listen`) for the storage: the backups that read it. |
+| `zoe_replication_in_sync` | gauge | `storage` | 1 while the standby holds each commit that a client saw, and each commit waits for its confirmation. 0 while the standby is away, copies or catches up, and while the server acknowledges alone (see [A leader and its standby](../guide/server.md#a-leader-and-its-standby)). Only the leader of a pair (`--peer`) gives a sample. |
+| `zoe_replication_confirm_seconds` | histogram | `storage` | The time from the write of a commit to the standby up to its confirmation: the network and the sync of the standby. A commit gets its reply after it. It counts nothing without a standby. |
 | `zoe_maintenance` | gauge | `storage` | 1 while the storage drains or is drained (`zoe admin drain`), 0 while it serves. |
 | `zoe_mcp_sessions` | gauge | none | The sessions of the MCP listener (`--mcp-listen`) that run, for all the storages together. A session can read each storage, so the metric has no label `storage`. |
 | `zoe_mcp_calls_total` | counter | `storage`, `tool` | The calls of each tool of the MCP listener on the storage, the content tools included (see [MCP tools](mcp.md#inside-zoe-serve)). The metric has no sample before the first call. |

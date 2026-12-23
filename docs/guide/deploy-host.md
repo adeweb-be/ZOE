@@ -79,7 +79,7 @@ The memory of the server does not grow with the size of its stores, except by ab
 | stream of the replication port | the parts that it reads and sends | about 3 MiB, or about three times the largest transaction or KV value when that is larger. A storage has at most 4 streams |
 | storage of the MCP listener | the [answer cache](../reference/mcp.md#the-answer-cache), with `mcp-principal` | `mcp-answers-memory`, 64 MiB by default |
 
-The threads add their stacks, at most 2 MiB each: one runtime thread for each core, and at most 512 blocking threads, plus the threads of `blocking-threads`, plus one more for each core, plus two more for each storage: one for its pack and one for its writes outside a transaction. With `replication-listen`, add four more for each storage.
+The threads add their stacks, at most 2 MiB each: one runtime thread for each core, and at most 512 blocking threads, plus the threads of `blocking-threads`, plus one more for each core, plus two more for each storage: one for its pack and one for its writes outside a transaction. With `replication-listen`, add four more for each storage, and with `peer` one more.
 
 A store without a registered catalog has no mirror, no text index and no vector index. So a server with one catalog mirror at the default needs a limit 2 GiB higher than a server without one.
 

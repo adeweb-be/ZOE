@@ -45,6 +45,8 @@ Use `/healthz` for a liveness probe and `/readyz` for a readiness probe. An open
 | `zoe_writes_on_get_total` | the records that GET and HEAD requests wrote, by class. `zoe.plone` marks these requests. |
 | `zoe_clients_connected` | the connected clients |
 | `zoe_invalidation_queue_depth` | a client that reads its invalidations too slowly. Past `--client-queue-size`, the server closes its connection. |
+| `zoe_replication_in_sync` | a 0 on the leader of a pair: the server acknowledges alone, or its standby is not whole (see [A leader and its standby](server.md#a-leader-and-its-standby)). Give this an alert. |
+| `zoe_replication_confirm_seconds` | the part of a commit that waits for the standby: its network and its disk |
 
 [Admin port, metrics and logs](../reference/metrics.md) lists every metric and the buckets of the histograms.
 
@@ -68,6 +70,8 @@ Lines to look for:
 | `accept failed` | the server cannot take a new connection, most often because it reached its limit of open files (see [Troubleshooting](troubleshooting.md#accept-failed-too-many-open-files)) |
 | `too many connections that did not register: closing the oldest` | many peers connect to the ZEO port and send no `register`: a port scan, a health check on the wrong port, or an attack |
 | `the shutdown timeout ends: closing the connections that remain` | a stop reached `--shutdown-timeout` |
+| `the server acknowledges the commits alone` | the leader of a pair waited `--replication-timeout` for its standby. The line gives the storage and the reason (see [A leader and its standby](server.md#a-leader-and-its-standby)) |
+| `the standby is in sync: each commit waits for its confirmation` | the standby of a leader holds each commit again |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.
 

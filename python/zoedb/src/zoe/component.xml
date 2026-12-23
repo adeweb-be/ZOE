@@ -1143,6 +1143,13 @@
         the home directory. It needs peer.
       </description>
     </key>
+    <key name="replication-timeout" datatype="string">
+      <description>
+        The longest time that a leader waits for its standby, in whole
+        seconds, 1 or more, such as 5s. The default is 5. Past it, the
+        server acknowledges the commits alone.
+      </description>
+    </key>
     <key name="feed-connections" datatype="string">
       <description>
         The most streams of the feed that the admin port serves at once,
