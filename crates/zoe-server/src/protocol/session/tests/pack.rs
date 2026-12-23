@@ -233,9 +233,10 @@ fn the_stop_of_the_server_stops_a_pack_between_two_steps() {
     let mut s = Client::stopping(Arc::clone(&storage), sending, stopping);
     let register = vec![Value::from("1"), Value::Boolean(false)];
     done(call(&mut s, "register", register));
-    // The root refers to nothing. The 1,500 other objects make 15 steps
-    // of the pack, of 100 records by default.
-    let oids: Vec<(u64, u64)> = (0..=1_500).map(|oid| (oid, 0)).collect();
+    // The root refers to nothing. The 500 other objects make 5 steps of the
+    // pack, of 100 records by default. They are too few for a look at the
+    // stop before the end of the first step.
+    let oids: Vec<(u64, u64)> = (0..=500).map(|oid| (oid, 0)).collect();
     let tid = commit_with(&mut s, 1, Value::Map(vec![]), &oids, MAPPING);
 
     // The stop comes before the pack. The pack still runs its first
@@ -256,8 +257,8 @@ fn the_stop_of_the_server_stops_a_pack_between_two_steps() {
     let (mut s, _frames) = connected(&storage);
     assert_eq!(done(call(&mut s, "pack", pack)), Value::Nil);
     assert_eq!(
-        failed(load(&mut s, 1_500)),
-        Fault::from(ZoeError::NotFound { oid: Oid(1_500) })
+        failed(load(&mut s, 500)),
+        Fault::from(ZoeError::NotFound { oid: Oid(500) })
     );
     assert_eq!(done(load(&mut s, 0)), Value::Binary(MAPPING.to_vec()));
 }
@@ -286,9 +287,10 @@ fn the_round_after_a_pack_that_resumes_at_the_same_tid_gives_the_new_rows() {
     let mut s = Client::stopping(Arc::clone(&storage), sending, stopping);
     let register = vec![Value::from("1"), Value::Boolean(false)];
     done(call(&mut s, "register", register));
-    // The root refers to nothing. The 1,500 other objects make 15 steps
-    // of the pack, of 100 records by default.
-    let oids: Vec<(u64, u64)> = (0..=1_500).map(|oid| (oid, 0)).collect();
+    // The root refers to nothing. The 500 other objects make 5 steps of the
+    // pack, of 100 records by default. They are too few for a look at the
+    // stop before the end of the first step.
+    let oids: Vec<(u64, u64)> = (0..=500).map(|oid| (oid, 0)).collect();
     let tid = Tid(commit_with(&mut s, 1, Value::Map(vec![]), &oids, MAPPING));
 
     // The stop ends the pack after its first step, which opens the window
@@ -307,13 +309,13 @@ fn the_round_after_a_pack_that_resumes_at_the_same_tid_gives_the_new_rows() {
     assert_eq!(metrics.pack_window_bytes(), first);
 
     // The pack at the same time packs at the same tid. It moves the other
-    // 1,400 records into the same window, and the watermark stays.
+    // 400 records into the same window, and the watermark stays.
     let (mut s, _frames) = connected(&storage);
     assert_eq!(done(call(&mut s, "pack", pack)), Value::Nil);
     assert_eq!(store.pack_watermark().unwrap(), tid);
     let windows = store.pack_windows().unwrap();
     assert_eq!(windows.len(), 1, "{windows:?}");
-    assert_eq!((windows[0].pack, windows[0].rows), (tid, 1_500));
+    assert_eq!((windows[0].pack, windows[0].rows), (tid, 500));
     assert!(windows[0].bytes > first, "{windows:?}");
 
     // The next round gives the bytes of every row of the window.
