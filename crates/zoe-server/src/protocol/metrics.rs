@@ -894,7 +894,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     histogram(
         &mut out,
         "zoe_finish_latency_seconds",
-        "The time of each tpc_finish call that ended a transaction, until the commit is durable and published, in seconds.",
+        "The time of each tpc_finish call that ended a transaction, until the commit is durable on this server, in seconds.",
         &|m| &m.finish_latency,
     );
     histogram(

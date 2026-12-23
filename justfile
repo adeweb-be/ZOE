@@ -875,6 +875,12 @@ plone scenario="zoe" command="start" *args:
 # in target/bench/work/zoe-bench: the reads and the commits during a full
 # pack and during a pack in steps, on a store of its own (F26). It starts
 # no server, and writes target/bench/zoe-bench/pack-<started>.json.
+# `just bench pair` and `just bench catch-up` build `zoe` and `zoe-bench`
+# in release and run `zoe-bench pair` or `zoe-bench catch-up` in
+# target/bench/work/zoe-bench: what a standby costs (B4). They start their
+# servers themselves, and write
+# target/bench/zoe-bench/<command>-<started>.json. `--standby-dir DIR` puts
+# the store of the standby on another disk.
 # `just bench plone COMMAND` runs the Plone end-to-end benchmark of
 # bench/plone: Locust against a synthetic Plone site on ZEO and on zoe
 # serve (`prepare`, `run`, `campaign`, `report`, `serve`, `fixtures`), and
@@ -960,12 +966,12 @@ plone scenario="zoe" command="start" *args:
 # Each benchmark holds the bench lock, an exclusive flock(2) on
 # ZOE_BENCH_LOCK (target/bench/bench.lock by default), from before its
 # build to its end, so one benchmark runs at a time: `run`, `native`,
-# `client`, `load`, `saturate`, `pack`, `plone prepare`, `plone run`,
-# `plone campaign`, `catalog prepare`, `catalog plans`, `catalog` with its
-# scenarios, `replay RUN`, and `vectors` with its commands. The showcase
-# takes it for each of its runs. A child command of a holder takes it
-# through the open file that ZOE_BENCH_LOCK_FD names, so it does not wait
-# for its parent. The tests,
+# `client`, `load`, `saturate`, `pack`, `pair`, `catch-up`, `plone prepare`,
+# `plone run`, `plone campaign`, `catalog prepare`, `catalog plans`,
+# `catalog` with its scenarios, `replay RUN`, and `vectors` with its
+# commands. The showcase takes it for each of its runs. A child command of
+# a holder takes it through the open file that ZOE_BENCH_LOCK_FD names, so
+# it does not wait for its parent. The tests,
 # the reports, `index` and `publish` take no lock.
 [positional-arguments]
 bench *args="run":
@@ -995,7 +1001,7 @@ bench *args="run":
             # environment of bench/plone.
             family=plone
             ;;
-        load | saturate | pack) family=zoe-bench ;;
+        load | saturate | pack | pair | catch-up) family=zoe-bench ;;
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
@@ -1149,7 +1155,8 @@ _bench-replay *args:
         --workdir "$work" --out "$out" "$@"
 
 # `zoe-bench load` and `zoe-bench saturate` against `zoe serve` on a new
-# store, and `zoe-bench pack` on its own stores.
+# store, `zoe-bench pack` on its own stores, and `zoe-bench pair` and
+# `zoe-bench catch-up` on servers that they start.
 [positional-arguments]
 _bench-zoe-bench command *args:
     #!/usr/bin/env bash
