@@ -140,6 +140,37 @@ A client that asks to write gets `ReadOnlyError` from a store that serves reads 
 
 `read-only true` connects read-only from the start. Both keys work in `<zeoclient>` and in `<zoeclient>`.
 
+## A server host that dies
+
+A server process that ends closes its connections, so each client knows at once. A host that loses its power closes nothing, and the client must find out.
+
+- `<zoeclient>` with the native client ends the connection within 5 seconds, and connects to another address of its `server` keys. Nothing to set.
+- `<zeoclient>`, and `<zoeclient>` with `native false`, wait for the limits of the operating system: about 15 minutes on Linux. Until then, a call in progress waits, and `wait-timeout` does not end it.
+
+`zoe serve` finds the death of the host of a client within 5 seconds, for each kind of client, and releases its locks.
+
+### The settings for the stock client
+
+On a Linux host that runs the stock client, lower `net.ipv4.tcp_retries2`: the number of times that the system sends bytes again before it ends the connection.
+
+```sh
+echo 'net.ipv4.tcp_retries2 = 5' > /etc/sysctl.d/90-zeo-client.conf
+sysctl -p /etc/sysctl.d/90-zeo-client.conf
+```
+
+| Value | A connection with sent bytes ends after at least |
+| --- | --- |
+| 15, the default | 925 seconds |
+| 8 | 102 seconds |
+| 5 | 13 seconds |
+| 4 | 6 seconds |
+
+- The time starts at the first bytes that nothing acknowledges: a call, or the heartbeat that the client sends every 60 seconds. So an idle client can find the loss up to 60 seconds later.
+- The `net.ipv4.tcp_keepalive_*` settings change nothing here. They act only on a connection whose program turns keepalive on, and the stock client does not.
+- On macOS, the client can use keepalive without a change of its code: `net.inet.tcp.always_keepalive=1`, with `net.inet.tcp.keepidle` and `net.inet.tcp.keepintvl` in milliseconds, and `net.inet.tcp.keepcnt`.
+
+**These settings are for the whole host, not for the client only.** With `tcp_retries2 = 5`, each TCP connection of each program ends after about 13 seconds without an answer: a session of SSH, a connection to a database, a mount over the network. With the default, they survive a network that is down for some minutes. A program that does not connect again by itself then fails. RFC 1122 recommends at least 100 seconds, a value of 8. A peer that answers keeps its connections, however slow it is. A container with a network of its own has its own value: set it there, and the host keeps its default.
+
 ## Pack from a client
 
 A client packs the store through the server, while the other clients work. The `Pack` button of the Zope management interface does it, and so does the `zeopack` script of ZEO. See [Pack](pack.md).

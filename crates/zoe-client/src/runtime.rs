@@ -13,6 +13,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+
+use crate::liveness;
 
 /// A future that a runtime gives or runs.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -47,16 +50,32 @@ pub trait Runtime: Send + Sync + 'static {
 
 /// The runtime of production: TCP, unix domain sockets, and the tasks and
 /// timers of the current tokio runtime.
+///
+/// A TCP connection ends within `liveness::BOUND` after its peer is gone,
+/// and a connect to an address that does not answer fails after that time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tokio;
+
+/// Connect to `addr`, and set the options of the socket.
+async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    // The system sends the first packet again for about two minutes when
+    // nothing answers.
+    let connected = tokio::time::timeout(liveness::BOUND, TcpStream::connect(addr)).await;
+    let stream = connected.map_err(|_| {
+        let text = format!("no answer from {addr} within {:?}", liveness::BOUND);
+        io::Error::new(io::ErrorKind::TimedOut, text)
+    })??;
+    // A call is a small frame. Send it at once.
+    stream.set_nodelay(true)?;
+    liveness::keep_alive(&stream)?;
+    Ok(stream)
+}
 
 impl Runtime for Tokio {
     fn connect(&self, addr: SocketAddr) -> BoxFuture<io::Result<Box<dyn Stream>>> {
         Box::pin(async move {
-            let stream = tokio::net::TcpStream::connect(addr).await?;
-            // A call is a small frame. Send it at once.
-            stream.set_nodelay(true)?;
-            Ok(Box::new(stream) as Box<dyn Stream>)
+            let (reader, writer) = liveness::split(connect(addr).await?);
+            Ok(Box::new(tokio::io::join(reader, writer)) as Box<dyn Stream>)
         })
     }
 
@@ -73,5 +92,32 @@ impl Runtime for Tokio {
 
     fn sleep(&self, duration: Duration) -> BoxFuture<()> {
         Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use socket2::SockRef;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_has_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect(listener.local_addr().unwrap()).await.unwrap();
+        liveness::tests::assert_keep_alive(&stream);
+        assert!(SockRef::from(&stream).tcp_nodelay().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connect_to_an_address_that_never_answers_ends() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        liveness::tests::stop_packets(&listener);
+        let connecting = connect(listener.local_addr().unwrap());
+        let connected = tokio::time::timeout(liveness::tests::LIMIT, connecting).await;
+        let error = connected.expect("the connect goes on").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 }
