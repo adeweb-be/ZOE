@@ -69,6 +69,68 @@ async fn a_server_does_not_write_a_missing_lease_below_the_term_of_its_peer() {
 }
 
 #[tokio::test]
+async fn an_empty_server_leads_only_when_its_peer_is_empty_too() {
+    let mut world = World::new("missing-blank");
+    let mut b = world.start("zoe-1", StandbyRow::Absent, 0);
+    b.blank(true);
+    world.run(20.0, &mut [&mut b]).await;
+    assert_eq!((world.api.lease(), world.api.writes()), (None, 0));
+    b.blank(false);
+    world.run(0.25, &mut [&mut b]).await;
+    assert_eq!(b.orders, leads_alone(1));
+
+    // The Lease names it as the leader, and its volume is new.
+    let mut b = world.start("zoe-1", StandbyRow::Absent, 0);
+    b.blank(true);
+    let writes = world.api.writes();
+    world.run(20.0, &mut [&mut b]).await;
+    assert!(b.orders.is_empty());
+    assert_eq!(world.api.writes(), writes);
+}
+
+#[tokio::test]
+async fn a_server_asks_its_peer_before_each_take_of_the_lease() {
+    let world = World::new("asks");
+    let mut a = world.start("zoe-0", StandbyRow::Absent, 0);
+    // The rules read the Lease, then want to write it.
+    let first = a.rules.decide(world.now, &a.facts);
+    assert_eq!((first.order, &first.request), (None, &Some(Request::Read)));
+    let answer = a.send(Request::Read).await;
+    a.rules.answered(world.now, answer);
+    let takes = a.rules.decide(world.now, &a.facts);
+    assert_eq!((takes.order, takes.request), (Some(Order::Take), None));
+    assert_eq!(world.api.writes(), 0);
+    a.obey(Order::Take);
+    let write = a.rules.decide(world.now, &a.facts);
+    assert_eq!(write.order, None);
+    assert!(matches!(write.request, Some(Request::Create(_))));
+}
+
+#[tokio::test]
+async fn a_leader_that_cannot_open_its_stores_lets_its_standby_take_the_lease() {
+    let mut world = World::new("rests");
+    let (_a, mut b) = world.pair().await;
+    let mut a = world.start("zoe-0", StandbyRow::Absent, 1);
+    let renewal = a.next_write(world.now).await;
+    let renewed = a.send(renewal).await;
+    assert!(renewed.is_ok());
+    a.rules.answered(world.now, renewed);
+    // Its stores do not open.
+    a.rules.rests(world.now);
+    a.facts.role = Role::NotLeading {
+        row: StandbyRow::Absent,
+        hears_leader: false,
+        blank: false,
+        takes: false,
+    };
+    b.hears(false);
+    world.run(9.0, &mut [&mut a, &mut b]).await;
+    assert!(a.orders.is_empty(), "{:?}", a.orders);
+    assert_eq!(b.orders, leads_alone(2));
+    assert_eq!(a.follows.as_deref(), Some("zoe-1"));
+}
+
+#[tokio::test]
 async fn a_standby_in_sync_takes_an_expired_lease() {
     let mut world = World::new("take");
     let (_a, mut b) = world.pair().await;
@@ -300,6 +362,45 @@ async fn a_paused_leader_that_wakes_after_a_promotion_steps_down() {
     assert_eq!(a.orders, [Order::StepDown { keep_solo: false }]);
     assert_eq!(a.follows.as_deref(), Some("zoe-1"));
     assert_eq!(world.record(), ("zoe-1", 2, ""));
+}
+
+#[tokio::test]
+async fn a_leader_with_a_wrong_clock_that_wakes_after_a_promotion_steps_down() {
+    for (name, ahead) in [("woken-ahead", true), ("woken-behind", false)] {
+        let mut world = World::new(name);
+        let (mut a, mut b) = world.pair().await;
+        b.hears(false);
+        world.run(10.0, &mut [&mut b]).await;
+        assert_eq!(b.orders, leads_alone(2));
+        let day = Duration::from_secs(86_400);
+        {
+            let mut wall = a.wall.0.lock().unwrap();
+            *wall = if ahead { *wall + day } else { *wall - day };
+        }
+        // It still believes that its standby confirms.
+        world.run(3.0, &mut [&mut a, &mut b]).await;
+        assert_eq!(a.orders, [Order::StepDown { keep_solo: false }]);
+        assert_eq!(world.record(), ("zoe-1", 2, ""));
+    }
+}
+
+#[tokio::test]
+async fn a_leader_on_its_way_back_waits_for_a_standby_that_is_near() {
+    let mut world = World::new("near");
+    let mut a = world.start("zoe-0", StandbyRow::Absent, 0);
+    world.run(1.0, &mut [&mut a]).await;
+    a.confirmed_by(Some("zoe-1"));
+    a.next_write(world.now).await;
+    assert_eq!(a.take_orders()[1..], [Order::WaitForStandby]);
+    // The last commits of the time alone have no confirmation yet.
+    a.rules
+        .answered(world.now, Err(Failure::NotDone("no connection".to_owned())));
+    a.confirmed_by(None);
+    a.near(true);
+    world.run(4.0, &mut [&mut a]).await;
+    assert!(a.orders.is_empty(), "{:?}", a.orders);
+    world.run(1.5, &mut [&mut a]).await;
+    assert_eq!(a.take_orders(), [Order::GoAlone]);
 }
 
 #[tokio::test]

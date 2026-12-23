@@ -4,14 +4,19 @@
 //!
 //! - `rules` decides. It does no I/O: it takes what the server knows, and
 //!   gives an order to the server and a request for the Lease.
+//! - `driver` runs the rules for the role of the server
+//!   (`replication::role`): it sends the requests and gives the orders.
 //! - [`LeaseStore`] sends a request. A simulator gives its own store.
 //! - `kubernetes` is the store of production, over the API of Kubernetes.
 //!
 //! One Lease serves all the storages of a server, because a server leads
 //! all of them or none.
 
-pub(crate) mod kubernetes;
-pub(crate) mod rules;
+mod driver;
+mod kubernetes;
+mod rules;
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +26,9 @@ use std::time::Duration;
 use serde_json::Value as Json;
 
 use crate::runtime::BoxFuture;
+
+pub(crate) use driver::{Election, Elects, Named};
+pub(crate) use rules::{Facts, LEASE_DURATION, Order, Role, Solo, StandbyRow};
 
 /// What the leader writes in the Lease.
 #[derive(Clone, Debug, PartialEq, Eq)]

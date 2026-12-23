@@ -343,6 +343,7 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 | `error` | When |
 | --- | --- |
 | `no_peer` | the server has no `--peer`, so it leads always |
+| `election` | the server has `--election`: the Lease decides, and no person |
 | `leads` | the server leads already |
 | `not_whole` | the copy or the catch-up of a store did not end |
 | `not_in_sync` | the leader answers, and a storage does not follow it: the message says why |

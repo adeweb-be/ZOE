@@ -129,7 +129,7 @@ pub(crate) trait Stores: Send + Sync + 'static {
     fn shows(&self, n: usize, shown: Shown);
 }
 
-/// What a server does with a store while it does not lead.
+/// What a server does with a store while it serves no client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Shown {
     /// The store follows the peer.
@@ -138,6 +138,9 @@ pub(crate) enum Shown {
     Waiting(String),
     /// The store cannot follow the peer without a person, for this reason.
     Stopped(String),
+    /// The server leads with the open store, and serves no client, for this
+    /// reason.
+    Closed(String),
 }
 
 /// How far the stream of a standby is.

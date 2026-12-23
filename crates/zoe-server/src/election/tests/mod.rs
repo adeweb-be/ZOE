@@ -101,8 +101,11 @@ impl World {
                 role: Role::NotLeading {
                     row,
                     hears_leader: false,
+                    blank: false,
+                    takes: false,
                 },
             },
+            lost: None,
             solo_row: Solo::No,
             follows: None,
             orders: Vec::new(),
@@ -181,6 +184,8 @@ struct Server {
     network: Arc<Network>,
     wall: Arc<Wall>,
     facts: Facts,
+    /// The time since when no standby confirms.
+    lost: Option<Duration>,
     /// `Row` when the stores hold the row `solo` at the start.
     solo_row: Solo,
     /// The leader of the last order `Follow`.
@@ -193,6 +198,7 @@ impl Server {
     /// Do what the rules say at the time `now`, until they say nothing new.
     async fn step(&mut self, now: Duration) {
         for _ in 0..20 {
+            self.waits(now);
             let decision = self.rules.decide(now, &self.facts);
             let changed = decision.order.is_some_and(|order| self.obey(order));
             if let Some(request) = decision.request {
@@ -210,6 +216,7 @@ impl Server {
     /// it.
     async fn next_write(&mut self, now: Duration) -> Request {
         for _ in 0..20 {
+            self.waits(now);
             let decision = self.rules.decide(now, &self.facts);
             decision.order.map(|order| self.obey(order));
             match decision.request {
@@ -224,6 +231,25 @@ impl Server {
         panic!("no write comes: {:?}", self.orders);
     }
 
+    /// Set how long this leader waits for its standby at the time `now`. A
+    /// leader that is alone waits for nothing.
+    fn waits(&mut self, now: Duration) {
+        if let Role::Leading {
+            standby,
+            waited,
+            solo,
+            ..
+        } = &mut self.facts.role
+        {
+            if standby.is_some() || *solo == Solo::Alone {
+                self.lost = None;
+                *waited = Duration::ZERO;
+            } else {
+                *waited = now - *self.lost.get_or_insert(now);
+            }
+        }
+    }
+
     async fn send(&self, request: Request) -> Answer {
         self.network.answer(self.store.send(request)).await
     }
@@ -231,6 +257,11 @@ impl Server {
     /// Do `order`. Return false when it changes nothing.
     fn obey(&mut self, order: Order) -> bool {
         match (&order, &mut self.facts.role) {
+            (Order::Take, Role::NotLeading { takes, .. }) => {
+                // The peer has nothing against it.
+                *takes = true;
+                return true;
+            }
             (Order::Follow { leader }, Role::NotLeading { .. }) => {
                 self.follows = Some(leader.clone());
                 return false;
@@ -241,6 +272,8 @@ impl Server {
                 self.facts.term = *term;
                 self.facts.role = Role::Leading {
                     standby: None,
+                    near: false,
+                    waited: Duration::ZERO,
                     solo: if new { Solo::Alone } else { self.solo_row },
                     open: true,
                 };
@@ -249,6 +282,8 @@ impl Server {
                 self.facts.role = Role::NotLeading {
                     row: StandbyRow::Absent,
                     hears_leader: false,
+                    blank: false,
+                    takes: false,
                 };
             }
             (order, Role::Leading { solo, open, .. }) => match order {
@@ -295,6 +330,23 @@ impl Server {
     fn confirmed_by(&mut self, name: Option<&str>) {
         match &mut self.facts.role {
             Role::Leading { standby, .. } => *standby = name.map(str::to_owned),
+            role => panic!("{role:?}"),
+        }
+    }
+
+    /// Set whether the standby of this leader can be in sync in a moment.
+    fn near(&mut self, is_near: bool) {
+        match &mut self.facts.role {
+            Role::Leading { near, .. } => *near = is_near,
+            role => panic!("{role:?}"),
+        }
+    }
+
+    /// Set whether a store of this server is empty beside the one of its
+    /// peer.
+    fn blank(&mut self, is_blank: bool) {
+        match &mut self.facts.role {
+            Role::NotLeading { blank, .. } => *blank = is_blank,
             role => panic!("{role:?}"),
         }
     }

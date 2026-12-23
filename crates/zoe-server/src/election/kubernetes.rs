@@ -117,6 +117,24 @@ impl Place {
             account,
         })
     }
+
+    /// Return the name of the other pod of the pair, whose replication port
+    /// is on `address`: the first label of its host. An address of another
+    /// form names no pod, so the Lease could not hold it.
+    pub(crate) fn other(&self, address: &str) -> Result<String, String> {
+        let label = address.split(['.', ':']).next().unwrap_or_default();
+        let ordinal = label
+            .strip_prefix(&self.lease)
+            .and_then(|rest| rest.strip_prefix('-'));
+        if label == self.pod || ordinal.is_none_or(|ordinal| ordinal.parse::<u32>().is_err()) {
+            return Err(format!(
+                "the first label of the host of --peer is the name of the other pod of {}, not \
+                 {label:?}",
+                self.lease
+            ));
+        }
+        Ok(label.to_owned())
+    }
 }
 
 /// Return the text of the file `name` of the service account.

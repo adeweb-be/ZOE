@@ -165,10 +165,10 @@ kubectl get lease zoe -n NAMESPACE \
 | `spec.renewTime` | the time of the last renewal, on the clock of the leader. It is for people: a server looks only if the Lease changes, so the clocks of the nodes can differ |
 | `spec.leaseTransitions` | how many times the leader changed |
 
-- The first server that writes the Lease leads. The leader renews it every 2 seconds.
+- The first server that writes the Lease leads. An empty server does so only when the other one answers that it is empty too. The leader renews it every 2 seconds.
 - A standby takes the Lease when it did not change for 5 seconds, when it names this standby as in sync, and when the standby lost its leader too.
 - When the standby confirms nothing for `replication-timeout`, 5 seconds by default, the leader removes its name from the Lease, and only then goes on alone.
-- A leader with neither its standby nor the Lease closes its clients, because the standby can lead now.
+- A leader that loses both its standby and the API server acknowledges nothing from then on: the standby can lead now. After `replication-timeout`, it closes its clients. It takes them again when the standby or the API server is back and nobody took its place.
 - **While the API server is away**, the pair goes on, and so does a leader that runs alone. But no standby takes the place of a leader, and a server that starts waits for the API server before it leads.
 
 **Do not delete the Lease** while the volumes of the pair exist. It says which server led last. Without it, an old leader that comes back can lead with an old state. For this reason, the manifests do not hold it, and `kubectl delete -f deploy/tier2/` leaves it.
@@ -178,7 +178,7 @@ kubectl get lease zoe -n NAMESPACE \
 The leader ends: its process crashes, its pod is deleted, or its node dies.
 
 1. The clients lose their connection. A request that reads or starts to write waits for a server, for `wait-timeout` at most, 30 seconds by default. A commit that was not acknowledged fails, or is there after the failover: its user looks and tries again. Each acknowledged commit is there.
-2. The standby takes the Lease about 6 seconds after the last renewal. It writes the new term into its stores and opens its ZEO port. It keeps its catalog mirrors and its indexes, so it answers the first query at once.
+2. The standby takes the Lease about 6 seconds after the last renewal. Before that, it asks the old leader once more, which takes up to 3 seconds more when the host does not answer. It writes the new term into its stores and opens its ZEO port. It keeps its catalog mirrors and its indexes, so it answers the first query at once.
 3. The clients connect to it within 1 to 2 seconds.
 4. The new leader runs alone. Its log says so at ERROR, and `zoe_replication_in_sync` is 0.
 5. Kubernetes starts the old pod again. It finds the higher term, gives up the commits that no client saw, and follows the new leader. Then the Lease names it as in sync.
