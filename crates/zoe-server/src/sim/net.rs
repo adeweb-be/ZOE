@@ -533,12 +533,18 @@ impl SimStream {
     /// End the direction that this end writes, after the bytes in flight.
     fn end(&self) {
         let mut state = self.shared.lock();
-        let to_client = !self.client_side;
         let Some(client) = state.conns.get(&self.conn).map(|conn| conn.client) else {
             return;
         };
         let latency = state.latency_of(client);
-        let arrives = arrival(&state, client, latency);
+        self.end_after(&mut state, client, latency);
+    }
+
+    /// End the direction that this end writes, `latency` after now and after
+    /// the bytes in flight.
+    fn end_after(&self, state: &mut State, client: usize, latency: Duration) {
+        let to_client = !self.client_side;
+        let arrives = arrival(state, client, latency);
         if let Some(conn) = state.conns.get_mut(&self.conn) {
             let pipe = conn.pipe(to_client);
             let at = arrives.max(pipe.last);
@@ -592,6 +598,24 @@ impl Drop for LinkStream {
     fn drop(&mut self) {
         if !killed() {
             self.0.end();
+        }
+    }
+}
+
+/// Closes the connection of a client at its drop, as the drop of the socket
+/// does. A server that stops drops the socket of a client that did not
+/// register yet, and writes nothing. A process that dies closes nothing
+/// here: the driver breaks its connections.
+struct Closes(SimStream);
+
+impl Drop for Closes {
+    fn drop(&mut self) {
+        if killed() {
+            return;
+        }
+        let mut state = self.0.shared.lock();
+        if let Some(client) = state.conns.get(&self.0.conn).map(|conn| conn.client) {
+            self.0.end_after(&mut state, client, Duration::ZERO);
         }
     }
 }
@@ -691,7 +715,12 @@ pub(crate) async fn connect_node(
     let to = pair::name(node);
     state.trace(format!("{name} connects to {to}: connection {conn}"));
     let (near, far) = ends(shared, conn);
-    let task = server::accept(shared, client, conn, generation, far, storages, closing);
+    let closes = Closes(far.clone());
+    let serve = server::accept(shared, client, conn, generation, far, storages, closing);
+    let task = Box::pin(async move {
+        let _closes = closes;
+        serve.await;
+    });
     state.spawn(&shared.ready, Owner::Server(generation), task);
     Ok(near)
 }
