@@ -1,7 +1,7 @@
 //! Two servers with their sockets, and an election whose Lease is in memory.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,17 +13,15 @@ use crate::election::testing::{Shared, Way};
 use crate::protocol::testing::{Client, fresh_dir};
 use crate::serve::{Error, ServeOptions, Server};
 
+#[path = "../../../tests/common/ports.rs"]
+mod ports;
+
+use ports::free_address;
+
 const NAMES: [&str; 2] = ["zoe-0", "zoe-1"];
 
 /// The longest wait for a state of the pair.
 const LONG: Duration = Duration::from_secs(60);
-
-/// Return an address that nothing listens on.
-fn free_address() -> SocketAddr {
-    // The port of a listener that closed is free for the next one.
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap()
-}
 
 /// Send a request without a body to the admin port of `server`. Return the
 /// status and the body of the reply.

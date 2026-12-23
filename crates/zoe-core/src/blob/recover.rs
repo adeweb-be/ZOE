@@ -246,13 +246,18 @@ impl BlobStore {
         Ok(unknown > 0)
     }
 
-    /// Remove each blob file of a store that has no blob record, with no
-    /// sync. A file that a crash brings back stays invisible.
-    pub(crate) fn remove_all(&self) -> Result<()> {
+    /// Remove each blob file that the store of `backend` does not know
+    /// (`knows_blob`), and make the removals durable. A placed blob has no
+    /// blob record before the commit of its finish, so no finish may run.
+    pub(crate) fn remove_unknown(&self, backend: &dyn Backend) -> Result<()> {
         if !self.dir.exists(BLOB_DIR)? {
             return Ok(());
         }
-        // The directories to empty: the name, the bytes of the oid that it
+        let windows = Windows::read(backend)?;
+        // A call that stopped can have removed a file without the sync of its
+        // directory. So the sync takes each directory.
+        let mut visited = Vec::new();
+        // The directories to read: the name, the bytes of the oid that it
         // gives, and their number.
         let mut dirs = vec![(BLOB_DIR.to_owned(), 0, 0)];
         while let Some((dir, oid, level)) = dirs.pop() {
@@ -264,10 +269,16 @@ impl BlobStore {
                 continue;
             }
             for file in self.dir.list_files(&dir)? {
-                if blob_tid(Oid(oid), &file).is_some() {
+                if let Some(tid) = blob_tid(Oid(oid), &file)
+                    && !knows_blob(backend, &windows, Oid(oid), tid)?
+                {
                     self.dir.remove(&format!("{dir}/{file}"))?;
                 }
             }
+            visited.push(dir);
+        }
+        if !visited.is_empty() {
+            self.dir.sync_many(&[], &visited)?;
         }
         Ok(())
     }
