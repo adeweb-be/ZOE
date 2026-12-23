@@ -261,7 +261,7 @@ pub fn steps(max: usize) -> Vec<usize> {
 async fn setup(addr: SocketAddr, workload: &Workload) -> Result<Vec<Oid>, Error> {
     let client = Client::connect(addr, &workload.storage).await?;
     let oids = client.new_oids(workload.objects).await?;
-    let mut value = Value::new(u64::MAX);
+    let mut value = Value::new(u64::MAX, VALUE_SIZE);
     for batch in oids.chunks(SETUP_BATCH) {
         let mut txn = client.begin(USER, DESCRIPTION, b"").await?;
         for &oid in batch {
@@ -352,7 +352,7 @@ async fn measure(
                 count,
                 window,
                 pipeline: workload.pipeline,
-                value: Value::new(index as u64),
+                value: Value::new(index as u64, VALUE_SIZE),
             };
             tokio::spawn(task.run())
         })
@@ -555,22 +555,32 @@ fn nanos(duration: Duration) -> u64 {
 /// The synthetic values that a client writes: each one is new, and none
 /// holds real data.
 #[derive(Debug)]
-struct Value {
+pub(crate) struct Value {
     client: u64,
     count: u64,
+    size: usize,
 }
 
 impl Value {
-    fn new(client: u64) -> Value {
-        Value { client, count: 0 }
+    /// Return the values of the client `client`, of `size` bytes each.
+    pub(crate) fn new(client: u64, size: usize) -> Value {
+        Value {
+            client,
+            count: 0,
+            size,
+        }
+    }
+
+    /// Return the next value.
+    pub(crate) fn next_bytes(&mut self) -> Vec<u8> {
+        self.count += 1;
+        let word = (self.client.rotate_left(32) ^ self.count).to_le_bytes();
+        word.iter().copied().cycle().take(self.size).collect()
     }
 
     /// Return the record of the next value.
-    fn next_record(&mut self) -> Vec<u8> {
-        self.count += 1;
-        let word = (self.client.rotate_left(32) ^ self.count).to_le_bytes();
-        let value: Vec<u8> = word.iter().copied().cycle().take(VALUE_SIZE).collect();
-        record(&value)
+    pub(crate) fn next_record(&mut self) -> Vec<u8> {
+        record(&self.next_bytes())
     }
 }
 
@@ -730,8 +740,8 @@ mod tests {
 
     #[test]
     fn each_value_is_new() {
-        let mut one = Value::new(0);
-        let mut two = Value::new(1);
+        let mut one = Value::new(0, VALUE_SIZE);
+        let mut two = Value::new(1, VALUE_SIZE);
         let first = one.next_record();
         assert_ne!(first, one.next_record());
         assert_ne!(first, two.next_record());

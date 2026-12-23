@@ -59,7 +59,7 @@
       "id": 1,
       "type": "timeseries",
       "title": "Commit latency (tpc_finish)",
-      "description": "Time of each tpc_finish that ends a transaction, until the commit is durable and published: zoe_finish_latency_seconds.",
+      "description": "Time of each tpc_finish that ends a transaction, until the commit is durable on this server, without the wait for a standby: zoe_finish_latency_seconds.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

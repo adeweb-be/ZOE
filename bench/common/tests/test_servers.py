@@ -62,7 +62,10 @@ def test_load_and_saturate_give_zoe_serve_no_zoe_variable_of_the_caller(
     assert [path.name for path in out.iterdir()] == [result.name]
 
 
-def test_pack_starts_no_server_and_gives_its_work_directory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("command", ["pack", "pair", "catch-up"])
+def test_a_command_with_its_own_stores_gets_no_server_and_the_work_directory(
+    command, tmp_path, monkeypatch
+):
     monkeypatch.setenv("ZOE_BINARY", str(tmp_path / "no-zoe"))
     monkeypatch.setenv("ZOE_BENCH_COMMIT", "c" * 40)
     zoe_bench = program(tmp_path, "zoe-bench", FAKE_ZOE_BENCH)
@@ -70,11 +73,11 @@ def test_pack_starts_no_server_and_gives_its_work_directory(tmp_path, monkeypatc
     work.mkdir()
     (work / "left").write_text("")
 
-    result = zoebench.run(str(zoe_bench), work, out, "pack", ["--live", "10"])
+    result = zoebench.run(str(zoe_bench), work, out, command, ["--rounds", "2"])
 
-    assert result.parent == out and result.name.startswith("pack-")
+    assert result.parent == out and result.name.startswith(f"{command}-")
     assert json.loads(result.read_text()) == {
-        "command": "pack",
+        "command": command,
         "server": str(work),
         "commit": "c" * 40,
     }
