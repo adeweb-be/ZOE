@@ -38,6 +38,7 @@ mod common;
 
 use catalog::{atom, commit_over_current, get, kv_set, of_type, plan, rids_of, settings};
 use common::admin::{metrics, request, sample};
+use common::ports::free_address;
 use common::{
     Conn, Fault, MAX, POS_KEY_ERROR, Server, TIMEOUT, Value, begin, commit, fresh_dir, items, load,
     open_store, p64, record, s, stage, status, u64_of, wait_until,
@@ -75,11 +76,6 @@ const NEVER: &str = "10m";
 
 /// A time after which the leader sent more than one `beat`.
 const BEATS: Duration = Duration::from_millis(2500);
-
-/// Return an address that nothing listens on.
-fn free_address() -> SocketAddr {
-    TcpListener::bind(LOCAL).unwrap().local_addr().unwrap()
-}
 
 /// Passes the stream of a leader to its standby. While it holds, the bytes
 /// of the standby wait. After `cut`, no connection passes until `mend`.
