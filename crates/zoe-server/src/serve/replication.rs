@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpStream};
+use zoe_client::liveness;
 
 use super::failures::AcceptFailures;
 use super::listener::{Tasks, spawn_counted};
@@ -48,7 +49,9 @@ pub(super) async fn accept(
             }
         };
         failures.passed();
+        // They fail only when the reader is gone already.
         let _ = stream.set_nodelay(true);
+        let _ = liveness::keep_alive(&stream);
         let stopping = stopping.connection();
         let newcomer = newcomers.accept(Tokio.now(), stopping.clone());
         let connection = serve(
@@ -74,6 +77,8 @@ async fn serve(
     mut stopping: Stopping,
 ) {
     let peer = peer.to_string();
+    let (reader, writer) = liveness::split(stream);
+    let stream = tokio::io::join(reader, writer);
     let Some(tls) = tls else {
         replication::serve(
             stream,

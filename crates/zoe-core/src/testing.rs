@@ -32,6 +32,7 @@ use zoe_pickle::python::{Heap, Pickler, Value};
 use crate::clock::Clock;
 use crate::commit::Txn;
 use crate::error::{Result, ZoeError};
+use crate::format::pair::{FIXED, Identity};
 use crate::format::{Codec, Compression};
 use crate::kv::Flavour;
 use crate::store::{Options, Store};
@@ -83,6 +84,21 @@ pub fn write_meta(store: &Store, key: &str, bytes: &[u8]) -> Result<()> {
 pub fn remove_meta(store: &Store, key: &str) -> Result<()> {
     store.fold()?;
     store.backend.write_meta_stored(key, None)
+}
+
+/// Run `work`. Each store that it creates on this thread gets the identity
+/// `identity`, so two runs can write the same bytes.
+pub fn with_identity<T>(identity: Identity, work: impl FnOnce() -> T) -> T {
+    /// Gives a random identity again, also after a panic of `work`.
+    struct Fixed;
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            FIXED.set(None);
+        }
+    }
+    FIXED.set(Some(identity));
+    let _fixed = Fixed;
+    work()
 }
 
 /// Return the key of the row of `key` in the namespace `name`, as the

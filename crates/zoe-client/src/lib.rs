@@ -23,6 +23,7 @@ mod cache;
 mod client;
 mod endpoint;
 mod error;
+pub mod liveness;
 mod pool;
 mod protocol;
 pub mod runtime;

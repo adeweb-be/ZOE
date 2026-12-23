@@ -43,9 +43,21 @@ pub const IDENTITY_LEN: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Identity([u8; IDENTITY_LEN]);
 
+#[cfg(feature = "testing")]
+thread_local! {
+    /// The identity that each new store of this thread gets, for
+    /// `testing::with_identity`.
+    pub(crate) static FIXED: std::cell::Cell<Option<Identity>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Identity {
     /// Return a new random identity.
     pub(crate) fn random() -> Result<Self> {
+        #[cfg(feature = "testing")]
+        if let Some(fixed) = FIXED.get() {
+            return Ok(fixed);
+        }
         let mut bytes = [0; IDENTITY_LEN];
         crypt::random(&mut bytes)?;
         Ok(Self(bytes))

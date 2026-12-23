@@ -273,13 +273,16 @@ fn a_direct_batch_gives_the_namespaces_that_it_wrote_again() {
         txn.outbox_put("mail", b"a message").unwrap();
     });
     let parts = drain(&store, &mut stream, &mut model);
-    let names: Vec<(RowsOf, Option<&str>, bool)> = parts
+    let mut names: Vec<(RowsOf, Option<&str>, bool)> = parts
         .iter()
         .filter_map(|part| match part {
             Streamed::Rows(rows) => Some((rows.of, rows.name.as_deref(), rows.replace)),
             _ => None,
         })
         .collect();
+    // The rows of a namespace can come in more than one part. The first one
+    // replaces the rows of the reader, and the next ones add to it.
+    names.dedup_by(|next, first| (next.0, next.1) == (first.0, first.1) && !next.2);
     assert_eq!(
         names,
         [

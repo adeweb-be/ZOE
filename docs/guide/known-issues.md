@@ -42,6 +42,10 @@ A copy of the folder of a store has the identity of the original. ZOE does not s
 
 After a process ends without a close, the next open repairs the database file. The repair reads every page of the file, shows no progress and cannot stop. On a large store, it takes long. Give the startup probe of a server time.
 
+## A stock ZEO client and a server host that dies
+
+When the host of the server loses its power, a stock ZEO client waits about 15 minutes before it connects again. The native client of `<zoeclient>` needs at most 5 seconds. A setting of the operating system makes the time of the stock client shorter (see [Connect clients](clients.md#a-server-host-that-dies)).
+
 ## The KV namespaces outside ZOE
 
 A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `zodbconvert`, and a copy through the ZODB iterator leave them out: the queue of queued indexing, the locks of edit forms, and the records of a moved registry. See [Plone](plone.md#uninstall) before you leave ZOE.

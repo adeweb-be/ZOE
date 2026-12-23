@@ -55,6 +55,7 @@ The server closes a connection for these causes, besides the cases of [the wire]
 - **The client is idle.** It sent no frame for `--idle-timeout`, and no call of the connection ran. The time starts at the accept, then at the last whole frame or at the end of the last call, the later of the two. So a client that waits for the reply of its call is not idle, and a frame that takes longer than the timeout to arrive is cut.
 - **The client takes nothing.** A frame waits for it, and its socket took no byte for `--idle-timeout`, also while a call runs, during a download, or after the client closed its side. Each byte that the client takes starts the time again. A heartbeat does not.
 - **The client reads too slowly.** It sent a call, and the server waits until at most 1 MiB of its replies waits. During this wait, the server reads no frame, not even a heartbeat, and the idle time counts while no call runs. So with 32 MiB of replies, a client that reads under about 110 KB/s is closed at the default of 300 seconds.
+- **The host of the client is gone.** See [A host that dies](#a-host-that-dies).
 - **Its transaction stays open** past `--transaction-timeout` after its vote. The calls that wait do not run.
 - **Its queue of invalidations is full**, or the server cannot read the oids of a commit. The client connects again and verifies its cache.
 - **A call panics** in the server.
@@ -69,7 +70,20 @@ At the end of a connection:
 - A vote that waits for a lock fails with `ConflictError`, and a `tpc_finish` behind it does not commit. At a drain or a stop, this vote goes on waiting.
 - The server sends the replies that remain to a client that still reads. After a timeout or a full queue of invalidations, it closes at once and sends none.
 
-The server sets no TCP keepalive, so it does not see a host that dies without a close. The connection of that host keeps its locks:
+### A host that dies
+
+A host that loses its power sends no close. On TCP, the server ends the connection of its client within 5 seconds, whatever the timeouts, and the locks go. The client needs nothing for that: its system answers the server, also while the process of the client hangs or reads nothing. So a slow client keeps its connection.
+
+- **Nothing waits for the client.** The server sets TCP keepalive on each connection: a probe after 1 second without a packet, then one each second. The connection ends after 3 probes without an answer.
+- **Bytes wait for the client.** On Linux, the server reads the state of the socket twice in a second. The connection ends after 3.5 seconds without an acknowledgement, when the client did not answer the last bytes. On macOS, keepalive covers this case too.
+
+The end can come later when the client had stopped reading, so that its window was closed, before its host died. Linux then probes the window at longer and longer intervals, up to two minutes. The connection ends after two probes without an answer, or at `--idle-timeout`.
+
+Behind a proxy, the server sees only the proxy. A virtual machine that stops for more than 5 seconds, as for a snapshot or a move, loses its connections. The native client has the same bounds for its server (see [Python API](python-api.md#a-client-without-a-server)).
+
+### A client that hangs
+
+A client that hangs on a live host keeps its connection and its locks:
 
 - until `--transaction-timeout` after its vote, or until `--idle-timeout` after its last frame or its last call, whichever comes first. With both at 0, nothing in the server ends that;
 - while its vote waits for a lock, `--lock-timeout` at most. A vote that gets its locks keeps them as above;
@@ -415,3 +429,4 @@ A backup closes the connection at the end of the state.
 - **A pack** of the storage waits for the end of each copy, until the stream is live. A reader that a pack left behind gets the end of the connection, connects again, and gets `copy`.
 - **During the state**, the database file grows with each commit, because the state comes from one snapshot. A slow reader makes that time long.
 - Any other bytes than a `confirm` after the `hello` end the connection. No other connection ends.
+- [A host that dies](#a-host-that-dies) ends the connection of its reader within the same bounds as on the ZEO port.
