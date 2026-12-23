@@ -451,10 +451,15 @@ impl Confirmations {
     }
 
     fn wait_for_standby(&self, store: &Store) -> Result<(), ZoeError> {
-        let last = store.await_standby()?;
-        // A commit after `last` can be on its way to the hub, which had no
-        // limit. The standby must hold it too.
-        let last = self.hub.hold(last);
+        // The hub stops first. So it publishes no commit that the store
+        // hides, and a client reads what an invalidation names.
+        self.hub.hold(Tid::ZERO);
+        let waits = store.await_standby();
+        // A failure leaves the store alone, and the hub too. A client can
+        // see each commit up to `last` already, so it waits for nothing. One
+        // of them can still be on its way to the hub.
+        self.hub.allow(*waits.as_ref().unwrap_or(&Tid::MAX));
+        let last = waits?;
         let confirmed = {
             let mut state = self.lock();
             state.visible = Some(last);
@@ -1116,6 +1121,43 @@ mod tests {
         wire.commit(fourth);
         wire.confirm();
         assert_eq!(side.published(), fourth);
+    }
+
+    /// Return true when the store shows each commit that the hub published.
+    fn shows_what_it_published(side: &Side) -> bool {
+        let published = side.published();
+        side.store.last_transaction() >= published
+    }
+
+    #[test]
+    fn the_store_shows_each_commit_that_goes_out_during_the_way_back() {
+        const COMMITS: usize = 2000;
+        let clock = Clock::new();
+        let (_leading, sides) = lead(&[open(&MemVfs::new())], &clock);
+        let side = &sides[0];
+        let confirmations = &side.confirmations;
+        confirmations.write_solo(&side.store).unwrap();
+        confirmations.go_alone(&side.store).unwrap();
+        let last = std::thread::scope(|scope| {
+            let commits = scope.spawn(|| {
+                let mut last = Tid::ZERO;
+                for _ in 0..COMMITS {
+                    last = side.commit();
+                    assert!(shows_what_it_published(side), "a client reads an old state");
+                }
+                last
+            });
+            while !commits.is_finished() {
+                confirmations.wait_for_standby(&side.store).unwrap();
+                assert!(shows_what_it_published(side), "a client reads an old state");
+                confirmations.go_alone(&side.store).unwrap();
+            }
+            commits.join().unwrap()
+        });
+        assert_eq!(
+            (side.published(), side.store.last_transaction()),
+            (last, last)
+        );
     }
 
     #[tokio::test]

@@ -296,3 +296,8 @@ A leader that cannot end its transactions in the time of a drain keeps the lead,
 
 - **A pack that stopped in its middle** can leave rows on the leader that the standby removed at the same watermark. Both stores answer each read at or after the watermark alike. The next pack at a later tid removes the rest.
 - **A standby that was away during a pack** packs later than its leader, after the later commits, so its pack sees more. An object that the leader collected and that a later commit writes or links again keeps its old revision on the standby. A transaction row without a record that a consumer passed since then goes on the standby and stays on the leader. All these rows are at or before the pack watermark, and the next pack removes them on both.
+
+## Amendment (ZOE-619): a copy of a packed storage, and the way back from alone
+
+- **A server with a peer refuses the copy of a transaction with the status `p`**, as a copy of a packed storage sends it. Such a commit raises the pack watermark after it. The watermark would wait for the confirmation of the commit while no other write can run, and no message of the stream carries it. So the operator copies the storage first, then gives the server its peer.
+- **The store shows each commit that a client heard of**, also at the moment when the leader starts to wait for its standby again.
