@@ -234,7 +234,7 @@ impl Port {
     }
 
     /// Record the open store of the storage number `n`.
-    pub(super) fn opened(&self, n: usize, store: &Arc<Store>) {
+    pub(crate) fn opened(&self, n: usize, store: &Arc<Store>) {
         lock(&self.storages)[n].seen = Seen::Open(Arc::downgrade(store));
     }
 
