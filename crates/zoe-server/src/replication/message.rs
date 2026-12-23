@@ -186,7 +186,10 @@ pub(crate) fn transaction(commit: Commit) -> impl Iterator<Item = FromLeader> {
     })
 }
 
-/// Return the messages of `rows`: one, or several for a long list.
+/// Return the messages of `rows`: one, or several for a long list. The
+/// consumers are always one message, because a standby takes them only
+/// whole. The bound of the values of a frame then holds about 16,000 of
+/// them.
 pub(crate) fn rows(rows: Rows) -> impl Iterator<Item = FromLeader> {
     let Rows {
         of,
@@ -195,7 +198,9 @@ pub(crate) fn rows(rows: Rows) -> impl Iterator<Item = FromLeader> {
         tid,
         items,
     } = rows;
-    Parts::new(items).map(move |(items, _)| {
+    let mut parts = Parts::new(items);
+    parts.whole = of == RowsOf::Consumers;
+    parts.map(move |(items, _)| {
         FromLeader::Rows(Rows {
             of,
             name: name.clone(),
@@ -210,6 +215,8 @@ pub(crate) fn rows(rows: Rows) -> impl Iterator<Item = FromLeader> {
 /// without an item gives one empty message.
 struct Parts {
     items: std::iter::Peekable<std::vec::IntoIter<Item>>,
+    /// True to give all the items in one message.
+    whole: bool,
     ended: bool,
 }
 
@@ -217,6 +224,7 @@ impl Parts {
     fn new(items: Vec<Item>) -> Self {
         Self {
             items: items.into_iter().peekable(),
+            whole: false,
             ended: false,
         }
     }
@@ -230,10 +238,11 @@ impl Iterator for Parts {
             return None;
         }
         let (mut part, mut size) = (Vec::new(), 0);
-        while part.len() < PART_ITEMS
+        let whole = self.whole;
+        while (whole || part.len() < PART_ITEMS)
             && let Some(item) = self
                 .items
-                .next_if(|item| part.is_empty() || size + item.size() <= PART_BYTES)
+                .next_if(|item| whole || part.is_empty() || size + item.size() <= PART_BYTES)
         {
             size += item.size();
             part.push(item);
@@ -1241,5 +1250,31 @@ mod tests {
             })
             .collect();
         assert_eq!(parts, [(true, PART_ITEMS), (false, 1)]);
+    }
+
+    #[test]
+    fn the_consumers_are_one_message() {
+        let consumer = |n: usize| Item::Consumer {
+            topic: "mail".to_owned(),
+            name: format!("{n:0255}"),
+            position: Tid(1),
+            state: ConsumerState::Live,
+        };
+        let all = Rows {
+            of: RowsOf::Consumers,
+            name: None,
+            replace: true,
+            tid: Tid(1),
+            items: (0..PART_ITEMS + 1).map(consumer).collect(),
+        };
+        let mut parts = rows(all.clone());
+        let Some(message) = parts.next() else {
+            panic!("no message");
+        };
+        assert_eq!(message, FromLeader::Rows(all));
+        assert!(parts.next().is_none());
+        // The reader takes a frame of this length.
+        let frame = message.clone().frame(1).unwrap();
+        assert_eq!(FromLeader::decode(&frame[4..]).unwrap(), (1, message));
     }
 }

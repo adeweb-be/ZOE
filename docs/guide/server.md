@@ -222,7 +222,7 @@ standby 192.0.2.10:8102
 - **The certificate.** With `--tls-cert`, the standby shows its own certificate to its leader. So the CA of `--tls-client-ca` or of `--tls-read-only-client-ca` must sign it too.
 - **A pack** of the leader runs on the standby after it, with the option `--pack-gc` of the leader. Give both servers the same options. A server that was away during a pack asks its own `--pack-gc`.
 - **A standby that was away** follows from its last transaction. When a pack of the leader removed what it misses, it drops its store and copies the store of the leader again. The log says so at WARN. The copy needs the time and the network of the whole store.
-- **Its work.** The standby keeps its own catalog mirrors, text indexes and vector indexes, so it needs the memory of the leader. It embeds nothing: the vectors come from the leader. With Qdrant, give each server its own `--qdrant-prefix`, or both write the same collections.
+- **Its work.** The standby keeps its own catalog mirrors, text indexes and vector indexes, so it needs the memory of the leader. It removes the expired keys and the read messages itself, so its clock must be right. It embeds nothing: the vectors come from the leader. With Qdrant, give each server its own `--qdrant-prefix`, or both write the same collections.
 - **Encryption.** Each store has its own key, and an encrypted leader needs TLS on the port. When only the standby is encrypted, it holds no vectors.
 - A fork, `--read-only` and `--shared-blob-dir` do not go with `--peer`.
 

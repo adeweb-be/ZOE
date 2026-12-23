@@ -28,6 +28,11 @@
 //! `outbox-max-age` bounds, and so keeps the outbox bounded. A subscribe
 //! and a sweep step take one mutex of the store, so a removal never takes a
 //! message after the position that a subscribe gives.
+//!
+//! A standby gets the consumers of its leader from the stream (ADR 0075).
+//! Their rows come with a tid: each subscription with a position before
+//! that tid is in the rows. So the sweep step of a standby removes messages
+//! up to that tid only, and it drops no consumer.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -84,8 +89,11 @@ pub type Published = Arc<dyn Fn() -> Tid + Send + Sync>;
 
 /// The state of the outbox of an open store.
 pub(crate) struct State {
-    /// The mutex that a subscribe and a sweep step take.
-    mutex: Mutex<()>,
+    /// The mutex of the outbox (`Store::lock_outbox`). It holds the tid of
+    /// the consumers that a standby got from its leader. It holds
+    /// `Tid::ZERO` before the first of them, during a catch-up, and in a
+    /// store that is no standby.
+    mutex: Mutex<Tid>,
     /// The last published tid, as a skin gives it. `None` reads the last
     /// tid of the store.
     published: RwLock<Option<Published>>,
@@ -99,7 +107,7 @@ impl State {
     /// Return the state of a store with `outbox-max-age` of `max_age`.
     pub(crate) fn new(max_age: Duration) -> Self {
         Self {
-            mutex: Mutex::new(()),
+            mutex: Mutex::new(Tid::ZERO),
             published: RwLock::new(None),
             committed: AtomicU64::new(0),
             max_age,
@@ -464,7 +472,7 @@ impl Store {
     fn subscribe(&self, topic: &str, consumer: &str, from: Option<Tid>) -> Result<Subscribed> {
         self.writable()?;
         let key = key_of(topic, consumer)?;
-        let _subscribing = crate::lock(&self.outbox.mutex);
+        let _subscribing = self.lock_outbox();
         let published = self.published();
         let position = from.unwrap_or(published);
         if position > published {
@@ -902,16 +910,21 @@ impl Store {
         Ok(stale)
     }
 
-    /// Take the mutex that a subscribe and a sweep step share. A sweep
-    /// step holds it from its first read to its commit.
-    pub(crate) fn lock_outbox(&self) -> std::sync::MutexGuard<'_, ()> {
+    /// Take the mutex of the outbox, before `begin_write`. These hold it:
+    ///
+    /// - a subscribe, from its read of the last published tid to its commit;
+    /// - a sweep step, from its first read to its commit;
+    /// - a stream, while it reads the last published tid and the consumers;
+    /// - the apply of a standby, while it writes consumers or a state.
+    pub(crate) fn lock_outbox(&self) -> std::sync::MutexGuard<'_, Tid> {
         crate::lock(&self.outbox.mutex)
     }
 
     /// Run the part of a sweep step that the outbox needs, in `write`
-    /// (ADR 0064, sections 3 and 4). `until` is the last published tid, and
-    /// `stale` the consumers that `stale_consumers` gave, both read under
-    /// the mutex of the outbox before the write began.
+    /// (ADR 0064, sections 3 and 4). `until` is the last published tid, or
+    /// the tid of the consumers of a standby. `stale` holds the consumers
+    /// that `stale_consumers` gave, and none on a standby. The caller reads
+    /// both under the mutex of the outbox before the write begins.
     ///
     /// The step drops each consumer of `stale` that is live and whose
     /// position did not move since the read of the bound. Then it removes,

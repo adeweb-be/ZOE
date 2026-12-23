@@ -44,6 +44,13 @@
 //! when `Store::apply` tells so (`Store::pack_as`). A kept revision that
 //! no mark names any more goes with that pack.
 //!
+//! A standby sweeps its own store too (`Store::sweep`). Its clock tells
+//! which keys are expired. The consumers of the leader tell which messages
+//! are read: a consumer can need each message after the tid of the last
+//! consumers that the store got. So the apply gives that tid to the sweep,
+//! under the mutex of the outbox. During a catch-up, the sweep removes no
+//! message.
+//!
 //! An encrypted store has no vectors, so an encrypted standby of a plain
 //! leader leaves them out.
 
@@ -85,6 +92,8 @@ pub struct Apply {
     write: usize,
     /// True for the copy of a store that was empty before it.
     fresh: bool,
+    /// The tid of the last consumers that the stream gave, or `Tid::ZERO`.
+    consumers: Tid,
     /// The blob files whose transaction or kept revision did not come yet.
     files: BTreeMap<(Oid, Tid), BlobFile>,
     /// The closed blob files of the parts that wait.
@@ -237,6 +246,7 @@ impl Store {
             _ => Standby::Copying,
         };
         self.start_standby(state, identity, terms, empty.then_some(watermark))?;
+        *self.lock_outbox() = Tid::ZERO;
         Ok(Apply {
             phase: match state {
                 Standby::Copying => Phase::Parts,
@@ -247,6 +257,7 @@ impl Store {
             held: HELD,
             write: WRITE,
             fresh: empty,
+            consumers: Tid::ZERO,
             files: BTreeMap::new(),
             blobs: BTreeMap::new(),
         })
@@ -289,9 +300,13 @@ impl Store {
             if let Streamed::Rows(rows) = &part {
                 use RowsOf::{Consumers, Derivations, Vectors, Watermark};
                 match (apply.phase, rows.of) {
+                    (_, Consumers) if !rows.replace => {
+                        return Err(broken("a part of the consumers"));
+                    }
                     // The next transactions come from the tables.
                     (Phase::Live, Watermark) if rows.items.is_empty() => {
                         self.write_live(apply)?;
+                        *self.lock_outbox() = Tid::ZERO;
                         apply.phase = Phase::Held;
                         continue;
                     }
@@ -325,6 +340,9 @@ impl Store {
             self.write_live(apply)?;
         } else if apply.is_full() {
             if apply.phase == Phase::Held {
+                // An open of a store that is not whole can drop the log. The
+                // log can hold transactions that the standby confirmed.
+                self.fold()?;
                 self.start_standby(Standby::Copying, self.identity(), &self.terms(), None)?;
                 apply.phase = Phase::Parts;
             }
@@ -371,6 +389,7 @@ impl Store {
         let intents = self.place_blobs(apply, &parts, &kept, &mut sequencer)?;
         // The sequencer stays empty if a step below fails.
         *sequencer = None;
+        let mut outbox = self.lock_outbox();
         let mut pair = crate::lock(&self.pair);
         let mut rows = pair.clone();
         if whole {
@@ -402,6 +421,11 @@ impl Store {
         let done = written?;
         *pair = rows;
         drop(pair);
+        apply.consumers = done.consumers.unwrap_or(apply.consumers);
+        if whole {
+            *outbox = apply.consumers;
+        }
+        drop(outbox);
         for intent in intents {
             self.blobs().finished(intent);
         }
@@ -501,7 +525,7 @@ impl Store {
             self.write_batch(apply, commits)?;
         }
         if !rows.is_empty() {
-            self.write_rows(rows)?;
+            self.write_rows(apply, rows)?;
         }
         Ok(())
     }
@@ -589,7 +613,7 @@ impl Store {
     /// Write `rows`, derived rows and consumers, after the transactions
     /// that they belong to. The write of the consumers makes the others
     /// durable too.
-    fn write_rows(&self, rows: Vec<Rows>) -> Result<()> {
+    fn write_rows(&self, apply: &mut Apply, rows: Vec<Rows>) -> Result<()> {
         let mut consumers = None;
         for rows in rows {
             if rows.of == RowsOf::Consumers {
@@ -600,11 +624,14 @@ impl Store {
                 or_gone(self.write_derived(item))?;
             }
         }
+        let mut outbox = self.lock_outbox();
         let mut out = Out::new(self, self.backend.begin_write()?);
         if let Some(rows) = consumers {
             out.rows(rows, self.last_transaction(), &[])?;
         }
-        out.finish()?;
+        if let Some(tid) = out.finish()?.consumers {
+            (apply.consumers, *outbox) = (tid, tid);
+        }
         Ok(())
     }
 
@@ -702,6 +729,8 @@ struct Done {
     /// false.
     marks: Vec<(Vec<u8>, bool)>,
     messages: usize,
+    /// The tid of the consumers, when the write held them.
+    consumers: Option<Tid>,
     /// The pack watermark of the leader, when the write held it.
     watermark: Option<Tid>,
 }
@@ -845,6 +874,9 @@ impl<'a> Out<'a> {
         }
         if rows.replace {
             self.remove_replaced(rows.of, rows.name.as_deref())?;
+        }
+        if rows.of == RowsOf::Consumers {
+            self.done.consumers = Some(rows.tid);
         }
         for item in rows.items {
             match item {

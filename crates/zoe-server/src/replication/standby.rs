@@ -16,13 +16,18 @@
 //!
 //! **After an apply**, the hub of the storage publishes the last tid, as
 //! after a commit. So the catalog mirrors, the text indexes and the vector
-//! indexes follow. They keep their files beside the store. Nothing else
-//! writes: no sweep, no embedding.
+//! indexes follow. They keep their files beside the store. The standby
+//! embeds no text: the vectors come from the leader.
 //!
 //! **The packs.** The store packs after its leader, at the same tid and with
 //! the same choice of garbage, on a thread of its own. An index that did not
 //! read a delta yet holds the pack back, so the pack runs again until the
 //! store reached the tid.
+//!
+//! **The sweep.** The rounds of the sweep of a server run on the store too
+//! (`protocol::sweep`), on a thread of their own. They remove the expired
+//! keys, the messages that the consumers of the leader passed, and the
+//! retention windows that are due. A round ends before its store closes.
 //!
 //! **A new copy.** The leader answers `copy` when a pack removed what the
 //! standby misses. Then the task closes the store and puts an empty standby
@@ -38,14 +43,14 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use zoe_client::TlsOptions;
 use zoe_client::runtime::Stream;
-use zoe_core::{Apply, FORMAT_NAME, Item, Packs, Store, Streamed, Tid, ZoeError};
+use zoe_core::{Apply, FORMAT_NAME, Item, Packs, SWEEP_INTERVAL, Store, Streamed, Tid, ZoeError};
 use zoe_vectors::follower::{self, Put};
 
 use super::lag::Lag;
@@ -100,16 +105,21 @@ pub(crate) fn dial(address: String, tls: Option<TlsOptions>) -> Dial {
 pub(crate) struct Opened {
     storage: Arc<NamedStorage>,
     scrubber: Option<Scrubber>,
-    /// True from the close on. The pack that runs then ends.
-    closing: Arc<AtomicBool>,
+    /// Gives the signal `closing`.
+    close: watch::Sender<bool>,
+    /// The close of the store. A pack or a round of the sweep that runs
+    /// then ends after its step.
+    closing: Stopping,
 }
 
 impl Opened {
     pub(crate) fn new(storage: NamedStorage, scrubber: Option<Scrubber>) -> Self {
+        let (close, closing) = Stopping::new();
         Self {
             storage: Arc::new(storage),
             scrubber,
-            closing: Arc::default(),
+            close,
+            closing,
         }
     }
 
@@ -121,7 +131,7 @@ impl Opened {
     /// Stop what runs beside the store, wait until nothing holds the store,
     /// and close it.
     pub(crate) fn close(self, runtime: &dyn Runtime) {
-        self.closing.store(true, Ordering::SeqCst);
+        self.close.send_replace(true);
         self.storage.store().pack_waker().wake();
         if let Some(scrubber) = &self.scrubber {
             scrubber.signal();
@@ -219,9 +229,9 @@ pub(crate) struct Standby {
 }
 
 impl Standby {
-    /// The threads of one storage: the apply, the pack, and the close and
-    /// the next open of the store.
-    pub(crate) const THREADS: usize = 3;
+    /// The threads of one storage: the apply, the pack, the sweep, and the
+    /// close and the next open of the store.
+    pub(crate) const THREADS: usize = 4;
 
     /// Follow the leader with the store of `opened` until the server stops.
     /// Then close the store.
@@ -235,6 +245,7 @@ impl Standby {
                 () = stopping.wait() => None,
                 renews = self.follow(&opened.storage, &packs, &mut tries) => Some(renews),
                 never = self.pack(&opened, asked) => match never {},
+                never = self.sweep(&opened) => match never {},
             };
             let runtime = Arc::clone(&self.runtime);
             let close = move || opened.close(&*runtime);
@@ -422,7 +433,7 @@ impl Standby {
                 continue;
             }
             loop {
-                let closing = Arc::clone(&opened.closing);
+                let closing = opened.closing.clone();
                 let work = move |storage: &NamedStorage| pack(storage, next, &closing);
                 let failed = match self.on_store(&opened.storage, work).await {
                     Ok(Ok(true)) => break,
@@ -442,6 +453,18 @@ impl Standby {
             done = Some(next);
         }
         std::future::pending().await
+    }
+
+    /// Run a round of the sweep on the store each `SWEEP_INTERVAL`.
+    async fn sweep(&self, opened: &Opened) -> Infallible {
+        let walked = Arc::new(AtomicU64::new(0));
+        loop {
+            self.runtime.sleep(SWEEP_INTERVAL).await;
+            let (walked, closing) = (Arc::clone(&walked), opened.closing.clone());
+            let round = move |storage: &NamedStorage| storage.sweep(&walked, &closing);
+            // A round that panics ends only its thread.
+            let _ = self.on_store(&opened.storage, round).await;
+        }
     }
 }
 
@@ -590,13 +613,13 @@ fn puts(store: &Store, vectors: Vec<Put>) -> Result<Vec<Put>, ZoeError> {
 fn pack(
     storage: &NamedStorage,
     (tid, garbage): (Tid, bool),
-    closing: &AtomicBool,
+    closing: &Stopping,
 ) -> Result<bool, ZoeError> {
     let store = storage.store();
-    let report = match store.pack_as(tid, garbage, || closing.load(Ordering::SeqCst)) {
+    let report = match store.pack_as(tid, garbage, || closing.is_set()) {
         Ok(report) => report,
         // The next open runs it again.
-        Err(ZoeError::Closed) if closing.load(Ordering::SeqCst) => return Ok(true),
+        Err(ZoeError::Closed) if closing.is_set() => return Ok(true),
         Err(error) => return Err(error),
     };
     let reached = store.pack_watermark()? >= tid;
@@ -614,17 +637,18 @@ fn pack(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::path::Path;
     use std::time::Instant;
 
     use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-    use zoe_core::{Flavour, Options};
+    use zoe_core::{Flavour, Options, Standby as State};
     use zoe_vectors::index::IndexCounts;
     use zoe_vectors::{Embedder, Settings, policy};
 
     use super::*;
     use crate::protocol::Queues;
-    use crate::protocol::testing::fresh_dir;
+    use crate::protocol::testing::{Clock, fresh_dir};
 
     const INDEX: &str = "SearchableText";
 
@@ -752,5 +776,48 @@ mod tests {
         link.leader.applied(Vec::new());
         link.until("the vectors", |index| index.rids == 2 && index.pending == 0);
         stop_catalogs(&[Arc::new(link.leader), Arc::new(link.standby)]);
+    }
+
+    /// The task sweeps the store while it has no leader. Its stop closes the
+    /// store.
+    #[tokio::test]
+    async fn a_standby_sweeps_its_store_until_the_stop() {
+        let dir = fresh_dir("standby-sweep");
+        let storage = storage(&dir.join("standby"), None);
+        let store = storage.store();
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        let life = Some(Duration::from_millis(1));
+        txn.kv_set(Flavour::Ephemeral, "sessions", b"a", b"1", life)
+            .unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        store
+            .set_standby(State::Complete, store.identity(), &[])
+            .unwrap();
+        let keys = |store: &Store| store.verify_kv().unwrap().ephemeral_keys;
+        assert_eq!(keys(store), 1);
+
+        let store = Arc::downgrade(store);
+        let clock = Clock::new();
+        let (stop, stopping) = Stopping::new();
+        let standby = Standby {
+            name: "1".to_owned(),
+            peer: "no peer".to_owned(),
+            dial: Arc::new(|| Box::pin(std::future::pending())),
+            open: Arc::new(|_| Err("no open".to_owned())),
+            runtime: Arc::new(clock.clone()),
+            pool: Pool::new(NonZeroUsize::new(Standby::THREADS).unwrap()),
+            stopping,
+        };
+        let task = tokio::spawn(standby.run(Opened::new(storage, None)));
+        let swept = async {
+            while store.upgrade().is_none_or(|store| keys(&store) > 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        clock.pass(SWEEP_INTERVAL, swept).await;
+        stop.send(true).unwrap();
+        clock.pass(HELD_PAUSE, task).await.unwrap();
+        assert!(store.upgrade().is_none(), "the store is still open");
     }
 }

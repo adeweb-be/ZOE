@@ -689,7 +689,7 @@ The calls of one connection run concurrently, and each reply goes out when its c
 - The calls that read share the read pool, `--blocking-threads` threads for all the connections. No call there waits for a client or for the lock of an object.
 - The calls of a transaction run in their order on one thread, which drives the core transaction to its end. Past a bound of open transactions, one does not begin, and its vote fails with `StorageError`.
 - A download, a pack and a write outside the transaction each run on a thread of their own. Past a bound, a download waits without a thread. A pack waits in the same way while another pack of a client runs on its storage, and a write while another of these writes runs there. So these writes run in the order of arrival.
-- The streams of the replication port have a pool of their own, 4 threads for each storage. A stream holds one only while it reads the store, never while it waits for its reader. A standby has 3 threads for each storage: the apply, the pack, and the close of the store.
+- The streams of the replication port have a pool of their own, 4 threads for each storage. A stream holds one only while it reads the store, never while it waits for its reader. A standby has 4 threads for each storage: the apply, the pack, the sweep, and the close of the store.
 
 So open transactions, downloads that a client does not read, and packs and writes that wait never take the threads of the loads.
 
@@ -776,8 +776,10 @@ A server with `--peer` and empty stores, or stores of a standby, follows the rep
 - **One sync for what waits.** The transactions that wait go into the store as one commit batch. Then the standby confirms the last message.
 - **A lost connection** starts a new try after a pause, which grows from 1 to 10 seconds. Each try resolves the name of the peer again and tries each address. The log gives a reason once, not at each try.
 - **What follows.** The catalog mirrors, the text indexes and the vector indexes follow the applied transactions, as they follow the commits of a leader.
-- **What does not run.** No sweep and no embedding: the vectors come from the leader. The scrub runs, because it only reads.
+- **What does not run.** No embedding: the vectors come from the leader. The scrub runs, because it only reads.
+- **The sweep.** The standby sweeps its own store once a minute, as a leader does. Its clock tells which ephemeral keys are expired. It removes a message only when the consumers of its leader passed it: the stream gives the consumers with the last published tid, and a consumer can still need each message after that tid. So it removes no message during a catch-up. It drops no consumer: the leader decides that.
 - **The pack.** The stream carries no removal. The standby packs its store after its leader, at the same tid, with the same choice of garbage.
+- **A source.** A stopped standby is the source of a backup, a fork, a conversion or an export only when it is whole. Else the command fails and writes nothing.
 - **A new copy.** A standby that misses what a pack of the leader removed starts with an empty store again. This happens only after the leader said so, only to a store with the row `standby`, and only when both stores have one identity. One rename replaces the store.
 - **The refusals.** A fork, `--shared-blob-dir`, a read-only store, another identity, a term that the leader does not hold, another format name and a version of the stream that the build does not read.
 - **The ports.** The standby opens the admin port only. `/healthz` gives 200 and `/readyz` gives 503, both with `standby`, so nothing sends a client there.

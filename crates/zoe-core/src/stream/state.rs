@@ -76,6 +76,8 @@ impl Section {
 /// The state of a store in one snapshot of its tables.
 pub(super) struct State {
     tables: Box<dyn Backend>,
+    /// The tid of the consumers (`consumers`).
+    published: Tid,
     sections: VecDeque<Section>,
     /// The last key that the first section gave, or `None` before its
     /// first row.
@@ -89,8 +91,15 @@ pub(super) struct State {
 
 impl State {
     /// Return the state of `tables`, a frozen backend, with `sections`.
-    pub(super) fn new(tables: Box<dyn Backend>, sections: VecDeque<Section>) -> Self {
+    /// `published` is the last published tid. The caller read it and opened
+    /// `tables` under the mutex of the outbox.
+    pub(super) fn new(
+        tables: Box<dyn Backend>,
+        published: Tid,
+        sections: VecDeque<Section>,
+    ) -> Self {
         Self {
+            published: published.min(tables.last_tid()),
             tables,
             sections,
             after: None,
@@ -139,7 +148,11 @@ impl State {
                 (of, name.as_deref())
             }
             Section::Outbox(_) => (RowsOf::Outbox, None),
-            Section::Consumers => (RowsOf::Consumers, None),
+            Section::Consumers => {
+                let rows = consumers(&*self.tables, self.published)?;
+                out.rows(rows);
+                return Ok(false);
+            }
             Section::Marks => (RowsOf::Marks, None),
             Section::Kept => (RowsOf::Kept, None),
             Section::Watermark => (RowsOf::Watermark, None),
@@ -210,9 +223,6 @@ impl State {
                 }
                 read
             }
-            Section::Consumers => {
-                return Ok((consumers(tables, tables.last_tid())?.items, false));
-            }
             Section::Marks => {
                 let rows = tables.mark_rows(from, Unbounded, self.chunk)?;
                 let read = rows.len();
@@ -250,7 +260,7 @@ impl State {
                 items.push(Item::Watermark(tables.pack_watermark()?));
                 return Ok((items, false));
             }
-            Section::Sequences => return Ok((items, false)),
+            Section::Sequences | Section::Consumers => return Ok((items, false)),
         };
         if last.is_some() {
             self.after = last;
@@ -328,9 +338,17 @@ pub(crate) fn message(
     })
 }
 
-/// Return every consumer of `tables`. A position after `most` is `most`:
-/// the reader does not hold the transactions after it, and a consumer that
-/// goes back reads some of them twice and loses none.
+/// Return every consumer of `tables`, as of `most`: the last published tid,
+/// or the last tid of the reader when that one is before it.
+///
+/// The caller holds the mutex of the outbox over the read of the last
+/// published tid and of the rows. So each subscription with a position
+/// before `most` is in the rows, and a later one starts at `most` or after
+/// it. The sweep of a standby needs this.
+///
+/// A position after `most` is `most`: the reader does not hold the
+/// transactions after it, and a consumer that goes back reads some of them
+/// twice and loses none.
 pub(super) fn consumers(tables: &dyn Backend, most: Tid) -> Result<Rows> {
     let mut items = Vec::new();
     let mut last: Option<Vec<u8>> = None;

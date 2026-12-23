@@ -28,7 +28,9 @@
 //! no such care.
 //!
 //! The stream gives content, never a stored frame, so a reader can hold
-//! another key. It gives no removal of a pack or of a sweep.
+//! another key. It gives no removal of a pack or of a sweep. After a sweep
+//! step that removed messages, it gives the consumers again. Their tid
+//! tells a standby which messages it can remove.
 
 mod apply;
 mod notes;
@@ -262,7 +264,8 @@ pub struct Rows {
     /// True when the rows replace every row of `of`, or of the namespace
     /// `name`. The next `Rows` of the same `of` and `name` add to them.
     pub replace: bool,
-    /// The tid that the rows are as of.
+    /// The tid that the rows are as of. The rows `Consumers` come whole, and
+    /// hold each subscription with a position before this tid.
     pub tid: Tid,
     /// The rows.
     pub items: Vec<Item>,
@@ -449,6 +452,11 @@ impl Out {
         self.size >= self.most
     }
 
+    fn rows(&mut self, rows: Rows) {
+        let size = rows.items.iter().map(Item::size).sum();
+        self.push(size, Streamed::Rows(rows));
+    }
+
     /// Give the derived row `item` of `of`, at `tid`.
     fn derived(&mut self, of: RowsOf, tid: Tid, item: Item) {
         let rows = Rows {
@@ -601,7 +609,11 @@ impl Store {
             stream.take_notes();
             whole |= std::mem::take(&mut stream.pending.lost);
             self.fold()?;
-            let tables = self.backend.frozen()?;
+            let (tables, published) = {
+                let _outbox = self.lock_outbox();
+                let published = self.published();
+                (self.backend.frozen()?, published)
+            };
             // A batch notes its state under the sequencer after its write.
             // So the notes hold each commit of the snapshot from here.
             drop(self.lock_sequencer());
@@ -621,7 +633,7 @@ impl Store {
             } else {
                 Section::touched(written.into_values(), from)
             };
-            return Ok(State::new(tables, sections));
+            return Ok(State::new(tables, published, sections));
         }
     }
 
@@ -751,11 +763,9 @@ impl Store {
         stream.pending.touched.retain(|&tid, _| tid > given);
         if stream.pending.consumers {
             stream.pending.consumers = false;
-            let rows = state::consumers(&**self.backend, stream.position)?;
-            out.push(
-                rows.items.iter().map(Item::size).sum(),
-                Streamed::Rows(rows),
-            );
+            let _outbox = self.lock_outbox();
+            let most = stream.position.min(self.published());
+            out.rows(state::consumers(&**self.backend, most)?);
         }
         let position = stream.position;
         // A commit during the pack can link an object that nothing linked at
