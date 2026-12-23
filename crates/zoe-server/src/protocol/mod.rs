@@ -60,6 +60,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{oneshot, watch};
+use zoe_client::liveness;
 use zoe_wire::PROTOCOL;
 
 use crate::runtime::{BoxFuture, Runtime, Tokio};
@@ -303,7 +304,7 @@ pub(crate) async fn serve_connection(
         .peer_addr()
         .map_or_else(|_| "a client".to_owned(), |addr| addr.to_string());
     let connection = Connection::tokio(peer, stream.as_raw_fd(), max_frame_size, idle_timeout);
-    let (reader, writer) = stream.into_split();
+    let (reader, writer) = liveness::split(stream);
     serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
 }
 
