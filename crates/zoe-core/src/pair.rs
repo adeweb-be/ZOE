@@ -61,7 +61,7 @@ impl Store {
 
     /// Make the store a standby in the state `state`, with the identity and
     /// the terms of its leader, in one write. The write removes the row
-    /// `solo`.
+    /// `solo`. A store that waits for a standby stops to wait.
     ///
     /// A store takes another identity only while it holds no transaction,
     /// else the call fails with `Protocol`. So does a list of terms that
@@ -217,6 +217,10 @@ impl Store {
         write.commit()?;
         *sequencer = Some(last);
         *pair = rows;
+        if pair.standby.is_some() {
+            // A standby waits for the confirmation of nobody.
+            self.backend.confirm(Tid::MAX);
+        }
         change.map_or(Ok(()), IdentityChange::finish)
     }
 }

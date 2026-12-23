@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::stores::{held, options};
 use zoe_core::testing::{commit, commit_root, commit_txn, new_oid, wait_until};
 use zoe_core::vfs::{CrashImage, MemVfs};
-use zoe_core::{Flavour, Oid, Options, Store, SystemClock, Tid, WriteLog, ZoeError};
+use zoe_core::{Flavour, Oid, Options, Standby, Store, SystemClock, Tid, WriteLog, ZoeError};
 
 /// The options of the store of a leader.
 fn leading(write_log: WriteLog) -> Options {
@@ -253,6 +253,21 @@ fn a_store_with_the_row_solo_opens_alone() {
     let store = open(&vfs, held());
     assert!(!store.awaits_standby());
     assert_eq!(store.last_transaction(), first);
+}
+
+#[test]
+fn a_store_that_becomes_a_standby_waits_for_nobody() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs, held());
+    assert!(store.awaits_standby());
+    let identity = store.identity();
+    store.set_standby(Standby::Complete, identity, &[]).unwrap();
+    assert!(!store.awaits_standby());
+    assert!(store.await_standby().is_err());
+    // The start of a term makes it a leader, which can wait again.
+    store.promote(1).unwrap();
+    assert_eq!(store.await_standby().unwrap(), Tid::ZERO);
+    assert!(store.awaits_standby());
 }
 
 #[test]

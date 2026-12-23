@@ -144,7 +144,7 @@ In `crates/zoe-core/src/`:
 - A read of `Backend` that no caller bounds with a tid goes through `Core::confirmed_view`, never through `Core::view`. `backend.rs` lists these reads.
 - Never wait for the fold or for room in the log with the sequencer held while the store waits for its standby. The write of the row `solo` needs the sequencer, and only that row ends the wait when the standby is gone.
 - `Store::go_alone` comes after the row `solo` is durable, and the row goes only after the standby holds each commit up to the tid of `Store::await_standby`.
-- A state of a stream is never older than what its reader holds (`Store::waits_to_fold`): it would take writes from the reader.
+- A state of a stream is never older than what its reader holds (`Store::waits_to_fold`): it would take writes from the reader. A live stream also stays live until its commits are confirmed, because a standby confirms nothing between the live part and the end of the next state.
 - A close leaves the commits that wait in the log.
 
 ### The object count and the transaction index

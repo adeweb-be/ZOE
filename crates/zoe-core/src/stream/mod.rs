@@ -11,17 +11,19 @@
 //!    watermark. The stream folds the log, then opens one snapshot of the
 //!    tables. The fold takes no commit that waits for the confirmation of a
 //!    standby, so such a commit is after T, and the live part gives it
-//!    whole. So a standby can catch up while commits wait for it. Each commit writes its state and the last tid in one backend
-//!    write, so the snapshot holds the state of its last tid T and of no
-//!    other tid. The stream first gives the transactions up to T, then the
-//!    state. The snapshot stays open for this short part only, because an
-//!    open snapshot makes the database file grow.
+//!    whole. So a standby can catch up while commits wait for it. Each
+//!    commit writes its state and the last tid in one backend write, so the
+//!    snapshot holds the state of its last tid T and of no other tid. The
+//!    stream first gives the transactions up to T, then the state. The
+//!    snapshot stays open for this short part only, because an open
+//!    snapshot makes the database file grow.
 //! 3. **The live part**: each commit from the unfolded table of the log,
 //!    which holds each write of it. The stream goes back to the first two
 //!    parts when that table does not hold the next commit any more: a
 //!    direct batch, or a reader that is slower than the fold. Then the
 //!    state is only what those commits wrote, as the notes tell
-//!    (`notes`), or the whole state when notes are lost.
+//!    (`notes`), or the whole state when notes are lost. The part ends
+//!    only when each commit that it gave is confirmed.
 //!
 //! The caller lets no pack run while `Stream::is_live` is false: a pack
 //! removes records that the stream did not give yet. The live part needs
@@ -752,6 +754,12 @@ impl Store {
                 .logged_commits(stream.position, last, out.most as u64)?
         };
         let Some(commits) = commits else {
+            // The live part ends after the confirmation of its commits: a
+            // standby confirms nothing between it and the end of the next
+            // state.
+            if self.waits_to_fold(stream) {
+                return Ok(());
+            }
             stream.part = Part::Tables(Box::new(Tables::new(stream.position, false)));
             return Ok(());
         };

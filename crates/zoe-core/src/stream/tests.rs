@@ -614,7 +614,11 @@ fn a_stream_that_loses_notes_waits_until_the_fold_can_take_its_commits() {
         assert!(!parts.iter().any(state), "{parts:?}");
         parts.into_iter().for_each(|part| model.apply(part));
     }
+    assert!(stream.is_live(), "the standby can still confirm the commit");
     store.confirm(last);
+    let parts = store.stream_next(&mut stream, STEP).unwrap().unwrap();
+    assert!(!stream.is_live());
+    parts.into_iter().for_each(|part| model.apply(part));
     drain(&store, &mut stream, &mut model);
     check(&store, &model);
 }
