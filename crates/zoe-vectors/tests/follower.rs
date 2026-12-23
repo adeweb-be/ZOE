@@ -14,6 +14,8 @@
 //!   the follower for one round, also when no lane runs in that round.
 //! - A change of the model behind a model id starts a pass that embeds
 //!   every text again.
+//! - A follower that must look again at each text embeds only the texts
+//!   without a vector.
 //! - An identity that reads the files of a model names the consumer only
 //!   after its read. A failed read waits as a failed step.
 //! - A text that the provider refuses stays pending, and the step goes on.
@@ -23,9 +25,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_core::{Flavour, Oid, Store, Tid, VectorEncoding};
 use zoe_vectors::chunk::passages;
-use zoe_vectors::follower::{Config, Engine, Level, Model, ModelCounts, Name};
+use zoe_vectors::follower::{self, Config, Engine, Level, Model, ModelCounts, Name};
 use zoe_vectors::stub::Stub;
 use zoe_vectors::{EmbedError, Outcome, Provider, Role, Settings, Stop};
 
@@ -594,6 +596,55 @@ fn a_change_of_the_model_behind_its_id_starts_a_pass() {
             .iter()
             .any(|(l, t)| *l == Level::Warn && t.contains("2 texts put"))
     );
+}
+
+#[test]
+fn a_look_again_embeds_only_the_texts_without_a_vector() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let events = Arc::default();
+    let provider = Recording::new(256, &events);
+    let policy = Write::Policy(r#"{"models": ["stub-8"]}"#);
+    let texts = [(1, "one text"), (2, "two texts"), (3, "three texts")];
+    let writes = texts.map(|(rid, text)| Write::Text(rid, text));
+    let tid = commit(&store, &writes);
+    commit(&store, &[policy]);
+    let start = || {
+        let wait = Duration::from_secs(1);
+        engine(&provider, r#"{"request-model":"a"}"#, &events, wait).0
+    };
+    round(&mut start(), &store);
+    assert_eq!(provider.embedded().len(), 3);
+    // The follower steps from its position, so it does not see that a text
+    // has no vector.
+    store
+        .vector_put(
+            Oid(CATALOG),
+            INDEX,
+            2,
+            tid,
+            MODEL,
+            &[],
+            VectorEncoding::Float32,
+        )
+        .unwrap();
+    round(&mut start(), &store);
+    assert_eq!(provider.embedded().len(), 3);
+
+    follower::look_again(&store).unwrap();
+    let consumers = store.outbox_consumers().unwrap();
+    assert_eq!(consumers.len(), 2, "a consumer and a mark: {consumers:?}");
+    // An index still finds the one provider of its vectors.
+    assert!(follower::provider(&consumers, CATALOG, MODEL).is_some());
+    let mut engine = start();
+    round(&mut engine, &store);
+    assert_eq!(provider.embedded()[3..], ["two texts"]);
+    for (rid, text) in texts {
+        assert_eq!(rows(&store, rid, tid, text).len(), 1, "{text}");
+    }
+    // The pass is over: the consumer stands alone.
+    assert_eq!(store.outbox_consumers().unwrap().len(), 1);
+    round(&mut engine, &store);
+    assert_eq!(provider.embedded().len(), 4);
 }
 
 #[test]

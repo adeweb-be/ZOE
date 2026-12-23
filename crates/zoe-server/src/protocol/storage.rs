@@ -296,6 +296,12 @@ impl NamedStorage {
         self.catalog.start_if_registered(&self.invalidations);
     }
 
+    /// Embed the texts of the store from now on: a server with a peer calls
+    /// it when it leads, before its first client.
+    pub(crate) fn start_follower(&self) {
+        self.catalog.start_follower(&self.invalidations);
+    }
+
     /// Write the lines of the resolution log to `log`.
     pub(crate) fn resolution_log(mut self, log: Option<Arc<ResolutionLog>>) -> Self {
         self.resolution_log = log;

@@ -287,8 +287,8 @@ struct Builder {
 
 impl Builder {
     /// Return the storage number `n` of the options, with the open store
-    /// `store`. A standby embeds no text: it gets the vectors of its leader.
-    fn storage(&self, n: usize, store: Arc<Store>, standby: bool) -> NamedStorage {
+    /// `store`.
+    fn storage(&self, n: usize, store: Arc<Store>) -> NamedStorage {
         let options = &*self.options;
         let storage = &options.storages[n];
         let read_only = options.is_read_only(storage);
@@ -299,13 +299,16 @@ impl Builder {
             ..storage.vectors.holder()
         });
         // The follower of the vectors calls the provider of the store (ADR
-        // 0071, section 6).
-        let embeds = embedder.as_ref().filter(|_| !standby);
-        catalog.follower = embeds.map(|embedder| zoe_vectors::follower::Config {
-            models: vec![zoe_vectors::follower::Model::of(embedder)],
-            read_only,
-            ..zoe_vectors::follower::Config::default()
-        });
+        // 0071, section 6). A standby embeds no text: it gets the vectors of
+        // its leader.
+        catalog.follower_waits = options.peer.is_some();
+        catalog.follower = embedder
+            .as_ref()
+            .map(|embedder| zoe_vectors::follower::Config {
+                models: vec![zoe_vectors::follower::Model::of(embedder)],
+                read_only,
+                ..zoe_vectors::follower::Config::default()
+            });
         NamedStorage::new(&storage.name, &storage.path, store, options.queues)
             .read_only(read_only)
             .resolution_log(self.resolution_log.clone())
@@ -324,7 +327,7 @@ impl Builder {
     /// start after the end of its copy.
     fn standby(&self, n: usize, store: Arc<Store>) -> io::Result<Opened> {
         let whole = store.standby() == Some(zoe_core::Standby::Complete);
-        let named = self.storage(n, store, true);
+        let named = self.storage(n, store);
         // The metrics give the role from now on.
         named.lag();
         let scrubber = Scrubber::start(
@@ -550,7 +553,7 @@ impl Server {
                 }
                 let stores = stores.into_iter().enumerate();
                 let storages = stores.map(|(n, store)| {
-                    let named = builder.storage(n, store, false);
+                    let named = builder.storage(n, store);
                     // The catalog mirrors of a registered catalog build in
                     // the background, so the start does not wait for them.
                     named.start_catalog();

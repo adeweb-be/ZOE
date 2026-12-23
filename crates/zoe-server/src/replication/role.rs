@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, oneshot, watch};
-use zoe_core::{Identity, Standby as Row, Standing, Tid};
+use zoe_core::{Identity, Standby as Row, Standing, Store, Tid};
 
 use super::leader::Leader;
 use super::leading::{Kept, Leading, Solo, Word};
@@ -843,8 +843,12 @@ impl Role {
                 let work = move |_: &dyn Host| {
                     let mut storages = Vec::with_capacity(opened.len());
                     for (open, name) in opened.iter().zip(names) {
-                        match open.storage().store().promote_alone(term) {
-                            Ok(started) => storages.push((name, started.before)),
+                        let store = open.storage().store();
+                        match store.promote_alone(term) {
+                            Ok(started) => {
+                                looks_again(&name, store);
+                                storages.push((name, started.before));
+                            }
                             Err(error) => {
                                 for open in opened {
                                     open.close(&*runtime);
@@ -1133,6 +1137,19 @@ impl Role {
                 Err("the transactions of the clients did not end in time".to_owned())
             }
         }
+    }
+}
+
+/// Make the follower of the vectors look at each text of the store of the
+/// storage `name` again. The leader before can have written vectors that this
+/// store lacks. A failure does not stop the promotion: only a vector of an
+/// old text stays missing.
+fn looks_again(name: &str, store: &Store) {
+    if let Err(error) = zoe_vectors::follower::look_again(store) {
+        tracing::error!(
+            storage = name,
+            "the vectors that the store lacks stay missing: {error}"
+        );
     }
 }
 

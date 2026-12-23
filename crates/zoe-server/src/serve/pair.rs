@@ -184,7 +184,7 @@ impl Stores for Pair {
                 if store.terms().last().is_none_or(|last| last.term < term) {
                     store.promote(term).map_err(failed)?;
                 }
-                Opened::new(self.builder.storage(n, store, false), None)
+                Opened::new(self.builder.storage(n, store), None)
             }
             Opens::Kept | Opens::Copies => {
                 let opened = self.builder.standby(n, store);
@@ -218,6 +218,7 @@ impl Host for Pair {
             // background, so the call does not wait for them. Those of a
             // standby run already.
             storage.start_catalog();
+            storage.start_follower();
         }
         self.health.leads();
         let clients = Clients::start(
