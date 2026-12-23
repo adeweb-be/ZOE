@@ -231,7 +231,10 @@ impl Port {
             }
             tokio::select! {
                 biased;
-                () = stopping.wait() => {}
+                () = stopping.wait() => {
+                    let refusal = Refusal::new(STOPPING, "the server stops");
+                    return Err(refusing(refusal, None));
+                }
                 () = runtime.sleep(PAUSE) => {}
             }
         };

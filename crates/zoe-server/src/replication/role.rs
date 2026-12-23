@@ -61,6 +61,11 @@ use crate::runtime::Runtime;
 /// The time between two questions to the peer.
 const ASK: Duration = Duration::from_secs(2);
 
+/// The time that a server looks for its peer before its first decision is to
+/// wait. A standby that lost this server connects again within it, and that
+/// decides.
+const PATIENCE: Duration = Duration::from_secs(3);
+
 /// The time between two looks of a leader at its standby and at its port.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -399,6 +404,7 @@ impl Role {
             self.port.closed(n, standing.clone());
         }
         let mut stopping = self.stopping.clone();
+        let started = self.runtime.now();
         loop {
             // The peer changes nothing for a server that follows.
             let mut step = self.step(&own, &vec![None; own.len()]);
@@ -428,7 +434,9 @@ impl Role {
                     };
                     self.shows(&Shown::Waiting(reason.clone()));
                     self.says(&format!("the server waits, and serves no client: {reason}"));
-                    self.decides(Ok(Decided::Waits));
+                    if self.runtime.now().saturating_sub(started) >= PATIENCE {
+                        self.decides(Ok(Decided::Waits));
+                    }
                 }
             }
             let order = tokio::select! {
