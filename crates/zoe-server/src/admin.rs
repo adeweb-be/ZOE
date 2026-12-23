@@ -912,7 +912,8 @@ async fn drain(
 fn resume(storages: &[&Exported]) -> Result<Vec<Json>, Reply> {
     let busy = |name: &str| {
         let message = format!(
-            "the storage {name} drains, or the server gives its lead away: resume it after that"
+            "the storage {name} drains, or the server gives its lead away or closes its clients: \
+             resume it after that"
         );
         feed::refusal(Status::Conflict, "conflict", &message, Json::Null)
     };

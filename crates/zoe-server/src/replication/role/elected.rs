@@ -443,10 +443,6 @@ impl Role {
     /// Close the ports and the connections of the clients. The stores still
     /// lead.
     async fn closes(&self, storages: &[Arc<NamedStorage>], serving: Box<dyn Serving>) {
-        // A storage in maintenance mode stays in it.
-        let serve: Vec<_> = (storages.iter())
-            .filter(|storage| storage.maintenance().serves())
-            .collect();
         self.shows(&Shown::Closed(NEITHER.to_owned()));
         // A commit that waits gets no reply. It stays in the store.
         let _ = self.quiet(storages, Duration::ZERO).await;
@@ -455,8 +451,9 @@ impl Role {
             Ok(())
         };
         let _ = self.on_host(close).await;
-        for storage in serve {
-            storage.maintenance().cancel();
+        // A storage that an operator put into maintenance mode stays in it.
+        for storage in storages {
+            storage.maintenance().keep();
         }
     }
 
