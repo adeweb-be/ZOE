@@ -25,6 +25,12 @@
 //!    (`notes`), or the whole state when notes are lost. The part ends
 //!    only when each commit that it gave is confirmed.
 //!
+//! A pack removes rows without a transaction, so the live part tells of each
+//! pack after its end (`Streamed::Packed`), and after each state, of the last
+//! pack again. Its place is after the last commit that the store held then,
+//! also one that waits for its confirmation: the pack kept what that commit
+//! links, and the watermark of the state comes before that commit.
+//!
 //! A standby applies the stream (`apply`).
 //!
 //! The caller lets no pack run while `Stream::is_live` is false: a pack
@@ -289,7 +295,7 @@ pub enum Streamed {
     },
     /// Rows outside a transaction.
     Rows(Rows),
-    /// A pack ended.
+    /// A pack ended, now or before the state of the stream.
     Packed {
         /// The tid of the pack.
         tid: Tid,
@@ -649,6 +655,7 @@ impl Store {
             if stream.pending.lost {
                 continue;
             }
+            self.pack_after_state(stream)?;
             // The commits after the snapshot keep their notes: the live part
             // can come too late for them.
             let after = stream
@@ -663,6 +670,28 @@ impl Store {
             };
             return Ok(State::new(tables, published, sections));
         }
+    }
+
+    /// Tell the reader of `stream` in the live part of the last pack that
+    /// ended: the state has its watermark, and the reader can have missed the
+    /// pack. A commit that waits for its confirmation is after the state, and
+    /// the pack kept what it links. So the reader packs after each commit that
+    /// the store holds now. A pack that did not end tells of itself at its
+    /// end.
+    fn pack_after_state(&self, stream: &mut Stream) -> Result<()> {
+        let tid = self.backend.pack_watermark()?;
+        let told = stream
+            .pending
+            .packed
+            .iter()
+            .any(|&(packed, ..)| packed >= tid);
+        if tid > Tid::ZERO && !told && self.packing.unended() != Some(tid) {
+            // No row tells if that pack collected garbage. The two servers
+            // have the same options.
+            let packed = (tid, self.pack_gc, self.last_committed());
+            stream.pending.packed.push_back(packed);
+        }
+        Ok(())
     }
 
     /// Return the transaction `txn` of the tables with its blob records and

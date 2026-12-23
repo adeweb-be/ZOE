@@ -148,6 +148,7 @@ impl Pack<'_> {
             let full = chunk.len() == KEPT_CHUNK;
             let mut previous = after;
             for (key, bytes) in &chunk {
+                self.look()?;
                 let (oid, tid) = format::split_record_key(key);
                 if previous.is_some_and(|previous| *key <= previous) {
                     return Err(ZoeError::CorruptRecord { oid, tid });

@@ -124,8 +124,9 @@ enum Phase {
 /// The packs that the leader ended and the standby must run now: the tid of
 /// each, and true when it collected garbage. The store holds each
 /// transaction that the pack of the leader saw. After an open, the first
-/// state asks for the last pack of the leader again, because a crash can
-/// have stopped it here.
+/// stream asks for the last pack of the leader again, because a crash can
+/// have stopped it here. `Store::missed_pack` gives the last one that did
+/// not end.
 pub type Packs = Vec<(Tid, bool)>;
 
 impl Apply {
@@ -322,7 +323,11 @@ impl Store {
         let mut packs = Packs::new();
         for part in parts {
             if let Streamed::Packed { tid, garbage } = part {
-                packs.push((tid, garbage));
+                // The leader tells of its last pack after each state.
+                if tid > self.packing.ended() {
+                    self.packing.owes(tid);
+                    packs.push((tid, garbage));
+                }
                 continue;
             }
             let mut ends = false;
@@ -353,15 +358,13 @@ impl Store {
             if ends {
                 let parts = std::mem::take(&mut apply.waiting);
                 let watermark = self.write_parts(apply, parts, true)?;
-                if apply.fresh {
+                if std::mem::take(&mut apply.fresh) {
                     // The leader gave what its pack left.
                     self.packing.end(watermark);
-                    apply.fresh = false;
-                } else if watermark > self.packing.ended() {
-                    // The state does not tell if that pack collected
-                    // garbage. The two servers have the same options.
-                    packs.push((watermark, self.pack_gc));
                 }
+                // `Packed` asks for that pack. A commit after the state can
+                // link an object that only the pack of the leader kept.
+                self.packing.owes(watermark);
                 (apply.phase, apply.size) = (Phase::Live, 0);
             }
         }

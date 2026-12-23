@@ -26,7 +26,9 @@
 //! the same choice of garbage, on a thread of its own. An index that did not
 //! read a delta yet holds the pack back, so the pack runs again until the
 //! store reached the tid. A pack waits until the clients of the read port see
-//! its tid: it removes what they read before it.
+//! its tid: it removes what they read before it. The end of the task ends a
+//! pack at once, also in its mark, so a promotion does not wait for it. The
+//! first stream after an open asks for the last pack of the leader again.
 //!
 //! **The sweep.** The rounds of the sweep of a server run on the store too
 //! (`protocol::sweep`), on a thread of their own. They remove the expired
@@ -34,7 +36,8 @@
 //! retention windows that are due. A round ends before its store closes.
 //!
 //! **A new copy.** The leader answers `copy` when a pack removed what the
-//! standby misses. Then the task closes the store and puts an empty standby
+//! standby misses, and `terms::next_step` gives one to a store that packed
+//! more than its leader. Then the task closes the store and puts an empty standby
 //! of the same leader in its place (`Opens::Copies`). After an apply that
 //! failed, the task opens the store again.
 //!
@@ -272,7 +275,7 @@ pub(crate) struct Opened {
     /// Gives the signal `closing`.
     close: watch::Sender<bool>,
     /// The close of the store. A pack or a round of the sweep that runs
-    /// then ends after its step.
+    /// then ends after its step, and a pack ends in its mark too.
     closing: Stopping,
     /// Each piece of work on the store for a standby holds a share.
     work: Arc<()>,
@@ -296,7 +299,8 @@ impl Opened {
     }
 
     /// End what runs beside the store for a standby, and wait for it. A pack
-    /// and a round of the sweep end after their step. The store stays open,
+    /// ends in its mark or after its step, and a round of the sweep after its
+    /// step. An apply ends with the parts that it holds. The store stays open,
     /// and so do the connections of the read port.
     pub(crate) async fn rests(&self, runtime: &dyn Runtime) {
         self.signal();
@@ -590,7 +594,8 @@ impl Standby {
                     tracing::warn!(
                         storage = self.name.as_str(),
                         peer = self.peer.as_str(),
-                        "the leader packed what the standby misses: a new copy replaces the store"
+                        "the store cannot go on after a pack of the leader or of its own: a new \
+                         copy replaces the store"
                     );
                     return true;
                 }
@@ -1022,7 +1027,9 @@ fn pack(
     let store = storage.store();
     let report = match store.pack_as(tid, garbage, || closing.is_set()) {
         Ok(report) => report,
-        // The next open runs it again.
+        // The next stream asks for the pack again. A store that takes the lead
+        // does not end it, and keeps its watermark. Its old leader then takes
+        // a new copy when it packed more (`terms::next_step`).
         Err(ZoeError::Closed) if closing.is_set() => return Ok(true),
         Err(error) => return Err(error),
     };
@@ -1046,7 +1053,7 @@ mod tests {
     use std::time::Instant;
 
     use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-    use zoe_core::testing::commit;
+    use zoe_core::testing::{commit, commit_root};
     use zoe_core::{Flavour, Options, Standby as State};
     use zoe_vectors::index::IndexCounts;
     use zoe_vectors::{Embedder, Settings, policy};
@@ -1359,6 +1366,41 @@ mod tests {
         assert_eq!(reading.shown(), (tids[1], tids[1]));
         assert!(!closing.is_closed());
         assert_eq!(reading.closes(), closes);
+    }
+
+    /// A server that takes the lead waits for the thread of the pack. The
+    /// stop comes in the mark: no step ran, and the store is as before.
+    #[test]
+    fn a_pack_of_a_standby_that_closes_ends_in_its_mark() {
+        let dir = fresh_dir("standby-mark");
+        let storage = storage(&dir.join("standby"), None);
+        let store = storage.store();
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        // The mark reads the key of each object, and looks at the stop after
+        // each 1,024 of them.
+        let garbage = 1..=5_000;
+        for oid in garbage.clone() {
+            txn.store(Oid(oid), Tid::ZERO, b"garbage").unwrap();
+        }
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        let last = commit_root(store);
+        let held = || {
+            let left = garbage.clone().filter(|&oid| store.load(Oid(oid)).is_ok());
+            left.count()
+        };
+
+        let (close, closing) = Stopping::new();
+        close.send_replace(true);
+        assert!(pack(&storage, (last, true), &closing).unwrap());
+        assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
+        assert_eq!(store.open_pack(), None);
+        assert_eq!(held(), 5_000);
+        // The next pack does the work.
+        let (_close, closing) = Stopping::new();
+        assert!(pack(&storage, (last, true), &closing).unwrap());
+        assert_eq!(store.pack_watermark().unwrap(), last);
+        assert_eq!(held(), 0);
     }
 
     /// A server without a store that the task can open again.
