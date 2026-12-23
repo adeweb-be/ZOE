@@ -464,8 +464,10 @@ pub(super) async fn pack(mut actor: Actor, back: Option<Duration>) {
     {
         let mut state = actor.shared.lock();
         // A pack that stopped leaves rows that the pack of the other server
-        // removes.
-        state.pair.cut_pack = packed.is_err();
+        // removes. Only a pack at the last tid is sure to remove them: a
+        // pack before the tid of the last one does nothing.
+        let repairs = packed.is_ok() && back.is_none();
+        state.pair.cut_pack = packed.is_err() || (state.pair.cut_pack && !repairs);
         state.pair.packers.remove(&actor.id);
         let how = if packed.is_ok() {
             "a pack"

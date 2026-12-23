@@ -922,6 +922,12 @@ impl Driver {
         let seen = std::mem::take(&mut state.pair.seen);
         let mut faults = std::mem::take(&mut self.faults);
         faults.extend(seen.faults.iter().cloned());
+        if state.stale_reads > 0 {
+            let reads = state.stale_reads;
+            faults.push(format!(
+                "{reads} loads gave an older record than a load before"
+            ));
+        }
         faults.extend(seen.check(&self.history));
         for snapshot in &self.snapshots {
             faults.extend(seen.check_snapshot(snapshot, &self.history));
