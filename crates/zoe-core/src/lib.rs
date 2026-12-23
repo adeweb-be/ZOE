@@ -52,7 +52,7 @@ pub use fork::ForkInfo;
 pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
 pub use format::vectors::{Components as VectorComponents, Encoding as VectorEncoding, Vector};
 pub use format::window::{WindowHeader, WindowState};
-pub use format::{Codec, Compression};
+pub use format::{Codec, Compression, FORMAT_NAME};
 pub use guard::SizeLimit;
 pub use kv::{
     DurableRow, Flavour, KvCheck, KvFinding, MAX_TTL_SECONDS, SCAN_BYTES, SCAN_LIMIT,

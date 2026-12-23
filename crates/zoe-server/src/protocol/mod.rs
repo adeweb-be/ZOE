@@ -64,9 +64,10 @@ use zoe_wire::PROTOCOL;
 
 use crate::runtime::{BoxFuture, Runtime, Tokio};
 
+pub(crate) use message::decode_value;
 use newcomer::Newcomer;
 use pipeline::Calls;
-pub(crate) use pipeline::{Pool, server_threads};
+pub(crate) use pipeline::{Place, Places, Pool, server_threads};
 pub(crate) use progress::{Counted, Taken};
 pub(crate) use resolution::ResolutionLog;
 use sending::{Closing, Sending};

@@ -13,7 +13,10 @@ use crate::types::Tid;
 use crate::{mark, outbox};
 
 /// The most rows of one read of a table.
-const CHUNK: usize = 64;
+const MOST_ROWS: usize = 256;
+
+/// A read of more bytes than this makes the next read shorter.
+const LARGE_READ: usize = 1 << 20;
 
 /// A table, or a part of it, that a state gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +83,9 @@ pub(super) struct State {
     after: Option<Vec<u8>>,
     /// True before the first rows of the first section.
     first: bool,
+    /// The rows of the next read. Large rows make it small, so a read does
+    /// not hold many large rows.
+    chunk: usize,
 }
 
 impl State {
@@ -90,6 +96,7 @@ impl State {
             sections,
             after: None,
             first: true,
+            chunk: 1,
         }
     }
 
@@ -140,11 +147,16 @@ impl State {
         };
         let name = name.map(utf8).transpose()?;
         let (items, more) = self.read(section)?;
+        let size = items.iter().map(Item::size).sum::<usize>();
+        self.chunk = if size > LARGE_READ {
+            (self.chunk / 2).max(1)
+        } else {
+            (self.chunk * 2).min(MOST_ROWS)
+        };
         // The first rows replace those of the reader, also when there are
         // none. The messages after a tid add to them.
         let adds = matches!(section, Section::Outbox(after) if *after != Tid::ZERO);
         if self.first || !items.is_empty() {
-            let size = items.iter().map(Item::size).sum::<usize>();
             let rows = Rows {
                 of,
                 name,
@@ -177,7 +189,7 @@ impl State {
                     _ => from,
                 };
                 let to = end.as_ref().map(Vec::as_slice);
-                let rows = tables.kv_rows(*flavour, from, to, CHUNK)?;
+                let rows = tables.kv_rows(*flavour, from, to, self.chunk)?;
                 let read = rows.len();
                 for (row, bytes) in rows {
                     items.push(namespace_row(*flavour, &row, Some(&bytes), frames)?);
@@ -186,7 +198,7 @@ impl State {
                 read
             }
             Section::Outbox(after) => {
-                let rows = tables.outbox_rows(from, Unbounded, CHUNK, true)?;
+                let rows = tables.outbox_rows(from, Unbounded, self.chunk, true)?;
                 let read = rows.len();
                 for (key, bytes) in rows {
                     self.after(&key, &last, || outbox::corrupt_message(&key))?;
@@ -203,7 +215,7 @@ impl State {
                 return Ok((consumers(tables, tables.last_tid())?.items, false));
             }
             Section::Marks => {
-                let rows = tables.mark_rows(from, Unbounded, CHUNK)?;
+                let rows = tables.mark_rows(from, Unbounded, self.chunk)?;
                 let read = rows.len();
                 for (key, bytes) in rows {
                     self.after(&key, &last, || mark::corrupt_mark(&key))?;
@@ -218,7 +230,7 @@ impl State {
                     .as_ref()
                     .and_then(|key| key.as_slice().try_into().ok());
                 let from = from.as_ref().map_or(Unbounded, Excluded);
-                let rows = tables.kept_rows(from, Unbounded, CHUNK)?;
+                let rows = tables.kept_rows(from, Unbounded, self.chunk)?;
                 let read = rows.len();
                 for (key, bytes) in rows {
                     let (oid, tid) = format::split_record_key(&key);
@@ -244,7 +256,7 @@ impl State {
         if last.is_some() {
             self.after = last;
         }
-        Ok((items, read == CHUNK))
+        Ok((items, read == self.chunk))
     }
 
     /// Check that `key` is after the key before it: `last` of this read, or

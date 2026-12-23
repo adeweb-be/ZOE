@@ -279,6 +279,8 @@ pub(crate) struct Metrics {
     pub(crate) feed_clients: AtomicU64,
     /// The messages that the streams of the feed of the storage wrote.
     pub(crate) feed_messages: AtomicU64,
+    /// The open streams of the replication port of the storage.
+    pub(crate) replication_streams: AtomicU64,
     /// The locks held longer than `lock-warn`.
     pub(crate) long_locks: AtomicU64,
     /// The transactions open longer than `transaction-warn`.
@@ -569,6 +571,7 @@ impl Default for Metrics {
             shadow_verifications: Default::default(),
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
+            replication_streams: AtomicU64::new(0),
             long_locks: AtomicU64::new(0),
             slow_transactions: AtomicU64::new(0),
             scrub_frames: AtomicU64::new(0),
@@ -1083,6 +1086,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "counter",
         "The number of messages that the streams of the feed of the storage wrote, without the heartbeats.",
         &|s| get(&s.metrics.feed_messages),
+    );
+    scalar(
+        &mut out,
+        "zoe_replication_streams",
+        "gauge",
+        "The number of open streams of the storage on the replication port: a standby or a backup.",
+        &|s| get(&s.metrics.replication_streams),
     );
     scalar(
         &mut out,

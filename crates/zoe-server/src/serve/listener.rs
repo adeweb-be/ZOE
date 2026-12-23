@@ -267,7 +267,7 @@ pub(super) async fn accept(
 /// count starts before the spawn, so a stop waits for the connection. A
 /// drain that drops the task of the connection through `stopping` drops
 /// it as the stop of the runtime does.
-fn spawn_counted(
+pub(super) fn spawn_counted(
     tasks: &Arc<Tasks>,
     stopping: Stopping,
     connection: impl Future<Output = ()> + Send + 'static,
