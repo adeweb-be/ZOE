@@ -1755,6 +1755,28 @@ impl Driver {
         }
     }
 
+    /// Return the end of the trace of each client that runs. It shows what a
+    /// client waits for, also when the others went on for a long time.
+    fn waiting(&self) -> String {
+        const LINES: usize = 25;
+        let state = self.shared.lock();
+        let mut text = format!("{} clients run", state.pair.running);
+        for client in 1..=self.clients {
+            let name = format!("c{client}");
+            let of = |line: &&String| {
+                let mut words = line.split([' ', '>', ':', ',']);
+                words.any(|word| word == name)
+            };
+            let lines: Vec<&String> = state.trace.iter().filter(of).collect();
+            if lines.last().is_some_and(|line| !line.ends_with("is done")) {
+                for line in &lines[lines.len().saturating_sub(LINES)..] {
+                    text += &format!("\n{line}");
+                }
+            }
+        }
+        text
+    }
+
     /// Fail the run with `why`, the state of both servers and the end of the
     /// trace.
     fn fail(&self, why: &str) -> ! {
@@ -1801,8 +1823,7 @@ impl Driver {
             }
             text += "\n";
         }
-        let running = self.shared.lock().pair.running;
-        panic!("{text}{running} clients run\n{}", self.executor.tail());
+        panic!("{text}{}\n{}", self.waiting(), self.executor.tail());
     }
 }
 
