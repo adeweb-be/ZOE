@@ -17,7 +17,7 @@
 use rmpv::Value;
 use zoe_core::{
     BlobRecord, Commit, ConsumerState, DurableRow, Flavour, Identity, Item, LiveText, Mark, Oid,
-    Rows, RowsOf, Term, TextDelta, Tid,
+    Rows, RowsOf, Standby, Term, TextDelta, Tid,
 };
 use zoe_wire::frame::{self, TooLong};
 use zoe_wire::{p64, u64_of};
@@ -49,6 +49,9 @@ pub(crate) enum FromReader {
     Hello(Hello),
     /// The number of the last message that the reader made durable.
     Confirm(u64),
+    /// A standby in sync asks for the lead. The leader answers with `yours`
+    /// or `stays`.
+    Lead,
 }
 
 /// The first message of a reader.
@@ -69,6 +72,10 @@ pub(crate) struct Hello {
     pub(crate) last: Tid,
     /// True for a standby. A backup is none, so no commit waits for it.
     pub(crate) standby: bool,
+    /// True for a server that asks its peer for the state of its store, and
+    /// wants no stream. The answer is always a refusal, whose code is the
+    /// role of the server.
+    pub(crate) asks: bool,
 }
 
 /// The answer to `hello`.
@@ -76,7 +83,8 @@ pub(crate) struct Hello {
 pub(crate) struct Welcome {
     /// The version of the stream.
     pub(crate) version: u64,
-    /// The identity of the store of the leader. A refusal has none.
+    /// The identity of the store of the leader. A server without a store
+    /// has none, and a refusal that read no store neither.
     pub(crate) identity: Option<Identity>,
     /// Each term of the leader with the last tid before it, in rising
     /// order.
@@ -87,6 +95,10 @@ pub(crate) struct Welcome {
     pub(crate) watermark: Tid,
     /// True when the store of the leader is encrypted.
     pub(crate) encrypted: bool,
+    /// The row `standby` of the store of the server.
+    pub(crate) standby: Option<Standby>,
+    /// The row `solo` of the store of the server.
+    pub(crate) solo: Option<Tid>,
     /// What follows.
     pub(crate) follows: Follows,
 }
@@ -167,6 +179,11 @@ pub(crate) enum FromLeader {
     },
     /// The last published tid of the leader.
     Beat(Tid),
+    /// The answer to `lead`: the store of the leader is a standby now, and
+    /// ends at this tid.
+    Yours(Tid),
+    /// The answer to `lead`: the leader keeps the lead, for this reason.
+    Stays(String),
 }
 
 /// Return the messages of `commit`: one, or several for a large
@@ -266,9 +283,11 @@ impl FromReader {
                     ("term", hello.term.into()),
                     ("last", p64(hello.last.0)),
                     ("standby", hello.standby.into()),
+                    ("asks", hello.asks.into()),
                 ]),
             ]),
             Self::Confirm(number) => Value::Array(vec!["confirm".into(), number.into()]),
+            Self::Lead => Value::Array(vec!["lead".into()]),
         };
         encode(&value)
     }
@@ -288,9 +307,14 @@ impl FromReader {
                     term: number(map.take("term")?)?,
                     last: Tid(id(&map.take("last")?)?),
                     standby: boolean(&map.take("standby")?)?,
+                    asks: match map.optional("asks") {
+                        Value::Nil => false,
+                        asks => boolean(&asks)?,
+                    },
                 })
             }
             "confirm" => Self::Confirm(fields.number()?),
+            "lead" => Self::Lead,
             _ => return Err("the kind of the message is unknown".to_owned()),
         };
         fields.end()?;
@@ -350,6 +374,8 @@ impl FromLeader {
                 vec!["packed".into(), p64(tid.0), garbage.into()]
             }
             Self::Beat(tid) => vec!["beat".into(), p64(tid.0)],
+            Self::Yours(tid) => vec!["yours".into(), p64(tid.0)],
+            Self::Stays(reason) => vec!["stays".into(), reason.into()],
         })
     }
 
@@ -405,6 +431,8 @@ impl FromLeader {
                 garbage: fields.boolean()?,
             },
             "beat" => Self::Beat(fields.tid()?),
+            "yours" => Self::Yours(fields.tid()?),
+            "stays" => Self::Stays(fields.text()?),
             _ => return Err("the kind of the message is unknown".to_owned()),
         };
         fields.end()?;
@@ -435,6 +463,8 @@ impl Welcome {
             ("last", p64(self.last.0)),
             ("watermark", p64(self.watermark.0)),
             ("encrypted", self.encrypted.into()),
+            ("standby", standby(self.standby)),
+            ("solo", self.solo.map_or(Value::Nil, |tid| p64(tid.0))),
             ("follows", Value::Array(follows)),
         ])
     }
@@ -471,6 +501,11 @@ impl Welcome {
             last: Tid(id(&map.take("last")?)?),
             watermark: Tid(id(&map.take("watermark")?)?),
             encrypted: boolean(&map.take("encrypted")?)?,
+            standby: standby_of(map.optional("standby"))?,
+            solo: match map.optional("solo") {
+                Value::Nil => None,
+                tid => Some(Tid(id(&tid)?)),
+            },
             follows: what,
         })
     }
@@ -493,6 +528,25 @@ fn identity(identity: Option<Identity>) -> Value {
     identity.map_or(Value::Nil, |identity| {
         Value::Binary(identity.as_bytes().to_vec())
     })
+}
+
+fn standby(standby: Option<Standby>) -> Value {
+    match standby {
+        None => Value::Nil,
+        Some(Standby::Copying) => "copying".into(),
+        Some(Standby::Complete) => "complete".into(),
+    }
+}
+
+fn standby_of(value: Value) -> Result<Option<Standby>, String> {
+    if value.is_nil() {
+        return Ok(None);
+    }
+    match text(value)?.as_str() {
+        "copying" => Ok(Some(Standby::Copying)),
+        "complete" => Ok(Some(Standby::Complete)),
+        _ => Err("the state of a standby is unknown".to_owned()),
+    }
 }
 
 fn table(of: RowsOf) -> &'static str {
@@ -917,6 +971,11 @@ impl Map {
         at.map(|at| self.0.swap_remove(at).1)
             .ok_or_else(|| format!("the key {key} is missing"))
     }
+
+    /// Take the value of `key`, and nil when the sender does not give it.
+    fn optional(&mut self, key: &str) -> Value {
+        self.take(key).unwrap_or(Value::Nil)
+    }
 }
 
 #[cfg(test)]
@@ -1041,6 +1100,8 @@ mod tests {
             last: Tid(10),
             watermark: Tid(4),
             encrypted: true,
+            standby: Some(Standby::Copying),
+            solo: Some(Tid(6)),
             follows,
         })
     }
@@ -1089,6 +1150,8 @@ mod tests {
                 garbage: false,
             },
             FromLeader::Beat(Tid(1)),
+            FromLeader::Yours(Tid(9)),
+            FromLeader::Stays("a reason".to_owned()),
         ]
     }
 
@@ -1102,12 +1165,14 @@ mod tests {
                 term: 2,
                 last: Tid(7),
                 standby: true,
+                asks: true,
             })
         };
         vec![
             hello(None),
             hello(Some(Identity::from_bytes([9; 16]))),
             FromReader::Confirm(u64::MAX),
+            FromReader::Lead,
         ]
     }
 
@@ -1127,6 +1192,9 @@ mod tests {
         for message in of_reader() {
             let frame = message.clone().frame().unwrap();
             assert_eq!(FromReader::decode(payload(&frame)), Ok(message));
+        }
+        for state in [None, Some(Standby::Copying), Some(Standby::Complete)] {
+            assert_eq!(standby_of(standby(state)), Ok(state));
         }
         let tables = [
             RowsOf::Ephemeral,
@@ -1184,7 +1252,7 @@ mod tests {
         let Ok(FromReader::Hello(hello)) = FromReader::decode(payload(&frame)) else {
             panic!("a hello");
         };
-        assert_eq!(hello.version, 9);
+        assert_eq!((hello.version, hello.asks), (9, false));
     }
 
     #[test]

@@ -23,11 +23,19 @@ use zoe_client::{Endpoint, Tls, TlsOptions};
 use zoe_core::{Commit, Item, Oid, Streamed, Tid};
 use zoe_wire::frame::{self, RESERVE};
 
-use super::message::{Follows, FromLeader, FromReader, Head, Hello, OLDEST, VERSION, Welcome};
+use super::message::{
+    Follows, FromLeader, FromReader, Head, Hello, OLDEST, Refusal, VERSION, Welcome,
+};
 use crate::runtime::{Runtime, Tokio};
 
-/// The longest time of the connection and of its TLS handshake.
+/// The longest time of a connection of a backup to one address, with its TLS
+/// handshake.
 const CONNECT: Duration = Duration::from_secs(30);
+
+/// The longest time of a connection of a server to one address of its peer,
+/// with its TLS handshake. After a break of the network, a try can hang. The
+/// leader goes alone meanwhile, so the next try must come before that.
+pub(super) const TRY: Duration = Duration::from_secs(3);
 
 /// The longest time without a byte of the leader, and the longest write to
 /// it.
@@ -47,6 +55,10 @@ pub(crate) enum Part {
     Streamed(Streamed),
     /// The last published tid of the leader.
     Beat(Tid),
+    /// The leader gave the lead away. Its store ends at this tid.
+    Yours(Tid),
+    /// The leader keeps the lead, for this reason.
+    Stays(String),
 }
 
 /// Return where to connect for `address`, a `HOST:PORT`: each address that
@@ -70,21 +82,21 @@ pub(crate) fn endpoints(address: &str, tls: Option<&TlsOptions>) -> Result<Vec<E
 }
 
 /// Connect to the first of `endpoints` that takes the connection, with its
-/// TLS handshake.
+/// TLS handshake, within `limit` for each of them.
 ///
 /// The endpoints are the addresses of one server. A name such as
 /// `localhost` can resolve to an IPv6 and an IPv4 address, and the server
 /// listens on one of them only.
-pub(crate) async fn connect(endpoints: &[Endpoint]) -> Result<Box<dyn Stream>, String> {
+pub(crate) async fn connect(
+    endpoints: &[Endpoint],
+    limit: Duration,
+) -> Result<Box<dyn Stream>, String> {
     let mut failed = "the server has no address".to_owned();
     for endpoint in endpoints {
-        failed = match timeout(CONNECT, endpoint.connect(&Network)).await {
+        failed = match timeout(limit, endpoint.connect(&Network)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => format!("cannot connect: {error}"),
-            Err(_) => format!(
-                "the connection took more than {} seconds",
-                CONNECT.as_secs()
-            ),
+            Err(_) => format!("the connection took more than {} seconds", limit.as_secs()),
         };
     }
     Err(failed)
@@ -120,6 +132,11 @@ impl Confirms {
         self.send(FromReader::Confirm(number)).await
     }
 
+    /// Ask the leader for the lead.
+    pub(crate) async fn lead(&mut self) -> Result<(), String> {
+        self.send(FromReader::Lead).await
+    }
+
     async fn send(&mut self, message: FromReader) -> Result<(), String> {
         let frame = message.frame().map_err(|error| error.to_string())?;
         let sent = async {
@@ -133,21 +150,36 @@ impl Confirms {
     }
 }
 
+/// Return `welcome` unless it refuses the reader. The error gives the text
+/// of the refusal.
+fn accepted(welcome: Welcome) -> Result<Welcome, String> {
+    match welcome.follows {
+        Follows::Refused(refusal) => Err(refused(&refusal)),
+        _ => Ok(welcome),
+    }
+}
+
+/// Return the text of `refusal` for a person.
+pub(super) fn refused(refusal: &Refusal) -> String {
+    format!("the server refuses the stream: {}", refusal.text)
+}
+
 impl Reader {
     /// Connect to the server that has the addresses `endpoints`, and start
-    /// the stream as `start` does, for a reader that confirms nothing.
+    /// the stream as `start` does, for a reader that confirms nothing. A
+    /// `welcome` that refuses the reader is an error.
     pub(crate) async fn open(
         endpoints: &[Endpoint],
         hello: Hello,
     ) -> Result<(Self, Welcome), String> {
-        let stream = connect(endpoints).await?;
+        let stream = connect(endpoints, CONNECT).await?;
         let (reader, _, welcome) = Self::start(stream, hello, Arc::new(Tokio)).await?;
-        Ok((reader, welcome))
+        Ok((reader, accepted(welcome)?))
     }
 
-    /// Send `hello` on `stream` and return the stream with its `welcome`. A
-    /// `welcome` that refuses the reader is an error, and so is a version of
-    /// the stream that this build does not read.
+    /// Send `hello` on `stream` and return the stream with its `welcome`,
+    /// also one that refuses the reader. A version of the stream that this
+    /// build does not read is an error.
     pub(crate) async fn start(
         stream: Box<dyn Stream>,
         hello: Hello,
@@ -168,10 +200,8 @@ impl Reader {
             FromLeader::Welcome(welcome) => welcome,
             _ => return Err("the server sent no welcome".to_owned()),
         };
-        if let Follows::Refused(refusal) = welcome.follows {
-            return Err(format!("the server refuses the stream: {}", refusal.text));
-        }
-        if !(OLDEST..=VERSION).contains(&welcome.version) {
+        let refuses = matches!(welcome.follows, Follows::Refused(_));
+        if !refuses && !(OLDEST..=VERSION).contains(&welcome.version) {
             return Err(format!(
                 "the server speaks the version {} of the stream, and this build reads the \
                  versions {OLDEST} to {VERSION}",
@@ -215,6 +245,8 @@ impl Reader {
                 Part::Streamed(Streamed::Packed { tid, garbage })
             }
             FromLeader::Beat(last) => Part::Beat(last),
+            FromLeader::Yours(last) => Part::Yours(last),
+            FromLeader::Stays(reason) => Part::Stays(reason),
             FromLeader::Welcome(_) => return Err("the server sent a second welcome".to_owned()),
             _ => return Err("a part of a transaction has no first part".to_owned()),
         })
@@ -341,6 +373,7 @@ mod tests {
             term: 0,
             last: Tid::ZERO,
             standby: false,
+            asks: false,
         };
         let error = Reader::open(&endpoints, hello).await.err().unwrap();
         assert!(!error.starts_with("cannot connect"), "{error}");

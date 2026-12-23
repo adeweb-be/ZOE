@@ -72,6 +72,7 @@ async fn read(
         term: 0,
         last: backup.after(),
         standby: false,
+        asks: false,
     };
     let (mut reader, welcome) = Reader::open(endpoints, hello).await.map_err(failed)?;
     let source = Source {
@@ -101,7 +102,10 @@ async fn read(
                 }
             }
             // The leader runs no pack before the end of the state.
-            Part::Streamed(Streamed::Packed { .. }) | Part::Beat(_) => {}
+            Part::Streamed(Streamed::Packed { .. })
+            | Part::Beat(_)
+            | Part::Yours(_)
+            | Part::Stays(_) => {}
         }
     }
 }

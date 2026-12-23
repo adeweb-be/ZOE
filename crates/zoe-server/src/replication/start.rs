@@ -8,13 +8,18 @@
 //! | The stores of the server | The peer | The step |
 //! | --- | --- | --- |
 //! | one has the row `standby` | any | `Follow`: the server never leads without a promotion |
+//! | all are empty | any | `Copy`: of two empty servers, none leads without a promotion |
+//! | none has a term, and one holds a transaction | does not answer | `Lead`: it never had a peer, so nobody replaced it |
 //! | any | does not answer | `Wait` |
-//! | all are empty | all its stores are empty | `Wait` |
-//! | all are empty | has a store | `Copy` |
 //! | one has a lower term than the same store of the peer | | `Return` |
 //! | one is empty | has this store | `Wait` |
 //! | one has the term of the same store of the peer | has no row `standby` in this store | `Wait`: both servers could lead |
 //! | else | | `Lead` |
+//!
+//! The first leader of a pair starts the term 1. So each store of a pair has
+//! a term, and a store without one never had a peer. That is why the third
+//! row can lead without an answer: a person who adds `--peer` to a server
+//! can start it before the second server exists.
 //!
 //! `Lead` needs more than a peer without a higher term. Two copies of one
 //! store have the same terms, and so can two servers that a person promoted
@@ -79,9 +84,9 @@ pub(crate) struct Storage {
 /// What the server does with all its storages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
-    /// Lead in this term, the highest one of the stores. A store with a
-    /// lower term gets this one first (`Store::promote`). The term 0 is the
-    /// time before the first promotion, and no store gets it.
+    /// Lead in this term, the highest one of the stores, or 1 for the first
+    /// leader. A store with a lower term gets this one first
+    /// (`Store::promote`).
     Lead { term: u64 },
     /// Follow the peer when it leads. The stores are standbys.
     Follow,
@@ -99,19 +104,22 @@ pub(crate) fn start(storages: &[Storage]) -> Start {
     if storages.iter().any(|storage| storage.own.standby.is_some()) {
         return Start::Follow;
     }
+    if storages.iter().all(|storage| storage.own.is_empty()) {
+        return Start::Copy;
+    }
+    let term = storages.iter().map(|storage| storage.own.term).max();
+    let lead = Start::Lead {
+        term: term.unwrap_or(0).max(1),
+    };
+    if term == Some(0) && storages.iter().all(|storage| storage.peer.is_none()) {
+        return lead;
+    }
     let mut both = Vec::with_capacity(storages.len());
     for storage in storages {
         let Some(peer) = storage.peer else {
             return Start::Wait("the peer does not answer");
         };
         both.push((storage.own, peer));
-    }
-    if both.iter().all(|(own, _)| own.is_empty()) {
-        return if both.iter().all(|(_, peer)| peer.is_empty()) {
-            Start::Wait("the stores of both servers are empty")
-        } else {
-            Start::Copy
-        };
     }
     if both.iter().any(|(own, peer)| peer.term > own.term) {
         return Start::Return;
@@ -128,10 +136,7 @@ pub(crate) fn start(storages: &[Storage]) -> Start {
     {
         return Start::Wait("both servers led in the same term, or never had a peer");
     }
-    let terms = both.iter().map(|(own, _)| own.term);
-    Start::Lead {
-        term: terms.max().unwrap_or(0),
-    }
+    lead
 }
 
 /// Return the term that a promotion starts in each store of `storages`: the
@@ -194,6 +199,11 @@ mod tests {
         start(&storages.iter().map(storage).collect::<Vec<_>>())
     }
 
+    /// The step of a server with the store `own` and a silent peer.
+    fn alone(own: Held) -> Start {
+        start(&[Storage { own, peer: None }])
+    }
+
     fn waits(step: Start, reason: &str) {
         match step {
             Start::Wait(text) => assert!(text.contains(reason), "{text:?} is not {reason:?}"),
@@ -208,10 +218,10 @@ mod tests {
             for peer in [EMPTY, led(0), led(1), led(2), follower(1), follower(2)] {
                 assert_eq!(step(&[(own, peer)]), Start::Follow);
             }
-            assert_eq!(start(&[Storage { own, peer: None }]), Start::Follow);
+            assert_eq!(alone(own), Start::Follow);
         }
         // No such row, and a peer without a higher term.
-        assert_eq!(step(&[(led(0), EMPTY)]), Start::Lead { term: 0 });
+        assert_eq!(step(&[(led(0), EMPTY)]), Start::Lead { term: 1 });
         for peer in [EMPTY, part(1), follower(1), follower(0), led(0)] {
             assert_eq!(step(&[(led(1), peer)]), Start::Lead { term: 1 });
         }
@@ -222,14 +232,15 @@ mod tests {
             assert_eq!(step(&[(led(0), peer)]), Start::Return);
         }
         // An empty server.
-        for peer in [led(0), led(1), follower(1), part(0)] {
+        for peer in [EMPTY, led(0), led(1), follower(1), part(0)] {
             assert_eq!(step(&[(EMPTY, peer)]), Start::Copy);
         }
-        waits(step(&[(EMPTY, EMPTY)]), "are empty");
         // No answer.
-        for own in [EMPTY, led(0), led(1)] {
-            waits(start(&[Storage { own, peer: None }]), "does not answer");
-        }
+        assert_eq!(alone(EMPTY), Start::Copy);
+        assert_eq!(alone(led(0)), Start::Lead { term: 1 });
+        waits(alone(led(1)), "does not answer");
+        // The first leader stopped before its first commit.
+        waits(alone(Held { term: 1, ..EMPTY }), "does not answer");
     }
 
     #[test]
@@ -289,6 +300,10 @@ mod tests {
             peer: Some(follower(1)),
         };
         waits(start(&[answered, silent]), "does not answer");
+        // No store has a term, and the peer does not serve one of them.
+        let never = |peer| Storage { own: led(0), peer };
+        waits(start(&[never(Some(EMPTY)), never(None)]), "does not answer");
+        assert_eq!(start(&[never(None), never(None)]), Start::Lead { term: 1 });
     }
 
     /// Each value of a store with a term up to 2.
@@ -391,6 +406,7 @@ mod tests {
                 term: 1,
                 last: own.last,
                 standby: true,
+                asks: false,
             };
             let follows = answer(&new.terms, &hello, |tid| Ok::<_, ()>(tid == new.last)).unwrap();
             let welcome = Welcome {
@@ -400,6 +416,8 @@ mod tests {
                 last: new.last,
                 watermark: new.watermark,
                 encrypted: false,
+                standby: None,
+                solo: None,
                 follows,
             };
             assert_eq!(next_step(&own, &welcome), Step::Cut(own.last));

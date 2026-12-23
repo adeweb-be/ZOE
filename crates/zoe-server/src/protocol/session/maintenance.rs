@@ -275,6 +275,14 @@ impl Maintenance {
         Ok(())
     }
 
+    /// Serve again, also when a drain runs. That drain ends without a
+    /// report. A server that keeps the lead calls it after a drain that did
+    /// not end in time (ADR 0075, section 6).
+    pub(crate) fn cancel(&self) {
+        self.lock().mode = Mode::Serving;
+        self.notify();
+    }
+
     /// Run `drain` of `enter` to its end: wait for the voted transactions,
     /// close the connections, wait until no connection is left, and check
     /// the store. Return the report. `store` is the store of the storage,

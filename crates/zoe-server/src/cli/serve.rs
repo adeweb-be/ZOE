@@ -1744,13 +1744,16 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(admin) = server.admin_addr() {
         writeln!(out, "admin {admin}")?;
     }
-    if let Some(mcp) = server.mcp_addr() {
-        writeln!(out, "mcp {mcp}")?;
-    }
-    if let Some(replication) = server.replication_addr() {
-        writeln!(out, "replication {replication}")?;
-    }
     let peer = server.follows().map(str::to_owned);
+    // The log of a standby gives its other ports.
+    if peer.is_none() {
+        if let Some(mcp) = server.mcp_addr() {
+            writeln!(out, "mcp {mcp}")?;
+        }
+        if let Some(replication) = server.replication_addr() {
+            writeln!(out, "replication {replication}")?;
+        }
+    }
     server.serve_until_signal(|addr| {
         match peer {
             // A standby does not listen for clients.

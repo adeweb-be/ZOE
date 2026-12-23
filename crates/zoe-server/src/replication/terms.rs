@@ -13,7 +13,8 @@
 //! | ends after E | `cut` with E, or `copy` |
 //!
 //! The leader cannot go on from a tid that it does not hold, or that is
-//! before its pack watermark: then it gives `copy`.
+//! before its pack watermark: then it gives `copy`. A reader that does not
+//! give its identity has no term either: the leader answers it as a backup.
 //!
 //! **The reader decides** (`next_step`), because it alone knows what it can
 //! lose, and it alone has both lists of terms. The first row that holds
@@ -76,13 +77,14 @@ pub(crate) fn answer<E>(
     hello: &Hello,
     goes_on: impl Fn(Tid) -> Result<bool, E>,
 ) -> Result<Follows, E> {
-    if hello.standby && hello.term > last_term(terms) {
+    let standby = hello.standby && hello.identity.is_some();
+    if standby && hello.term > last_term(terms) {
         let text = "the store of the reader has a higher term: this server does not lead any more";
         return Ok(Follows::Refused(Refusal::new("term", text)));
     }
     let end = terms
         .iter()
-        .find(|term| hello.standby && term.term > hello.term)
+        .find(|term| standby && term.term > hello.term)
         .map_or(Tid::MAX, |term| term.before);
     let (from, follows) = if hello.last > end {
         (end, Follows::Cut(end))
@@ -206,6 +208,7 @@ mod tests {
                 term,
                 last: Tid(last),
                 standby,
+                asks: false,
             };
             let goes_on =
                 |tid: Tid| Ok::<_, ()>(self.watermark <= tid.0 && self.holds.contains(&tid.0));
@@ -226,6 +229,8 @@ mod tests {
                 last: Tid(*self.holds.last().unwrap()),
                 watermark: Tid(self.watermark),
                 encrypted: false,
+                standby: None,
+                solo: None,
                 follows,
             }
         }
