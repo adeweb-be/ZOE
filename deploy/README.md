@@ -2,12 +2,12 @@
 
 This directory holds the files that run `zoe serve`: the Tier 1 and Tier 2 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built, such as a Helm chart.
 
-The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md), [Deploy a pair on Kubernetes](../docs/guide/deploy-kubernetes-pair.md) and [Monitoring](../docs/guide/monitoring.md).
+The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md) and [Monitoring](../docs/guide/monitoring.md).
 
 | Path | Holds |
 | --- | --- |
 | `tier1/` | the Tier 1 manifests: one server as a StatefulSet |
-| `tier2/` | the Tier 2 manifests: a leader and a standby as a StatefulSet of two. The server does not take their options yet |
+| `tier2/` | the Tier 2 manifests: a leader and a standby as a StatefulSet of two |
 | `systemd/zoe.service` | the systemd unit of `zoe serve` on a host |
 | `supervisor/zoe.conf` | the supervisor program of `zoe serve` on a host |
 | `zoe.toml` | an example of the configuration file on a host |
@@ -49,11 +49,17 @@ The manifests hold no backup job. `zoe backup --path` opens the store itself, an
 
 ## Tier 2 on Kubernetes
 
-Tier 2 is a pair of `zoe serve`, a leader and a standby (ADR 0075). `zoe serve` does not have the options `peer`, `replication-listen` and `election` yet, so it refuses the configuration files of `tier2/`. The [guide of the pair](../docs/guide/deploy-kubernetes-pair.md) describes the objects, the Lease and the clients. Three choices of the manifests need their reason here:
+Tier 2 is a pair of `zoe serve`, a leader and a standby (ADR 0075). It has the objects, the names and the labels of Tier 1, and `tier2/rbac.yaml` with the right on the Lease `zoe`, which decides who leads. [The guide](../docs/guide/deploy-kubernetes.md#a-pair-of-servers) gives the steps, the clients and the failover. The manifests differ from Tier 1 where the pair needs it:
 
-- **A configuration file for each pod.** The two pods share one template, and each one needs the address of the other. `ZOE_CONFIG` holds `$(POD_NAME)`, which Kubernetes replaces, so each pod reads its own file. The image needs no shell.
-- **`podManagementPolicy: Parallel`.** With `OrderedReady`, `zoe-1` waits until `zoe-0` is ready. When both stopped and `zoe-0` is the standby, it waits for its leader `zoe-1`, and neither starts.
-- **Two rules in the Role.** `resourceNames` limits `get` and `update` to the Lease `zoe`. Kubernetes cannot limit `create` to a name, so its rule covers each Lease name of the namespace.
+- **A configuration file for each pod.** The two pods share one template, and each one needs the address of the other. `ZOE_CONFIG` holds `$(POD_NAME)`, which Kubernetes replaces, so each pod reads its own file, and a third pod finds none. The image needs no shell.
+- **A standby is never ready.** `/readyz` gives 503 on it, and `/healthz` 200. The next four points follow from it.
+- **`podManagementPolicy: Parallel`.** With `OrderedReady`, `zoe-1` does not start while `zoe-0` is a standby.
+- **`updateStrategy: OnDelete`.** `RollingUpdate` replaces `zoe-1` first, also when it leads, and then waits for a pod that never gets ready. A person deletes the standby, then the leader.
+- **`minAvailable: 1`.** A drain evicts the standby and never the leader. A person moves the leader.
+- **The headless Service publishes the pods that are not ready.** The clients and the servers need the address of the standby before it leads.
+- **The Lease is not in the manifests.** The servers make it, because it must live as long as the volumes. A delete of the manifests that removes it lets an old leader come back with an old state. So the Role gives `create`, in a rule of its own: Kubernetes cannot limit it to a name.
+- **No TLS on the replication port.** The certificates come from the site, and the ZEO port takes them too. The NetworkPolicy lets only the pair reach the port. The ConfigMap holds the keys as comments.
+- **No rule for the traffic that the pods send.** A wrong address of the API server in such a rule stops the election without a word.
 
 ## A host with systemd or supervisor
 
