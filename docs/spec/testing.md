@@ -79,7 +79,10 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 
 ## F. Replication and Kubernetes (Tier 2 and 3)
 
-Not built.
+- **The standby**, each PR: after commits of every kind, a catch-up and a pack, the store of the standby holds what the store of its leader holds. Each crash image of a copy, a catch-up, a live batch and a pack opens as a standby that goes on (`standby.rs` of `zoe-core`). The same between two processes, with kills, and with the indexes (`standby.rs` of `zoe-server`).
+- **The leader**, each PR: no client, feed, consumer or backup sees a commit before the standby confirmed it, or before the row `solo` is durable. The test plays the standby, then runs two servers as a pair, with kills (`leader.rs` of `zoe-server`). Each crash image of the steps to solo and back has the row when a client saw more than the standby (`leading.rs`).
+
+The rest is not built.
 
 - Phase 5, a `kind` cluster: a leader killed during a commit, a follower promotion, a split brain with two lease holders, a rolling restart. No acknowledged commit is lost; clients reconnect within 10 s.
 - Phase 9: the conformance suites on a single-node FoundationDB.

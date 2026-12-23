@@ -9,25 +9,34 @@
 //! 2. **The state**, as of one tid T: the sequences, the namespaces, the
 //!    outbox, the consumers, the marks, the kept revisions and the pack
 //!    watermark. The stream folds the log, then opens one snapshot of the
-//!    tables. Each commit writes its state and the last tid in one backend
-//!    write, so the snapshot holds the state of its last tid T and of no
-//!    other tid. The stream first gives the transactions up to T, then the
-//!    state. The snapshot stays open for this short part only, because an
-//!    open snapshot makes the database file grow.
+//!    tables. The fold takes no commit that waits for the confirmation of a
+//!    standby, so such a commit is after T, and the live part gives it
+//!    whole. So a standby can catch up while commits wait for it. Each
+//!    commit writes its state and the last tid in one backend write, so the
+//!    snapshot holds the state of its last tid T and of no other tid. The
+//!    stream first gives the transactions up to T, then the state. The
+//!    snapshot stays open for this short part only, because an open
+//!    snapshot makes the database file grow.
 //! 3. **The live part**: each commit from the unfolded table of the log,
 //!    which holds each write of it. The stream goes back to the first two
 //!    parts when that table does not hold the next commit any more: a
 //!    direct batch, or a reader that is slower than the fold. Then the
 //!    state is only what those commits wrote, as the notes tell
-//!    (`notes`), or the whole state when notes are lost.
+//!    (`notes`), or the whole state when notes are lost. The part ends
+//!    only when each commit that it gave is confirmed.
+//!
+//! A standby applies the stream (`apply`).
 //!
 //! The caller lets no pack run while `Stream::is_live` is false: a pack
 //! removes records that the stream did not give yet. The live part needs
 //! no such care.
 //!
 //! The stream gives content, never a stored frame, so a reader can hold
-//! another key. It gives no removal of a pack or of a sweep.
+//! another key. It gives no removal of a pack or of a sweep. After a sweep
+//! step that removed messages, it gives the consumers again. Their tid
+//! tells a standby which messages it can remove.
 
+mod apply;
 mod notes;
 mod state;
 
@@ -44,6 +53,7 @@ use crate::store::Store;
 use crate::text::TextDelta;
 use crate::types::{Oid, Tid};
 
+pub use apply::{Apply, Packs};
 pub(crate) use notes::{Derived, Note, Notes, Touched};
 use notes::{Reader, Wake};
 use state::{Section, State};
@@ -243,7 +253,8 @@ pub enum RowsOf {
     Vectors,
     /// The derivations.
     Derivations,
-    /// The pack watermark. This row ends a state.
+    /// The pack watermark. This row ends a state. Rows without an item
+    /// start a catch-up in the live part (`Stream::announce`).
     Watermark,
 }
 
@@ -257,7 +268,8 @@ pub struct Rows {
     /// True when the rows replace every row of `of`, or of the namespace
     /// `name`. The next `Rows` of the same `of` and `name` add to them.
     pub replace: bool,
-    /// The tid that the rows are as of.
+    /// The tid that the rows are as of. The rows `Consumers` come whole, and
+    /// hold each subscription with a position before this tid.
     pub tid: Tid,
     /// The rows.
     pub items: Vec<Item>,
@@ -338,7 +350,9 @@ struct Pending {
     consumers: bool,
     /// True when notes are lost. The whole state then follows.
     lost: bool,
-    packed: VecDeque<(Tid, bool)>,
+    /// The packs that ended: the tid, true for a pack that collected
+    /// garbage, and the last tid of the store at the end of the pack.
+    packed: VecDeque<(Tid, bool, Tid)>,
     /// The derived rows of the last commit that came from the tables.
     own: VecDeque<Derived>,
     /// The derived rows that the notes name.
@@ -353,6 +367,10 @@ pub struct Stream {
     position: Tid,
     part: Part,
     pending: Pending,
+    /// True to give only what a standby confirmed.
+    confirmed: bool,
+    /// True to give the start of a catch-up in the live part.
+    announces: bool,
 }
 
 impl Stream {
@@ -365,6 +383,24 @@ impl Stream {
     /// new commits follow. While it is false, no pack may run.
     pub fn is_live(&self) -> bool {
         matches!(self.part, Part::Live)
+    }
+
+    /// Give a commit that waits for the confirmation of a standby only after
+    /// that confirmation. Each reader but the standby itself needs it: a
+    /// backup must not hold a commit that a failover can lose (ADR 0075,
+    /// section 3).
+    pub fn confirmed_only(&mut self) {
+        self.confirmed = true;
+        self.reader.wait_confirmed(true);
+    }
+
+    /// Give rows `Watermark` without an item each time that the live part
+    /// goes back to the tables, before the transactions that come from
+    /// there. These transactions are not whole before the end of the state
+    /// that follows them, and a standby must know it before it confirms
+    /// them.
+    pub fn announce(&mut self) {
+        self.announces = true;
     }
 
     /// Tell if the stream gives a state now. It then holds a snapshot of
@@ -391,7 +427,9 @@ impl Stream {
                     self.pending.touched.insert(tid, touched);
                 }
                 Note::Consumers => self.pending.consumers = true,
-                Note::Packed { tid, garbage } => self.pending.packed.push_back((tid, garbage)),
+                Note::Packed { tid, garbage, last } => {
+                    self.pending.packed.push_back((tid, garbage, last));
+                }
             }
         }
     }
@@ -429,6 +467,11 @@ impl Out {
         self.size >= self.most
     }
 
+    fn rows(&mut self, rows: Rows) {
+        let size = rows.items.iter().map(Item::size).sum();
+        self.push(size, Streamed::Rows(rows));
+    }
+
     /// Give the derived row `item` of `of`, at `tid`.
     fn derived(&mut self, of: RowsOf, tid: Tid, item: Item) {
         let rows = Rows {
@@ -449,8 +492,10 @@ impl Store {
     /// thread of the write. It must not block and must not call the store.
     ///
     /// The caller checks that the store holds the transaction `after`
-    /// (`stream_goes_on`). A fork fails with `Unsupported`: its history
-    /// is in its base too.
+    /// (`stream_goes_on`). When the reader is the standby of the store, the
+    /// caller also gives `after` to `confirm`: the stream waits until the
+    /// transactions that its reader holds are confirmed. A fork fails with
+    /// `Unsupported`: its history is in its base too.
     pub fn stream(&self, after: Tid, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Stream> {
         if self.fork_info().is_some() {
             return Err(ZoeError::Unsupported("a fork gives no stream"));
@@ -461,6 +506,8 @@ impl Store {
             position: after,
             part: Part::Tables(Box::new(Tables::new(after, true))),
             pending: Pending::default(),
+            confirmed: false,
+            announces: false,
         })
     }
 
@@ -473,10 +520,14 @@ impl Store {
     }
 
     /// Return the next parts of `stream`, about `most` bytes of them, and
-    /// at least one whole transaction when there is one. An empty list of a
-    /// live stream tells that nothing waits: `wake` tells when to call
-    /// again. `None` tells that a pack removed transactions after the
-    /// position, so the reader needs a new copy.
+    /// at least one whole transaction when there is one.
+    ///
+    /// An empty list tells that nothing waits, or that the stream waits for
+    /// the confirmation of a transaction that its reader holds: `wake` tells
+    /// when to call again. A live stream that goes back to the tables can
+    /// give an empty list too, and it is no longer live: call again at once.
+    /// `None` tells that a pack removed transactions after the position, so
+    /// the reader needs a new copy.
     ///
     /// The call reads the tables and can wait for the fold. No commit waits
     /// for it.
@@ -489,6 +540,10 @@ impl Store {
         loop {
             match std::mem::replace(&mut stream.part, Part::Live) {
                 Part::Tables(tables) => {
+                    if self.waits_to_fold(stream) {
+                        stream.part = Part::Tables(tables);
+                        return Ok(Some(out.parts));
+                    }
                     if !self.tables_part(stream, tables, &mut out)? {
                         return Ok(None);
                     }
@@ -580,7 +635,13 @@ impl Store {
             stream.take_notes();
             whole |= std::mem::take(&mut stream.pending.lost);
             self.fold()?;
-            let tables = self.backend.frozen()?;
+            let (tables, published) = {
+                let _outbox = self.lock_outbox();
+                let published = self.published();
+                (self.backend.frozen()?, published)
+            };
+            // An older state takes writes from the reader (`waits_to_fold`).
+            debug_assert!(tables.last_tid() >= stream.position);
             // A batch notes its state under the sequencer after its write.
             // So the notes hold each commit of the snapshot from here.
             drop(self.lock_sequencer());
@@ -600,7 +661,7 @@ impl Store {
             } else {
                 Section::touched(written.into_values(), from)
             };
-            return Ok(State::new(tables, sections));
+            return Ok(State::new(tables, published, sections));
         }
     }
 
@@ -693,12 +754,28 @@ impl Store {
         Ok(())
     }
 
+    /// Tell if the reader holds a commit that waits for the confirmation of
+    /// a standby. The fold cannot take that commit yet, and a state from the
+    /// tables would be older than the reader. The confirmation wakes the
+    /// reader.
+    fn waits_to_fold(&self, stream: &Stream) -> bool {
+        if self.backend.confirmed() >= stream.position {
+            return false;
+        }
+        stream.reader.wait_confirmed(true);
+        self.backend.confirmed() < stream.position
+    }
+
     /// Give the new commits and the other new writes. Set the next part
     /// when the table of the log does not hold the next commit.
     fn live_part(&self, stream: &mut Stream, out: &mut Out) -> Result<()> {
         // A sequence goes before the commits that use its values. So the
         // notes come after this tid, and the commits after it wait.
-        let last = self.last_transaction();
+        let last = if stream.confirmed {
+            self.last_transaction()
+        } else {
+            self.last_committed()
+        };
         stream.take_notes();
         stream.sequences(out);
         let commits = if stream.pending.lost {
@@ -710,6 +787,22 @@ impl Store {
                 .logged_commits(stream.position, last, out.most as u64)?
         };
         let Some(commits) = commits else {
+            // The live part ends after the confirmation of its commits: a
+            // standby confirms nothing between it and the end of the next
+            // state.
+            if self.waits_to_fold(stream) {
+                return Ok(());
+            }
+            if stream.announces {
+                let start = Rows {
+                    of: RowsOf::Watermark,
+                    name: None,
+                    replace: false,
+                    tid: stream.position,
+                    items: Vec::new(),
+                };
+                out.push(ITEM_FIXED, Streamed::Rows(start));
+            }
             stream.part = Part::Tables(Box::new(Tables::new(stream.position, false)));
             return Ok(());
         };
@@ -720,15 +813,16 @@ impl Store {
         stream.pending.touched.retain(|&tid, _| tid > given);
         if stream.pending.consumers {
             stream.pending.consumers = false;
-            let rows = state::consumers(&**self.backend, stream.position)?;
-            out.push(
-                rows.items.iter().map(Item::size).sum(),
-                Streamed::Rows(rows),
-            );
+            let _outbox = self.lock_outbox();
+            let most = stream.position.min(self.published());
+            out.rows(state::consumers(&**self.backend, most)?);
         }
         let position = stream.position;
-        while let Some(&(tid, garbage)) = stream.pending.packed.front()
-            && tid <= position
+        // A commit during the pack can link an object that nothing linked at
+        // its tid, and the pack then keeps the object. A reader that packs
+        // needs each of these commits first.
+        while let Some(&(tid, garbage, last)) = stream.pending.packed.front()
+            && last <= position
         {
             stream.pending.packed.pop_front();
             out.push(ITEM_FIXED, Streamed::Packed { tid, garbage });

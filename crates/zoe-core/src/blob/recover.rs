@@ -225,6 +225,32 @@ impl BlobStore {
         Ok(unknown > 0)
     }
 
+    /// Remove each blob file of a store that has no blob record, with no
+    /// sync. A file that a crash brings back stays invisible.
+    pub(crate) fn remove_all(&self) -> Result<()> {
+        if !self.dir.exists(BLOB_DIR)? {
+            return Ok(());
+        }
+        // The directories to empty: the name, the bytes of the oid that it
+        // gives, and their number.
+        let mut dirs = vec![(BLOB_DIR.to_owned(), 0, 0)];
+        while let Some((dir, oid, level)) = dirs.pop() {
+            if level < OID_LEVELS {
+                let names = self.dir.list_entries(&dir)?;
+                for (name, byte) in names.iter().filter_map(|n| Some((n, oid_byte(n)?))) {
+                    dirs.push((format!("{dir}/{name}"), oid << 8 | byte, level + 1));
+                }
+                continue;
+            }
+            for file in self.dir.list_files(&dir)? {
+                if blob_tid(Oid(oid), &file).is_some() {
+                    self.dir.remove(&format!("{dir}/{file}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check that a blob directory without a layout file holds no file of
     /// another program, and fail with `NotBlobDir` when it does. A missing
     /// directory passes. A directory passes when it is empty, or when it

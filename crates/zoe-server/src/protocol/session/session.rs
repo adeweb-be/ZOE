@@ -332,7 +332,7 @@ impl Session {
             Op::IteratorGc => self.iterator_gc(args),
             Op::Pack => self.pack(args),
             Op::SendBlob => return self.send_blob(args, reply),
-            Op::SequenceNext => self.sequence_next(args),
+            Op::SequenceNext => return self.sequence_next(call, reply),
             Op::KvGet => self.kv_get(args),
             Op::KvScan => self.kv_scan(args),
             Op::KvGeneration => self.kv_generation(args),
@@ -474,13 +474,33 @@ impl Session {
     /// read-only connection fails with `ReadOnlyError`, as `zoe.Storage`
     /// does. The calls for one name run one after the other. Every 100
     /// values of a name, the call waits for one write of the backend.
-    fn sequence_next(&self, args: Args<'_>) -> Result<Value, Fault> {
-        let [name] = args.exactly::<1>()?;
-        let name = str_of(name, "name of a sequence")?;
-        if self.read_only() {
-            return Err(Fault::read_only());
-        }
-        Ok(Value::from(self.store.sequence(name).next()?))
+    ///
+    /// The leader of a pair gives a value only after the standby confirmed
+    /// its block (ADR 0075, section 3). The reply then waits, and the call
+    /// holds no thread.
+    fn sequence_next(&self, call: &Call, reply: &mut Reply) -> Outcome {
+        let next = || {
+            let [name] = Args::of(call).exactly::<1>()?;
+            let name = str_of(name, "name of a sequence")?;
+            if self.read_only() {
+                return Err(Fault::read_only());
+            }
+            Ok((name, self.store.sequence(name).next_with_end()?))
+        };
+        let (name, (value, end)) = match next() {
+            Ok(next) => next,
+            Err(fault) => return Outcome::Failed(fault),
+        };
+        let value = Value::from(value);
+        let Some(confirmations) = self.storage.confirmations().filter(|_| !call.oneway) else {
+            return Outcome::Done(value);
+        };
+        let Some(room) = reply.room.take() else {
+            return Outcome::Done(value);
+        };
+        let frame = message::reply(call.id.clone(), value);
+        reply.sent = Some(confirmations.reply(name, end, room, frame));
+        Outcome::Sent
     }
 
     /// Register the connection with its storage. A ZOE client declares the
@@ -1217,6 +1237,13 @@ impl Session {
     /// Return the place of the packs of the storage.
     pub(crate) fn packs(&self) -> &Places {
         &self.storage.packs
+    }
+
+    /// Return the wait of a pack for the standby of the storage, before it
+    /// takes its place. `None` when the server leads no pair.
+    pub(crate) fn steady(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let confirmations = self.storage.confirmations()?;
+        Some(confirmations.steady())
     }
 
     /// Tell if the session refuses the write `call`, a call of the lane

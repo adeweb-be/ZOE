@@ -49,7 +49,7 @@ use zoe_pickle::python::{Heap, Made, Object, Value};
 use zoe_pickle::{ByteString, Float, Limits, Node, Resolver, Tree, Unicode};
 
 use crate::Error;
-use crate::fsutil::outside_blob_dirs;
+use crate::fsutil::{outside_blob_dirs, whole};
 use crate::walk::OidVersions;
 
 /// The most rows of a row group.
@@ -161,7 +161,8 @@ pub struct Exported {
 /// before it returns. A path in a blob directory fails with `InBlobDir`.
 ///
 /// An `as_of` before the pack watermark fails with `PackedAfter`: a pack
-/// removed records of that view. A store error, and a failed write of the
+/// removed records of that view. A standby that is not whole fails with
+/// `NotWhole`. Both write nothing. A store error, and a failed write of the
 /// file, fail the export and remove the file.
 pub fn export_parquet(
     source: &dyn ExportSource,
@@ -172,6 +173,7 @@ pub fn export_parquet(
 ) -> Result<Exported, Error> {
     outside_blob_dirs(out)?;
     let store = source.store();
+    whole(store)?;
     let last = store.last_transaction();
     let tid = as_of.map_or(last, |tid| tid.min(last));
     let watermark = store.pack_watermark()?;

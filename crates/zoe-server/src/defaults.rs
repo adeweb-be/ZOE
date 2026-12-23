@@ -12,6 +12,10 @@ pub(crate) const CLIENT_QUEUE_SIZE: usize = 1_000;
 /// seconds. The stores close after it.
 pub(crate) const SHUTDOWN_TIMEOUT: &str = "30";
 
+/// The longest time that a leader waits for its standby, in whole seconds.
+/// Then it acknowledges alone.
+pub(crate) const REPLICATION_TIMEOUT: &str = "5";
+
 /// The longest time that a connection sends no frame while no call of the
 /// connection runs, in whole seconds. A stock client sends a heartbeat
 /// every 60 seconds, so it keeps its connection.

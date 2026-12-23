@@ -17,7 +17,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -182,6 +182,29 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The reader decides about its own store (`terms::next_step`), from both lists of terms. It never trusts the answer of the leader alone: only the reader knows its row `solo` and the end of its tables.
 - A change of `start::start` keeps this: of two servers that ask each other, at most one leads.
 
+### The leader of a pair
+
+- The order of a confirmation is the store, then the hub (`Confirmations::confirmed`). The hub hands a published tid to readers that read the store up to it.
+- The row `solo` is durable before `go_alone`. After the way back, `wait_for_standby` sets the limit of the hub before `remove_solo`. A change of this order loses a commit that a client saw.
+- Give a commit that waits only to a reader that says `standby` (`Stream::confirmed_only`). A backup that holds a lost commit cannot go on after a failover.
+- Refuse a reader that says `standby` with a read-only client certificate before the `hello` reaches the store: a `hello` confirms its last tid.
+- No thread and no lock waits for a confirmation. The hub keeps the commits, and `Confirmations` the replies of the sequences.
+- Each new reply that shows a commit takes its tid from the hub, or reads the store without an exact serial. `tests/leader.rs` checks each call.
+- A message of the stream that ends a commit, a state or a block needs its `What`. Without it, its commit waits until the server goes alone.
+- The replication port of a leader stops after the tasks of the clients (`pair_tasks`). Else the last commits get no confirmation.
+- The ports for the clients open through `Gate`. A new port for clients needs it too.
+
+### The standby
+
+- A standby writes only what the stream gives, its packs and its sweep. Another background writer of `zoe serve` must not start on it: `Builder::storage` and the start of `Server` choose.
+- The sweep of a standby runs in the task of its storage (`Standby::sweep`), not in the task of the server: its store closes and opens again. Each work beside the apply takes a thread of `Standby::THREADS` and the signal `Opened::closing`.
+- Send the rows `consumers` in one message (`message::rows`). The apply refuses a part of them.
+- `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
+- Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
+- Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
+- The ports for clients bind after the role is known. A standby that opens its ZEO port gives old data as current.
+- A store that a failed apply halted opens again before the next stream. A halted store follows nothing.
+
 ### TLS and the read-only clients
 
 - Read the files of TLS before the server binds a port or opens a store: a failed start creates no store.
@@ -258,7 +281,7 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - The lane of a method in `METHODS`, and the `dispatch` with its arm: of `Transaction` for the lane `Transaction`, else of `Session`.
 - `INTERFACES`, and the `__iro__` of `zoe.Storage`.
 - The keys of `Status::items`, and those of ZEO 6's server, in its order.
-- A metric: `metrics::render` or `catalog::render`, and the table of `docs/reference/metrics.md`.
+- A metric: `metrics::render`, `catalog::render` or `replication::render`, and the table of `docs/reference/metrics.md`.
 - A call of the admin port: `admin::call`, `cli/admin.rs`, and "The admin calls" of `docs/reference/protocol.md`.
 - An extension: `SERVED`, and "Extensions" of `docs/reference/protocol.md`.
 - The messages, the items, the refusals and the bounds of the stream: `replication/message.rs`, `replication/leader.rs`, and "The replication port" of `docs/reference/protocol.md`.

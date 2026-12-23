@@ -404,7 +404,7 @@ impl Store {
         tid: Tid,
     ) -> Result<Option<(Tid, LiveText)>> {
         check_index(index)?;
-        let snapshot = self.text_snapshot(tid);
+        let snapshot = self.text_view(tid);
         let live = self.live_delta(catalog, index, rid, snapshot)?;
         Ok(live.map(|(tid, payload)| {
             let (language, text) = text::decode_payload(&payload)
@@ -523,8 +523,9 @@ impl Store {
     /// `text_deltas`: by catalog, the clear deltas of a catalog before its
     /// text deltas, by index id and rid, and the deltas of one key from the
     /// oldest. The deltas of the backlog of the write-ahead log are in it.
-    /// The scan checks no frame. A key that does not read is
-    /// `CorruptText`.
+    /// A delta that waits for the confirmation of a standby is in it too: the
+    /// caller leaves out the tids after its last tid. The scan checks no
+    /// frame. A key that does not read is `CorruptText`.
     pub fn text_keys(&self, after: Option<&TextChange>, limit: usize) -> Result<Vec<TextChange>> {
         let from = after.map(|after| {
             let prefix = match after.rid {
@@ -552,9 +553,18 @@ impl Store {
             .collect()
     }
 
-    /// Return the snapshot of a read of the deltas before `tid`: `tid`,
-    /// or the tid after the last tid when `tid` is after it.
+    /// Return the snapshot of a read of the commit path before `tid`:
+    /// `tid`, or the tid after the last tid when `tid` is after it. It
+    /// reaches the commits that wait for the confirmation of a standby.
     pub(crate) fn text_snapshot(&self, tid: Tid) -> Tid {
+        let last = self.last_committed();
+        tid.min(Tid(last.0.saturating_add(1)))
+    }
+
+    /// Return the snapshot of a reader before `tid`, as `text_snapshot`
+    /// does, without the commits that wait for the confirmation of a
+    /// standby.
+    pub(crate) fn text_view(&self, tid: Tid) -> Tid {
         let last = self.last_transaction();
         tid.min(Tid(last.0.saturating_add(1)))
     }

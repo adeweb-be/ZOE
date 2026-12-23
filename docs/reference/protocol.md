@@ -291,6 +291,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | 410 | `packed` | `from` is before the pack watermark, and a pack removed its row | `first`, the oldest tid that the store holds, or `null`; `watermark`, the pack watermark |
 | 410 | `consumer_dropped` | the sweep dropped the named consumer: it fell behind by more than `outbox-max-age` | |
 | 503 | `starting` | the stores are not all open | |
+| 503 | `standby` | the server is a standby: ask its leader | |
 | 503 | `stopping` | the stop signal came, or the store closed | |
 | 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
 | 503 | `unavailable` | the read of the store before the head failed | |
@@ -299,7 +300,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, 503 `stopping` from the stop signal on, also for a drain that waits then, and 503 `unavailable` when the store fails the call. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, 503 `standby` on a standby, 503 `stopping` from the stop signal on, also for a drain that waits then, and 503 `unavailable` when the store fails the call. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
@@ -338,7 +339,7 @@ A named consumer of the feed keeps the transaction rows after its position from 
 
 ## The replication port
 
-`--replication-listen HOST:PORT` opens the replication port of `zoe serve` (ADR 0075). A reader gets a whole copy of one storage there, then each new commit. `zoe backup --server` reads the copy, or the transactions after its last dump. The port takes the TLS options of the ZEO port. It is no ZEO port: it sends nothing before the first message of the reader.
+`--replication-listen HOST:PORT` opens the replication port of `zoe serve` (ADR 0075). A reader gets a whole copy of one storage there, then each new commit. `zoe backup --server` reads the copy, or the transactions after its last dump. A standby, a server with `--peer`, reads the copy and then each commit. A standby opens no replication port of its own. The port takes the TLS options of the ZEO port. It is no ZEO port: it sends nothing before the first message of the reader.
 
 A frame is a 4-byte big-endian length and a payload, as on the ZEO port, and a payload is one msgpack value. An oid and a tid are 8 bytes, big-endian. Bytes are bin, and a name is str.
 
@@ -348,19 +349,19 @@ The reader sends an array: the kind, then the values.
 
 | Message of the reader | Values |
 | --- | --- |
-| `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup |
-| `confirm` | the number of the last message that the reader made durable. The server reads it, and nothing waits for it |
+| `hello`, the first message | a map: `version`, the version of the stream, 1; `format`, the format name of the build; `storage`, the storage name; `identity`, the 16 bytes of the identity of its store, or nil, as from a standby with an empty store; `term`, its term, an integer; `last`, the last tid that it holds, or 0; `standby`, true for a standby and false for a backup |
+| `confirm` | the number of the last message that the reader made durable. A standby sends the first one when its store holds the whole state. It confirms each commit up to that message: the leader of a pair then publishes them. A number that the server did not send closes the connection. The server ignores the `confirm` of another reader |
 
 Each message of the server is the array `[number, [kind, values...]]`. The numbers start at 1 and go up by one.
 
 | Message of the server | Values |
 | --- | --- |
-| `welcome`, the first message | a map: `version`; `identity`; `terms`, an array of `[term, last tid before it]`; `last`, the last tid of the store; `watermark`, its pack watermark; `encrypted`, a boolean; `follows`, what comes next (below) |
+| `welcome`, the first message | a map: `version`; `identity`; `terms`, an array of `[term, last tid before it]`; `last`, the last tid of the store that the standby confirmed, or the last tid of a server without a peer; `watermark`, its pack watermark; `encrypted`, a boolean; `follows`, what comes next (below) |
 | `blob` | the oid, the tid, the offset, the bytes: a part of a blob. The parts come in order, before the record of the blob. An empty blob has no part |
 | `transaction` | the tid; `[user, description, extension]`, or nil in a later part; the items; true in the last part. A large transaction has several parts, one after the other |
 | `sequence` | the name, and the end: each value that the store gave is below it |
 | `rows` | what the rows belong to; a namespace or nil; a boolean; the tid that the rows are as of; the items. With true, the rows replace each row of that kind, or of that namespace. With false, they add to it |
-| `packed` | the tid of a pack that ended, and true when it collected garbage |
+| `packed` | the tid of a pack that ended, and true when it collected garbage. It comes after each commit that ended before the pack did. A standby then packs its own store in the same way |
 | `beat` | the last published tid, once a second, also while the server waits |
 
 `follows` is one of these arrays:
@@ -381,6 +382,7 @@ Each message of the server is the array `[number, [kind, values...]]`. The numbe
 | `tls` | the store is encrypted, and the connection has no TLS |
 | `identity` | the reader has the identity of another store |
 | `fork` | the store is a fork |
+| `read_only` | the reader says `standby`, and its client certificate is of `--tls-read-only-client-ca`. A backup may have that certificate |
 
 A reader ignores a key of `hello` and of `welcome` that it does not know.
 
@@ -406,13 +408,17 @@ An item is an array: its kind, then its values. A blob record is `[hash, size]`,
 
 The first value of `rows` is `ephemeral`, `durable`, `outbox`, `consumers`, `marks`, `kept`, `vectors`, `derivations` or `watermark`.
 
+The rows `consumers` come in one message, and replace the consumers of the reader. Their tid is the last published tid, or the last tid of the reader when that one is before it. Each consumer that subscribed with a position before their tid is in them. So a standby removes a message at or before that tid when each live consumer of its topic passed it, or when the topic has none. The server sends the rows after each change of a consumer, and after it removed messages itself.
+
 ### The three parts of a stream
 
 1. **The transactions**, in tid order, each with its records and its text deltas. The vectors and the derivations of a transaction follow it, as `rows`.
 2. **The state** that has no history: the sequences, the namespaces, the outbox, the consumers, the marks, the kept revisions and the pack watermark. It is as of one tid, the last tid of the transactions before it. The rows `watermark` end it.
-3. **The live part**: each commit after its sync, with every write of it, and each new end of a sequence. When the reader is slower than the write-ahead log, or a store writes a commit past the log, the stream goes back to the first two parts. The state then holds only what those commits wrote, or everything. A vector or a derivation written for an older transaction meanwhile can stay out: its writer makes it again.
+3. **The live part**: each commit after its sync, with every write of it, and each new end of a sequence. On the leader of a pair, only a reader that says `standby` gets a commit then. Another reader gets it after the standby confirmed it. When the reader is slower than the write-ahead log, or a store writes a commit past the log, the stream goes back to the first two parts. The state then holds only what those commits wrote, or everything. To a standby, the server first sends the rows `watermark` without an item: the transactions that follow are not whole before the end of that state, so the standby confirms none of them until then. A vector or a derivation written for an older transaction meanwhile can stay out: its writer makes it again.
 
 A backup closes the connection at the end of the state.
+
+On the leader of a pair, a `hello` of the standby confirms each transaction up to its `last`, when `["follow"]` answers it. The standby is in sync once it confirmed the end of the state and each commit that a client saw. Whoever says `standby` can confirm, except with a read-only client certificate. So give the port TLS and a client CA: a wrong confirmation makes the leader acknowledge a commit that no other server holds.
 
 ### The limits of a stream
 
@@ -423,8 +429,9 @@ A backup closes the connection at the end of the state.
 | the time to the `hello` | the bounds of [a new connection](#the-end-of-a-connection) | The connection closes. |
 | a write of 64 KiB that waits for the reader | 60 seconds | The connection closes. |
 | the items of one message | about 1 MiB, and one item when it is larger | Another message follows. |
+| the consumers of a storage | about 16,000, because they come in one message | The reader closes the connection. |
 
-- **No commit waits for a reader.** The streams have threads of their own, 4 for each storage, and hold none while they wait for a reader. A stream holds in memory about 1 MiB of parts and their message, or one transaction when it is larger.
+- **No commit waits for a reader**, but for the standby of a leader: the reply of a commit waits for its confirmation, for `--replication-timeout` at most (see [A leader and its standby](../guide/server.md#a-leader-and-its-standby)). No thread and no lock waits with it. The streams have threads of their own, 4 for each storage, and hold none while they wait for a reader. A stream holds in memory about 1 MiB of parts and their message, or one transaction when it is larger.
 - **A pack** of the storage waits for the end of each copy, until the stream is live. A reader that a pack left behind gets the end of the connection, connects again, and gets `copy`.
 - **During the state**, the database file grows with each commit, because the state comes from one snapshot. A slow reader makes that time long.
 - Any other bytes than a `confirm` after the `hello` end the connection. No other connection ends.

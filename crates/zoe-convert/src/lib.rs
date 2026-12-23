@@ -383,6 +383,14 @@ pub enum Error {
         watermark: Tid,
     },
 
+    /// The store is a standby that does not hold each write of its leader
+    /// (ADR 0075). So it is no source of a dump, a conversion or an export.
+    #[error(
+        "the store is a standby that is not whole: it does not hold each write of its leader yet; \
+         start its server again, and wait until its copy ends"
+    )]
+    NotWhole,
+
     /// A read or a write of a file failed.
     #[error("{}: {source}", path.display())]
     Io {

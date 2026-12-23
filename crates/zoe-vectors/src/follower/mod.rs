@@ -39,7 +39,7 @@ use zoe_core::{ConsumerState, Tid, tid_seconds};
 
 pub use engine::Engine;
 pub(crate) use engine::{CATALOGS, scan};
-pub use marks::{MARKS, mark};
+pub use marks::{MARKS, mark, provider};
 
 use crate::provider::Provider;
 use crate::settings::{Embedder, ReadIdentity};

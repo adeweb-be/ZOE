@@ -5,7 +5,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use zoe_core::Store;
+use zoe_core::{Standby, Store};
 
 use crate::Error;
 use crate::blobs::LAYOUT_FILE;
@@ -65,6 +65,15 @@ pub(crate) fn exists(path: &Path) -> Result<bool, Error> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_error(path, error)),
+    }
+}
+
+/// Check that `store` can be a source: it is no standby whose copy or
+/// catch-up did not end. Else fail with `NotWhole`.
+pub(crate) fn whole(store: &Store) -> Result<(), Error> {
+    match store.standby() {
+        Some(Standby::Copying) => Err(Error::NotWhole),
+        _ => Ok(()),
     }
 }
 

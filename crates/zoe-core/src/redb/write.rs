@@ -731,6 +731,16 @@ impl WriteTxn for RedbWrite<'_> {
         Ok(removed)
     }
 
+    fn put_vectors(&mut self, write: &VectorWrite<'_>) -> Result<()> {
+        self.stage_vectors(write, &derivation::NoBacklog)?;
+        Ok(())
+    }
+
+    fn put_derivations(&mut self, write: &DerivationWrite<'_>) -> Result<()> {
+        self.stage_derivations(write, &derivation::NoBacklog)?;
+        Ok(())
+    }
+
     fn put_mark(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
         self.change += marks::put(&self.txn, key, payload, self.frames)?;
         Ok(())

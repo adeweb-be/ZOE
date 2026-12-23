@@ -52,7 +52,7 @@ impl Store {
     /// without its file, which the next writer open writes.
     pub fn renew_identity(&self) -> Result<Identity> {
         let identity = Identity::random()?;
-        self.write_pair(|rows, _| {
+        self.write_pair(None, |rows, _| {
             rows.identity = identity;
             Ok(())
         })?;
@@ -61,13 +61,27 @@ impl Store {
 
     /// Make the store a standby in the state `state`, with the identity and
     /// the terms of its leader, in one write. The write removes the row
-    /// `solo`.
+    /// `solo`. A store that waits for a standby stops to wait.
     ///
     /// A store takes another identity only while it holds no transaction,
     /// else the call fails with `Protocol`. So does a list of terms that
     /// does not rise.
     pub fn set_standby(&self, state: Standby, identity: Identity, terms: &[Term]) -> Result<()> {
-        self.write_pair(|rows, last| {
+        self.start_standby(state, identity, terms, None)
+    }
+
+    /// Make the store a standby, as `set_standby` does, and write
+    /// `watermark` as its pack watermark in the same write. The caller
+    /// gives one for a store without a transaction only: the copy that
+    /// follows holds what the last pack of the leader kept.
+    pub(crate) fn start_standby(
+        &self,
+        state: Standby,
+        identity: Identity,
+        terms: &[Term],
+        watermark: Option<Tid>,
+    ) -> Result<()> {
+        self.write_pair(watermark, |rows, last| {
             if rows.identity != identity && last != Tid::ZERO {
                 return Err(ZoeError::Protocol(
                     "a store that holds transactions takes no other identity",
@@ -88,7 +102,8 @@ impl Store {
     /// write. Return the new term.
     ///
     /// A term that is not above the last one fails with `Protocol`, and so
-    /// does a standby whose first copy is not complete. A store that ends
+    /// does a standby that is not whole: its first copy or a long catch-up
+    /// did not end (`Store::apply`). A store that ends
     /// before the start of its last term fails with `Protocol` too: it does
     /// not hold each transaction of the terms before.
     pub fn promote(&self, term: u64) -> Result<Term> {
@@ -96,10 +111,10 @@ impl Store {
             term,
             before: Tid::ZERO,
         };
-        self.write_pair(|rows, last| {
+        self.write_pair(None, |rows, last| {
             if rows.standby == Some(Standby::Copying) {
                 return Err(ZoeError::Protocol(
-                    "the first copy of the standby is not complete",
+                    "the standby does not hold each write of its leader yet",
                 ));
             }
             started.before = last;
@@ -117,7 +132,7 @@ impl Store {
     /// A tid after the last tid fails with `Protocol`, and so does a store
     /// that is a standby.
     pub fn set_solo(&self, confirmed: Option<Tid>) -> Result<()> {
-        self.write_pair(|rows, last| {
+        self.write_pair(None, |rows, last| {
             if rows.standby.is_some() {
                 return Err(ZoeError::Protocol("a standby does not acknowledge alone"));
             }
@@ -129,12 +144,72 @@ impl Store {
         })
     }
 
+    /// Tell if the store holds its commits back until a standby confirms
+    /// them.
+    pub fn awaits_standby(&self) -> bool {
+        self.backend.confirmed() != Tid::MAX
+    }
+
+    /// Take the confirmation of the standby: it holds each transaction up to
+    /// `tid`, with a sync. The fold and the readers of the store then take
+    /// them. The caller publishes them after this call. A tid after the last
+    /// tid counts as the last tid, and a lower tid than before changes
+    /// nothing.
+    ///
+    /// The call takes no lock of the commit path and waits for nothing.
+    pub fn confirm(&self, tid: Tid) {
+        if self.awaits_standby() {
+            self.backend.confirm(tid.min(self.last_committed()));
+            self.notes.confirmed();
+        }
+    }
+
+    /// Stop to wait for a standby: each commit that waits, and each later
+    /// one, counts as confirmed. The store must hold the row `solo`
+    /// (`set_solo`), else the call fails with `Protocol`: no client may see
+    /// a commit that the standby lacks before that row is durable.
+    pub fn go_alone(&self) -> Result<()> {
+        if self.solo().is_none() {
+            return Err(ZoeError::Protocol(
+                "a store acknowledges alone only with the row solo",
+            ));
+        }
+        self.backend.confirm(Tid::MAX);
+        self.notes.confirmed();
+        Ok(())
+    }
+
+    /// Wait for the confirmation of each later commit again, and return the
+    /// last tid of the store: the standby must hold it before the caller
+    /// removes the row `solo`. The commits up to that tid stay visible.
+    ///
+    /// A store that waits already stays as it is, and the call returns its
+    /// confirmed tid. A standby and a fork fail with `Protocol`, and a
+    /// read-only store with `ReadOnly`.
+    pub fn await_standby(&self) -> Result<Tid> {
+        self.writable()?;
+        if self.standby().is_some() || self.fork_info().is_some() {
+            return Err(ZoeError::Protocol("a standby and a fork have no standby"));
+        }
+        let sequencer = self.lock_sequencer();
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
+        if self.awaits_standby() {
+            return Ok(self.backend.confirmed());
+        }
+        self.backend.await_standby(last);
+        Ok(last)
+    }
+
     /// Change the rows with `change`, which gets the rows and the last tid,
-    /// and write each row that it changed. An error of `change` writes
-    /// nothing. Terms that do not rise fail with `Protocol`. A read-only
+    /// and write each row that it changed, and the pack watermark for
+    /// `Some`. An error of `change` writes nothing. Terms that do not rise fail with `Protocol`. A read-only
     /// store fails with `ReadOnly`, and a halted store with `Halted`. A
     /// failed write leaves the store halted, as a failed `sync` does.
-    fn write_pair(&self, change: impl FnOnce(&mut PairRows, Tid) -> Result<()>) -> Result<()> {
+    fn write_pair(
+        &self,
+        watermark: Option<Tid>,
+        change: impl FnOnce(&mut PairRows, Tid) -> Result<()>,
+    ) -> Result<()> {
         self.writable()?;
         let mut sequencer = self.lock_sequencer();
         let last = (*sequencer).ok_or(ZoeError::Halted)?;
@@ -145,7 +220,11 @@ impl Store {
             return Err(ZoeError::Protocol("the terms do not rise"));
         }
         let changes = rows.changes_from(&pair);
-        if changes.is_empty() {
+        let watermark = match watermark {
+            Some(tid) if tid != self.backend.pack_watermark()? => Some(tid),
+            _ => None,
+        };
+        if changes.is_empty() && watermark.is_none() {
             return Ok(());
         }
         let renamed = rows.identity != pair.identity;
@@ -158,9 +237,16 @@ impl Store {
         for (row, value) in changes {
             write.put_pair_row(row, value.as_deref())?;
         }
+        if let Some(tid) = watermark {
+            write.put_pack_watermark(tid)?;
+        }
         write.commit()?;
         *sequencer = Some(last);
         *pair = rows;
+        if pair.standby.is_some() {
+            // A standby waits for the confirmation of nobody.
+            self.backend.confirm(Tid::MAX);
+        }
         change.map_or(Ok(()), IdentityChange::finish)
     }
 }

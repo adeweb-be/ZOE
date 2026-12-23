@@ -10,6 +10,7 @@
 //! - `frames`: the stored frames, the damage of a frame, the walk of a store
 //!   and the scrub.
 //! - `gate`: a point that stops the thread of a finish.
+//! - `pairs`: a leader and its standby, and the stream between them.
 //! - `pickles`: the records that the tests store, and bytes that no codec
 //!   shrinks.
 //! - `stores`: the options and the opens of a store.
@@ -24,6 +25,7 @@ pub mod commits;
 pub mod files;
 pub mod frames;
 pub mod gate;
+pub mod pairs;
 pub mod pickles;
 pub mod stores;
 pub mod texts;

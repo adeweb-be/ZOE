@@ -8,9 +8,13 @@
 //! in the table finds it in the tables. A scan merges the two sources in
 //! key order, and a commit or a version that both give counts once. Each
 //! frame of the table passes its checksum before a read uses it.
+//!
+//! While the store waits for a standby, a read that no caller bounds with a
+//! tid ignores each commit after the confirmed tid too (`confirmed_view`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound::{self, Excluded, Included};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
@@ -122,6 +126,20 @@ impl Core {
             return None;
         }
         Some((p, self.read_table()))
+    }
+
+    /// Return the last tid that a reader sees: the published tid, or the
+    /// confirmed tid when it is before it.
+    pub(super) fn readable(&self) -> Tid {
+        self.published().min(self.confirmed())
+    }
+
+    /// Return the view of a read that never gives a commit that waits for
+    /// the confirmation of a standby. The tables hold no such commit, so the
+    /// bound of the table is enough.
+    fn confirmed_view(&self) -> Option<(Tid, RwLockReadGuard<'_, Table>)> {
+        let (p, table) = self.view()?;
+        Some((p.min(self.confirmed()), table))
     }
 }
 
@@ -411,6 +429,29 @@ impl Backend for Logged {
         core.wait_for(tid, |core| core.folded_to(tid)).map(drop)
     }
 
+    fn confirmed(&self) -> Tid {
+        self.core.confirmed()
+    }
+
+    fn confirm(&self, tid: Tid) {
+        self.core.confirm(tid);
+    }
+
+    fn await_standby(&self, last: Tid) {
+        self.core.confirmed.store(last.0, Ordering::SeqCst);
+    }
+
+    fn has_room(&self, bytes: u64) -> bool {
+        self.core.has_room(bytes)
+    }
+
+    fn wait_for_room(&self, bytes: u64) -> Result<()> {
+        let core = &self.core;
+        let waited = core.wait_for(core.published(), |core| core.has_room(bytes))?;
+        core.waited(waited);
+        Ok(())
+    }
+
     fn backlog_bytes(&self) -> u64 {
         self.core.backlog_bytes()
     }
@@ -481,7 +522,7 @@ impl Backend for Logged {
         }
         let mut rows = Vec::new();
         let mut first = before;
-        if let Some((p, table)) = core.view() {
+        if let Some((p, table)) = core.confirmed_view() {
             for (entry, commit) in table.commits(Tid::ZERO, Tid(before.0 - 1), p).rev() {
                 if rows.len() == limit {
                     break;
@@ -500,7 +541,7 @@ impl Backend for Logged {
         let core = &self.core;
         let mut history = Vec::new();
         let mut oldest = Tid::MAX;
-        if let Some((p, table)) = core.view() {
+        if let Some((p, table)) = core.confirmed_view() {
             for (tid, frame) in table.versions(oid, p).rev() {
                 if history.len() == limit {
                     return Ok(history);
@@ -532,7 +573,7 @@ impl Backend for Logged {
     fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)> {
         let core = &self.core;
         let mut next = None;
-        if let Some((p, table)) = core.view() {
+        if let Some((p, table)) = core.confirmed_view() {
             next = table.first_from(oid, tid, p);
             if let Some((serial, frame)) = table.newest_before(oid, tid, p) {
                 // The versions of the table are newer than each version that
@@ -597,7 +638,7 @@ impl Backend for Logged {
     fn current_from(&self, from: Oid) -> Result<Option<(Oid, Record)>> {
         let core = &self.core;
         let mut found: Option<(Oid, Record)> = None;
-        if let Some((p, table)) = core.view()
+        if let Some((p, table)) = core.confirmed_view()
             && let Some(oid) = table.first_oid_from(from, p)
         {
             let (serial, frame) = table
@@ -781,7 +822,7 @@ impl Backend for Logged {
 
     fn kv_row(&self, flavour: Flavour, row: &[u8]) -> Result<Option<Bytes>> {
         let core = &self.core;
-        if let Some((p, table)) = core.view()
+        if let Some((p, table)) = core.confirmed_view()
             && let Some(op) = table.row(flavour, row, p)
         {
             return Ok(op.map(<[u8]>::to_vec));
@@ -801,7 +842,7 @@ impl Backend for Logged {
             return Ok(Vec::new());
         }
         // The table first: its ops up to `limit` writes.
-        let (ops, cut) = match core.view() {
+        let (ops, cut) = match core.confirmed_view() {
             Some((p, table)) => table.rows(flavour, from, to, p, limit),
             None => (Vec::new(), false),
         };
@@ -954,7 +995,7 @@ impl Backend for Logged {
 
     fn kv_expiry_has(&self, key: &[u8]) -> Result<bool> {
         let core = &self.core;
-        if let Some((p, table)) = core.view()
+        if let Some((p, table)) = core.confirmed_view()
             && table.has_expiry(key, p)
         {
             return Ok(true);
@@ -1027,7 +1068,7 @@ impl Backend for Logged {
         }
         // The table first: a commit leaves it only after the tables hold
         // it, so the read of the tables after it misses no commit.
-        let backlog = match core.view() {
+        let backlog = match core.confirmed_view() {
             Some((p, table)) => table.marks(from, to, p),
             None => Vec::new(),
         };

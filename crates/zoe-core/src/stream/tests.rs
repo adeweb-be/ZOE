@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::*;
 use crate::vectors::Passage;
 use crate::vfs::MemVfs;
-use crate::{Subscribed, VectorEncoding};
+use crate::{Options, Subscribed, SystemClock, VectorEncoding};
 
 /// The bytes of one step. A test with small transactions gets several of
 /// them in a step.
@@ -455,6 +455,84 @@ fn a_live_stream_tells_of_a_pack() {
     assert_eq!(parts, [packed]);
 }
 
+/// A commit during a pack can link an object that nothing linked at the tid
+/// of the pack. So a standby packs after this commit.
+#[test]
+fn a_stream_tells_of_a_pack_after_the_commits_that_ran_during_it() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    let last = commit_with_row(&store, Oid(0), ROOT, "registry", b"a");
+    drain(&store, &mut stream, &mut model);
+    let mut during = 0;
+    store
+        .pack_in_batches(last, 1, || {
+            if during < 3 {
+                during += 1;
+                commit(&store, |txn| {
+                    txn.store(Oid(during), Tid::ZERO, &[0; STEP]).unwrap();
+                });
+            }
+        })
+        .unwrap();
+    assert!(during > 0);
+    let parts = drain(&store, &mut stream, &mut model);
+    let packed = Streamed::Packed {
+        tid: last,
+        garbage: true,
+    };
+    let commits = parts
+        .iter()
+        .filter(|part| matches!(part, Streamed::Commit(_)));
+    assert_eq!(commits.count() as u64, during);
+    assert_eq!(parts.last(), Some(&packed), "{parts:?}");
+    assert_eq!(parts.iter().filter(|part| **part == packed).count(), 1);
+}
+
+#[test]
+fn a_stream_announces_the_transactions_that_are_not_whole() {
+    let store = store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    stream.announce();
+    write_everything(&store);
+    let start = |part: &Streamed| {
+        matches!(part, Streamed::Rows(rows)
+            if rows.of == RowsOf::Watermark && rows.items.is_empty())
+    };
+    let parts = drain(&store, &mut stream, &mut model);
+    assert!(!parts.iter().any(start), "a stream starts with a catch-up");
+    // The large pickle goes into the tables, and the other ones into the log.
+    let mut parts = Vec::new();
+    for data in [&b"small"[..], &[7; LARGE], b"small again"] {
+        store.fold().unwrap();
+        commit_with_row(&store, Oid(1), data, "registry", b"k");
+        parts.extend(drain(&store, &mut stream, &mut model));
+    }
+    // Each transaction before the start and after the end of the state has
+    // its row of the namespace.
+    let mut announced = false;
+    let mut starts = 0;
+    for part in &parts {
+        match part {
+            Streamed::Commit(commit) => {
+                let row = |item: &Item| matches!(item, Item::Durable(row) if row.key == b"k");
+                assert_ne!(commit.items.iter().any(row), announced, "{parts:?}");
+            }
+            part if start(part) => {
+                assert!(!announced);
+                announced = true;
+                starts += 1;
+            }
+            Streamed::Rows(rows) if rows.of == RowsOf::Watermark => announced = false,
+            _ => {}
+        }
+    }
+    assert_eq!((starts, announced), (1, false), "{parts:?}");
+    check(&store, &model);
+}
+
 #[test]
 fn a_stream_that_loses_notes_gives_the_whole_state_again() {
     let store = store();
@@ -491,4 +569,160 @@ fn each_write_wakes_the_reader() {
     drop(stream);
     store.outbox_unsubscribe("mail", "sender").unwrap();
     assert_eq!(woken.load(Ordering::SeqCst), 0);
+}
+
+/// Open a new store that waits for a standby.
+fn waiting_store() -> Store {
+    let options = Options {
+        await_standby: true,
+        ..Options::default()
+    };
+    Store::open_full(MemVfs::new(), SystemClock, options).unwrap()
+}
+
+#[test]
+fn a_standby_catches_up_while_commits_wait_for_it() {
+    let store = waiting_store();
+    write_everything(&store);
+    let held = commit_with_row(&store, Oid(3), b"held", "registry", b"c");
+    store.confirm(held);
+    // Two commits wait. One of them would be a direct batch in a store that
+    // waits for nothing.
+    commit(&store, |txn| {
+        txn.store(Oid(4), Tid::ZERO, &vec![7; LARGE]).unwrap();
+        txn.kv_set(Flavour::Durable, "registry", b"c", b"new", None)
+            .unwrap();
+    });
+    let last = commit_with_row(&store, Oid(5), b"last", "registry", b"d");
+    assert_eq!(store.last_transaction(), held);
+
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    let parts = drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), last);
+    let state = parts.iter().position(|part| {
+        matches!(part, Streamed::Rows(rows) if rows.of == RowsOf::Watermark && rows.tid == held)
+    });
+    let after = &parts[state.expect("a state as of the confirmed tid")..];
+    let whole = after.iter().filter_map(|part| match part {
+        Streamed::Commit(commit) => Some(commit.items.len()),
+        _ => None,
+    });
+    // Each commit that waits comes whole, with the row and the generation
+    // of its namespace.
+    assert_eq!(whole.collect::<Vec<_>>(), [3, 3]);
+    assert_eq!(store.last_transaction(), held);
+
+    store.confirm(last);
+    assert_eq!(store.last_transaction(), last);
+    check(&store, &model);
+}
+
+#[test]
+fn a_reader_that_is_not_the_standby_gets_confirmed_commits_only() {
+    let store = waiting_store();
+    let held = write_everything(&store);
+    store.confirm(held);
+    let last = commit_with_row(&store, Oid(3), b"waits", "registry", b"c");
+
+    let woken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&woken);
+    let wake = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut model = Model::default();
+    let mut stream = store.stream(Tid::ZERO, wake).unwrap();
+    stream.confirmed_only();
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), held);
+    assert!(!model.commits.contains_key(&last));
+    let key = ("registry".to_owned(), b"c".to_vec());
+    assert!(!model.durable.contains_key(&key));
+    // A commit in the live part waits too.
+    let next = commit_with_row(&store, Oid(6), b"waits too", "registry", b"c");
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), held);
+
+    woken.store(0, Ordering::SeqCst);
+    store.confirm(last);
+    assert_eq!(woken.load(Ordering::SeqCst), 1, "a confirmation wakes it");
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), last);
+    store.confirm(next);
+    drain(&store, &mut stream, &mut model);
+    check(&store, &model);
+}
+
+#[test]
+fn a_reader_that_holds_a_waiting_commit_gets_no_older_state() {
+    let store = waiting_store();
+    let held = commit_with_row(&store, Oid(1), b"held", "registry", b"a");
+    store.confirm(held);
+    let last = commit_with_row(&store, Oid(1), b"waits", "registry", b"a");
+    // The reader wrote the commit, and its confirmation did not come.
+    let mut stream = open(&store, last);
+    assert_eq!(store.stream_next(&mut stream, STEP).unwrap(), Some(vec![]));
+    assert!(!stream.is_live());
+    store.confirm(last);
+    let mut model = Model::default();
+    drain(&store, &mut stream, &mut model);
+    let key = ("registry".to_owned(), b"a".to_vec());
+    assert_eq!(model.durable[&key], b"waits");
+}
+
+#[test]
+fn a_stream_that_loses_notes_waits_until_the_fold_can_take_its_commits() {
+    let store = waiting_store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    stream.announce();
+    drain(&store, &mut stream, &mut model);
+    let last = commit_with_row(&store, Oid(1), b"waits", "registry", b"a");
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), last);
+    for n in 0..2_000 {
+        store.sequence(&format!("s{n}")).next().unwrap();
+    }
+    // The tables do not hold the commit yet, so no state comes. The stream
+    // does not announce one either: the standby would confirm nothing.
+    loop {
+        let parts = store.stream_next(&mut stream, STEP).unwrap().unwrap();
+        if parts.is_empty() {
+            break;
+        }
+        let state = |part: &Streamed| matches!(part, Streamed::Rows(_));
+        assert!(!parts.iter().any(state), "{parts:?}");
+        parts.into_iter().for_each(|part| model.apply(part));
+    }
+    assert!(stream.is_live(), "the standby can still confirm the commit");
+    store.confirm(last);
+    let parts = store.stream_next(&mut stream, STEP).unwrap().unwrap();
+    assert!(!stream.is_live());
+    let start = parts.iter().find_map(|part| match part {
+        Streamed::Rows(rows) => Some(rows),
+        _ => None,
+    });
+    let start = start.expect("the start of the catch-up");
+    assert_eq!((&start.of, start.tid), (&RowsOf::Watermark, last));
+    assert!(start.items.is_empty());
+    parts.into_iter().for_each(|part| model.apply(part));
+    drain(&store, &mut stream, &mut model);
+    check(&store, &model);
+}
+
+#[test]
+fn a_stream_goes_on_when_the_store_goes_alone() {
+    let store = waiting_store();
+    let mut model = Model::default();
+    let mut stream = open(&store, Tid::ZERO);
+    stream.confirmed_only();
+    drain(&store, &mut stream, &mut model);
+    let last = commit_with_row(&store, Oid(1), b"waits", "registry", b"a");
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), Tid::ZERO);
+    store.set_solo(Some(Tid::ZERO)).unwrap();
+    store.go_alone().unwrap();
+    drain(&store, &mut stream, &mut model);
+    assert_eq!(stream.position(), last);
+    check(&store, &model);
 }

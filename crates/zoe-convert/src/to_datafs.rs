@@ -25,6 +25,7 @@ use crate::compare::{BLOB_SAMPLE_STRIDE, TxnJoin, TxnPair, check_blob, compare_t
 use crate::filestorage::Reader;
 use crate::fsutil::{
     CHUNK, create_dirs, exists, io_error, outside_open_store, parent, sibling, sync_dir, try_lock,
+    whole,
 };
 use crate::report::Problems;
 use crate::walk::each_durable_row;
@@ -98,7 +99,11 @@ const BUSHY: &[u8] = b"bushy";
 /// and `Report.marks` and `Report.kept` count them. It leaves the
 /// retention windows out, and `Report.windows` counts them. It leaves the
 /// vectors of the text deltas out, and `Report.vectors` counts them.
+///
+/// A standby that is not whole fails with `NotWhole`, and the call writes
+/// nothing.
 pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Report, Error> {
+    whole(source)?;
     outside_open_store(source, data_fs)?;
     outside_open_store(source, blob_dir)?;
     let _lock = lock(&sibling(data_fs, LOCK_SUFFIX)?)?;
