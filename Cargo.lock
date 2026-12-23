@@ -4728,6 +4728,9 @@ name = "zoe-server"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4735,6 +4738,7 @@ dependencies = [
  "parquet",
  "qdrant-client",
  "redb 5.0.1",
+ "ring",
  "rmcp",
  "rmpv",
  "roaring",
