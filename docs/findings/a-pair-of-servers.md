@@ -2,7 +2,7 @@
 
 Card ZOE-613. Gate of phase 5. ADR 0075.
 
-**Verdict.** The gate is met. On a cluster of `kind`, each of the five scenarios of `just deploy kind` ran three times under clients that commit: no acknowledged commit was missing, and no client waited longer than @@MAX@@ s for a reply, under the bound of 10 s. The price is the commit: with both servers on one disk, the median commit takes 2.0 to 2.4 times as long as on a server alone, and the pair commits about half as much. Without Kubernetes, a person promotes the standby: after the command, the native client commits again in about one second.
+**Verdict.** The gate is met. On a cluster of `kind`, each of the five scenarios of `just deploy kind` ran three times under clients that commit: no acknowledged commit was missing, and no client waited longer than 7.3 s for a reply, under the bound of 10 s. The price is the commit: with both servers on one disk, the median commit takes 2.0 to 2.4 times as long as on a server alone, and the pair commits about half as much. Without Kubernetes, a person promotes the standby: after the command, the native client commits again in about one second.
 
 All the runs were on one machine (Intel Core Ultra 7 155H, one NVMe disk with encryption, Linux), with other programs beside them. Read the ratios, not the times.
 
@@ -10,13 +10,21 @@ All the runs were on one machine (Intel Core Ultra 7 155H, one NVMe disk with en
 
 The Helm chart as a pair on two workers, with the defaults of the chart and four native clients. "Without a leader" is the longest time in which no client got a reply. "Slowest client" is the longest wait of one client for a reply.
 
-@@KIND@@
+| Scenario | What happens | Without a leader | Slowest client | Missing commits |
+| --- | --- | ---: | ---: | ---: |
+| `kill` | the leader is killed twice, so its standby leads | 6.0, 7.1, 6.0 s | 6.1, 7.1, 6.0 s | 0 |
+| `node` | the node of the leader stops, as in a loss of power | 7.1, 7.0, 6.3 s | 7.1, 7.1, 6.4 s | 0 |
+| `partition` | the leader loses its standby and the API server, and its clients still reach it | 7.2, 7.1, 6.3 s | 7.3, 7.1, 6.3 s | 0 |
+| `rolling` | both pods restart, one after the other | 7.1, 4.1, 7.0 s | 7.1, 4.1, 7.1 s | 0 |
+| `api` | the API server stops for a time | 0.2, 0.0, 0.0 s | 0.3, 0.1, 0.0 s | 0 |
 
-The same servers ran all the scenarios, one after the other, so the lead changed @@TERMS@@ times. After each one, one server had led in each term, and the pair was in sync again. The clients got a reply for @@COMMITS@@ commits in all, and the last leader held each of them.
+The same servers ran all the scenarios, one after the other, so the lead changed nine times. After each one, one server had led in each term, and the pair was in sync again. The clients got a reply for 48,139 commits in all, and the last leader held each of them.
 
 - **`kill`, `node` and `partition` wait for the Lease.** The standby takes the lead when the Lease of the leader ends, so these times come from the settings of the Lease and not from the work.
-- **`rolling`** gives the lead away before each stop, so it does not wait for a Lease.
+- **`rolling`** restarts the two pods one after the other. A clean stop does not give the lead away. In each of these runs the pod of the leader was back before its Lease ended, and led again in the same term. So this time is the stop and the start of one pod.
 - **`api`** moves nothing: the leader goes on while its standby confirms.
+
+**A first run was over the bound.** In two of its three rounds, `node` took 12.0 and 12.1 s, with no commit missing. The servers were not the cause: the standby led after about 7 s. The native client tried both servers at once, and tried again only after both attempts ended. The attempt at the dead host took 5 s to end. The client now tries the server that refused it again in the meantime. The table gives the run with that client.
 
 ## Without an election: a person promotes
 

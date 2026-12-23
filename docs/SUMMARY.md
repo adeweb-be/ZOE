@@ -147,6 +147,7 @@
   - [The embedding providers, the endpoint and the local ONNX provider](spikes/embedding-providers.md)
   - [The vector index and hybrid search](spikes/vector-index-and-hybrid-search.md)
   - [The content tools of the MCP server, the principal and the answer cache](spikes/content-tools-and-answer-cache.md)
+  - [A pair of servers: the failovers, and the cost of a confirmed commit](findings/a-pair-of-servers.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
