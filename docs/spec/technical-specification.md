@@ -792,7 +792,7 @@ A server with `--peer` and empty stores, or stores of a standby, follows the rep
 
 - **Whole or not.** The store records if it holds each write of each transaction up to its last tid. The first copy and a long catch-up go into the store in parts, and the store is not whole before their end. A shorter catch-up, of at most 64 MiB, waits in memory and goes in with one write. So a crash leaves a whole store or one that goes on, and never a store that serves.
 - **One sync for what waits.** The transactions that wait go into the store as one commit batch. Then the standby confirms the last message, unless the store is not whole.
-- **A lost connection** starts a new try after a pause, which grows from 1 to 10 seconds. Each try resolves the name of the peer again and tries each address. The log gives a reason once, not at each try.
+- **A lost connection** starts a new try after a pause, which grows from 1 to 2 seconds. So after a restart of either server, the standby is back before the default `--replication-timeout` of its leader ends. Each try resolves the name of the peer again and tries each address. The log gives a reason once, not at each try.
 - **What follows.** The catalog mirrors, the text indexes and the vector indexes follow the applied transactions, as they follow the commits of a leader.
 - **What does not run.** No sweep and no embedding: the vectors come from the leader. The scrub runs, because it only reads.
 - **The pack.** The stream carries no removal. The standby packs its store after its leader, at the same tid, with the same choice of garbage.
