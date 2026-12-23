@@ -16,7 +16,7 @@ use super::failures::AcceptFailures;
 use super::listener::{Tasks, spawn_counted};
 use crate::protocol::Stopping;
 use crate::protocol::newcomer::{self, Newcomer, Newcomers};
-use crate::replication::{self, Leader};
+use crate::replication::{self, Port, Security};
 use crate::runtime::{Runtime, Tokio};
 use crate::tls::Tls;
 
@@ -24,7 +24,7 @@ use crate::tls::Tls;
 /// the listener.
 pub(super) async fn accept(
     listener: TcpListener,
-    leader: Arc<Leader>,
+    port: Arc<Port>,
     tls: Option<Arc<Tls>>,
     mut stopping: Stopping,
     tasks: Arc<Tasks>,
@@ -57,7 +57,7 @@ pub(super) async fn accept(
         let connection = serve(
             stream,
             peer,
-            Arc::clone(&leader),
+            Arc::clone(&port),
             tls.clone(),
             newcomer,
             stopping.clone(),
@@ -71,7 +71,7 @@ pub(super) async fn accept(
 async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
-    leader: Arc<Leader>,
+    port: Arc<Port>,
     tls: Option<Arc<Tls>>,
     newcomer: Newcomer,
     mut stopping: Stopping,
@@ -83,8 +83,8 @@ async fn serve(
         replication::serve(
             stream,
             peer,
-            false,
-            leader,
+            Security::Plain,
+            port,
             newcomer,
             stopping,
             Arc::new(Tokio),
@@ -102,14 +102,14 @@ async fn serve(
         }
     };
     match handshake {
-        // Each reader of the port only reads, so a read-only client
-        // certificate gives the same stream.
-        Ok((stream, _)) => {
+        // A read-only client certificate is enough for a backup, but not
+        // for a standby.
+        Ok((stream, read_only)) => {
             replication::serve(
                 stream,
                 peer,
-                true,
-                leader,
+                Security::Tls { read_only },
+                port,
                 newcomer,
                 stopping,
                 Arc::new(Tokio),

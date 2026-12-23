@@ -30,6 +30,14 @@
 //! when the client closes, or when the client has every byte that the
 //! server sent. Then the stores close.
 //!
+//! With [`ServeOptions::peer`], the server is one of a pair (ADR 0075). Its
+//! role (`replication::role`) opens the stores, and opens the ports of the
+//! clients while the server leads. The replication port is always open. A
+//! leader publishes each commit after its standby confirmed it. Its ZEO port
+//! and its MCP listener accept clients, and `/readyz` gives 200, once the
+//! standby is in sync or the server acknowledges alone. A stop keeps the
+//! connection of the standby until the clients have their replies.
+//!
 //! With [`ServeOptions::mcp_listen`], the server also serves the read-only
 //! ops tools of `zoe mcp` and the content tools over MCP with streamable
 //! HTTP, on the stores that it holds open. With
@@ -37,22 +45,25 @@
 //! tools, as that principal.
 //!
 //! `options` holds the settings of a server, `listener` the ZEO port: its
-//! socket, the accept loop and the count of the connections, and `mcp` the
-//! MCP listener.
+//! socket, the accept loop and the count of the connections, `mcp` the MCP
+//! listener, and `replication` the replication port. `clients` runs what a
+//! server has for its clients. `pair` gives the stores and the clients of a
+//! server with a peer to its role.
 
+mod clients;
 pub(crate) mod failures;
 mod listener;
 mod mask;
 mod mcp;
 mod options;
+mod pair;
 mod replication;
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
@@ -60,21 +71,22 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use zoe_core::{Options, Store, ZoeError};
 
-use crate::admin::{self, Health, StoreHealth};
+use crate::admin::{self, Health};
 use crate::conflicts::ConflictLog;
-use crate::feed::Feeds;
 use crate::protocol::scrub::Scrubber;
-use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
-use crate::replication::{Leader, Opened, Peer, Standby};
+use crate::protocol::{self, NamedStorage, ResolutionLog, Stopping, Storages};
+use crate::replication::{Decided, Doing, Leader, Opened, Port, Role, RoleSettings};
 use crate::runtime::Tokio;
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
-use listener::{Listener, SocketFile, Tasks, accept, bind_tcp};
+use clients::{Clients, Ports};
+use listener::{Listener, Tasks, bind_tcp};
 pub(crate) use mask::block_stop_signals;
 pub use options::{
-    Address, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE, DEFAULT_SHUTDOWN_TIMEOUT, ServeOptions,
-    StorageOptions,
+    Address, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE, DEFAULT_REPLICATION_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT, ServeOptions, StorageOptions,
 };
+use pair::{Addresses, Pair};
 /// The principal of the sessions of the MCP listener.
 pub use zoe_mcp::Principal;
 
@@ -127,6 +139,9 @@ pub enum Error {
     /// The server has a peer, and an option or a store that a pair of
     /// servers refuses.
     Peer(String),
+    /// The role of a server with a peer did not start: a store does not
+    /// open, or the stores do not fit together.
+    Role(String),
     /// The embedding provider of this storage does not open: a key file
     /// does not read, or an `https` endpoint finds no certificate.
     Embedding(String, zoe_vectors::Refused),
@@ -169,6 +184,7 @@ impl fmt::Display for Error {
                  a record holds pickles in plain bytes"
             ),
             Self::Peer(message) => write!(f, "--peer: {message}"),
+            Self::Role(message) => f.write_str(message),
             Self::Embedding(name, error) => write!(f, "storage {name}: {error}"),
             Self::Qdrant(name, error) => write!(f, "storage {name}: {error}"),
         }
@@ -180,28 +196,31 @@ impl std::error::Error for Error {}
 /// A running server. Dropping it stops it.
 pub struct Server {
     runtime: Option<Runtime>,
-    storages: Option<Arc<Storages>>,
+    /// The clients of a server without a peer.
+    clients: Option<Clients>,
+    /// The end of the role of a server with a peer. It gives the stores that
+    /// were open.
+    role: Option<Mutex<mpsc::Receiver<Vec<Arc<NamedStorage>>>>>,
     /// The address that the server listens on, with the port that it took.
-    /// On a standby, the address that the options give.
+    /// A server with a peer listens there while it leads.
     address: Address,
     /// The address of the peer that a standby follows.
     peer: Option<String>,
-    /// The socket file of a unix domain socket. The stop removes it.
-    socket_file: Option<SocketFile>,
     /// The address of the admin port, when the server has one.
     admin: Option<SocketAddr>,
     /// The address of the MCP listener, when the server has one.
     mcp: Option<SocketAddr>,
     /// The address of the replication port, when the server has one.
     replication: Option<SocketAddr>,
-    /// The MCP server of the listener. The stop waits for its calls.
-    mcp_server: Option<Arc<zoe_mcp::Http>>,
-    /// The sender of the stop to the accept loop and to each connection.
+    /// The sender of the stop to the admin port and to the role.
     stop_signal: watch::Sender<bool>,
-    /// The thread of the scrub, when the server has a scrub interval.
-    scrubber: Option<Scrubber>,
-    /// The accept loop and the connections that run.
-    tasks: Arc<Tasks>,
+    /// The sender of the stop to the replication port. The port of a server
+    /// with a peer stops after the clients.
+    port_signal: watch::Sender<bool>,
+    /// The accept loop and the connections of the replication port.
+    port_tasks: Arc<Tasks>,
+    /// The bound of the queue of a client.
+    client_queue: usize,
     shutdown_timeout: Duration,
     /// SIGTERM and SIGINT, when the start handled them.
     signals: Option<Signals>,
@@ -210,49 +229,47 @@ pub struct Server {
     stop_times: Arc<std::sync::OnceLock<StopTimes>>,
 }
 
-/// The ports that a standby does not open.
-struct Ports {
-    /// The ZEO port, with the address that it took.
-    listener: Listener,
-    address: Address,
-    socket_file: Option<SocketFile>,
-    /// The MCP listener and the replication port. Each accepts after the
-    /// open of the stores.
-    mcp: Option<(TcpListener, SocketAddr)>,
-    replication: Option<(TcpListener, SocketAddr)>,
+/// Listen on `listen`, when the options give it. Return the listener with
+/// the address that it took.
+fn bind_port(
+    listen: Option<SocketAddr>,
+    failed: fn(SocketAddr, io::Error) -> Error,
+) -> Result<Option<(TcpListener, SocketAddr)>, Error> {
+    let Some(listen) = listen else {
+        return Ok(None);
+    };
+    bind_tcp(listen)
+        .and_then(|listener| {
+            let addr = listener.local_addr()?;
+            Ok(Some((listener, addr)))
+        })
+        .map_err(|error| failed(listen, error))
 }
 
-impl Ports {
-    /// Listen on each address that `options` give, in `runtime`.
-    fn bind(runtime: &Runtime, options: &ServeOptions) -> Result<Self, Error> {
-        let _enter = runtime.enter();
-        let failed = |error| Error::Listen(options.listen.clone(), error);
-        let (listener, socket_file) = Listener::bind(&options.listen).map_err(failed)?;
-        let address = listener.address().map_err(failed)?;
-        Ok(Self {
-            listener,
-            address,
-            socket_file,
-            mcp: Self::bind_tcp(options.mcp_listen, Error::McpListen)?,
-            replication: Self::bind_tcp(options.replication_listen, Error::ReplicationListen)?,
-        })
-    }
+/// The addresses of the clients at the start of a server.
+enum Bound {
+    /// A server without a peer listens.
+    Listens(Ports, Address),
+    /// A server with a peer only takes the addresses.
+    Takes(Addresses),
+}
 
-    /// Listen on `listen`, when the options give it. Return the listener
-    /// with the address that it took.
-    fn bind_tcp(
-        listen: Option<SocketAddr>,
-        failed: fn(SocketAddr, io::Error) -> Error,
-    ) -> Result<Option<(TcpListener, SocketAddr)>, Error> {
-        let Some(listen) = listen else {
-            return Ok(None);
+impl Bound {
+    /// Take each address that `options` give. The call runs in the context
+    /// of the runtime.
+    fn new(options: &ServeOptions) -> Result<Self, Error> {
+        if options.peer.is_some() {
+            return Addresses::reserve(options).map(Self::Takes);
+        }
+        let failed = |error| Error::Listen(options.listen.clone(), error);
+        let (zeo, socket_file) = Listener::bind(&options.listen).map_err(failed)?;
+        let address = zeo.address().map_err(failed)?;
+        let ports = Ports {
+            zeo,
+            socket_file,
+            mcp: bind_port(options.mcp_listen, Error::McpListen)?,
         };
-        bind_tcp(listen)
-            .and_then(|listener| {
-                let addr = listener.local_addr()?;
-                Ok(Some((listener, addr)))
-            })
-            .map_err(|error| failed(listen, error))
+        Ok(Self::Listens(ports, address))
     }
 }
 
@@ -270,8 +287,8 @@ struct Builder {
 
 impl Builder {
     /// Return the storage number `n` of the options, with the open store
-    /// `store`. A standby embeds no text: it gets the vectors of its leader.
-    fn storage(&self, n: usize, store: Arc<Store>, standby: bool) -> NamedStorage {
+    /// `store`.
+    fn storage(&self, n: usize, store: Arc<Store>) -> NamedStorage {
         let options = &*self.options;
         let storage = &options.storages[n];
         let read_only = options.is_read_only(storage);
@@ -282,13 +299,16 @@ impl Builder {
             ..storage.vectors.holder()
         });
         // The follower of the vectors calls the provider of the store (ADR
-        // 0071, section 6).
-        let embeds = embedder.as_ref().filter(|_| !standby);
-        catalog.follower = embeds.map(|embedder| zoe_vectors::follower::Config {
-            models: vec![zoe_vectors::follower::Model::of(embedder)],
-            read_only,
-            ..zoe_vectors::follower::Config::default()
-        });
+        // 0071, section 6). A standby embeds no text: it gets the vectors of
+        // its leader.
+        catalog.follower_waits = options.peer.is_some();
+        catalog.follower = embedder
+            .as_ref()
+            .map(|embedder| zoe_vectors::follower::Config {
+                models: vec![zoe_vectors::follower::Model::of(embedder)],
+                read_only,
+                ..zoe_vectors::follower::Config::default()
+            });
         NamedStorage::new(&storage.name, &storage.path, store, options.queues)
             .read_only(read_only)
             .resolution_log(self.resolution_log.clone())
@@ -307,7 +327,7 @@ impl Builder {
     /// start after the end of its copy.
     fn standby(&self, n: usize, store: Arc<Store>) -> io::Result<Opened> {
         let whole = store.standby() == Some(zoe_core::Standby::Complete);
-        let named = self.storage(n, store, true);
+        let named = self.storage(n, store);
         // The metrics give the role from now on.
         named.lag();
         let scrubber = Scrubber::start(
@@ -320,97 +340,6 @@ impl Builder {
         }
         Ok(Opened::new(named, scrubber))
     }
-}
-
-/// Tell if a server with a peer leads (ADR 0075, section 6). `stores` are
-/// its open stores, in the order of `options`.
-///
-/// A store with the row `standby` follows the peer, and so does a server
-/// whose stores are all empty: it copies them. A server with another store
-/// leads. A server has one role, so a standby beside a store that leads is
-/// an error.
-fn leads(options: &ServeOptions, stores: &[Arc<Store>]) -> Result<bool, Error> {
-    let find = |of: fn(&Store) -> bool| {
-        let n = stores.iter().position(|store| of(store))?;
-        Some(options.storages[n].name.as_str())
-    };
-    let standby = find(|store| store.standby().is_some());
-    let leader =
-        find(|store| store.standby().is_none() && store.last_transaction() != zoe_core::Tid::ZERO);
-    match (leader, standby) {
-        (Some(leader), Some(standby)) => Err(Error::Peer(format!(
-            "the store of the storage {standby} is a standby, and the store of the storage \
-             {leader} holds transactions of its own: a server follows its peer with every store, \
-             or with none"
-        ))),
-        (leader, _) => Ok(leader.is_some()),
-    }
-}
-
-/// Follow `peer` with each store of `stores`, one task for each. `tasks`
-/// counts the tasks. The call runs in the context of the runtime.
-fn follow(
-    builder: Builder,
-    peer: &Peer,
-    stores: Vec<Arc<Store>>,
-    health: &Arc<Health>,
-    stopping: &Stopping,
-    tasks: &Arc<Tasks>,
-) -> Result<(), Error> {
-    let runtime: Arc<dyn crate::runtime::Runtime> = Arc::new(Tokio);
-    let threads = NonZeroUsize::new(stores.len() * Standby::THREADS);
-    let pool = Pool::new(threads.unwrap_or(NonZeroUsize::MIN));
-    let builder = Arc::new(builder);
-    let mut opened = Vec::with_capacity(stores.len());
-    for (n, store) in stores.into_iter().enumerate() {
-        match builder.standby(n, store) {
-            Ok(next) => opened.push(next),
-            Err(error) => {
-                // The mirrors that started hold their stores.
-                for opened in opened {
-                    opened.close(&*runtime);
-                }
-                return Err(Error::Runtime(error));
-            }
-        }
-    }
-    health.follows();
-    health.measured(opened.iter().map(Opened::exported).collect());
-    for (n, opened) in opened.into_iter().enumerate() {
-        let storage = builder.options.storages[n].name.clone();
-        let standby = Standby {
-            name: storage.clone(),
-            peer: peer.address.clone(),
-            dial: crate::replication::dial(peer.address.clone(), peer.tls.clone()),
-            open: {
-                let (builder, health) = (Arc::clone(&builder), Arc::clone(health));
-                Arc::new(move |renews| {
-                    let storage = &builder.options.storages[n];
-                    let options = builder.options.store_options(storage);
-                    let store = if renews {
-                        Store::renew_standby(&storage.path, options)
-                    } else {
-                        Store::open_with(&storage.path, options)
-                    };
-                    let store = store.map_err(|error| error.to_string())?;
-                    log_cut(&storage.name, &store);
-                    let opened = builder.standby(n, Arc::new(store));
-                    let opened = opened.map_err(|error| error.to_string())?;
-                    health.measured_again(opened.exported());
-                    Ok(opened)
-                })
-            },
-            runtime: Arc::clone(&runtime),
-            pool: pool.clone(),
-            stopping: stopping.clone(),
-        };
-        let running = tasks.start();
-        tokio::spawn(async move {
-            standby.run(opened).await;
-            drop(running);
-        });
-    }
-    Ok(())
 }
 
 /// The times of a stop that the shutdown timeout bounds. The tests of the
@@ -493,12 +422,12 @@ impl Server {
         }
         // Listen first: a server that cannot listen changes nothing on
         // disk, except a stale socket file that goes. A start that fails
-        // later drops the socket file, which removes it. A server with a
-        // peer opens its stores first: they tell if it is a standby, which
-        // listens on the admin port only.
-        let ports = match options.peer {
-            None => Some(Ports::bind(&runtime, &options)?),
-            Some(_) => None,
+        // later drops the socket file, which removes it.
+        let (bound, replication) = {
+            let _enter = runtime.enter();
+            let bound = Bound::new(&options)?;
+            let port = bind_port(options.replication_listen, Error::ReplicationListen)?;
+            (bound, port)
         };
         let (stop_signal, stopping) = Stopping::new();
         // The admin port answers from now on, 503 until the stores are
@@ -572,17 +501,6 @@ impl Server {
                     .map_err(|error| Error::Qdrant(storage.name.clone(), error))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // This thread is not a thread of the runtime. Each store has its
-        // own lock manager, and each storage its own invalidations.
-        let mut stores = Vec::with_capacity(options.storages.len());
-        for storage in &options.storages {
-            stores.push(open_store(
-                &options,
-                storage,
-                conflict_log.is_some(),
-                &mut open,
-            )?);
-        }
         let options = Arc::new(options);
         let builder = Builder {
             options: Arc::clone(&options),
@@ -591,168 +509,141 @@ impl Server {
             embedders,
             externals,
         };
-        let found: Vec<_> = options
-            .storages
-            .iter()
-            .zip(&stores)
-            .map(|(storage, store)| StoreHealth {
-                name: storage.name.clone(),
-                no_stale_locks: store.lock_table_is_empty(),
-            })
-            .collect();
-        let ports = match (&options.peer, ports) {
-            (Some(peer), None) if leads(&options, &stores)? => {
-                tracing::warn!(
-                    peer = peer.address.as_str(),
-                    "the server leads: it does not compare its terms with those of its peer, so \
-                     check that the peer does not lead too"
-                );
-                Ports::bind(&runtime, &options)?
-            }
-            (Some(peer), None) => {
-                tracing::info!(
-                    peer = peer.address.as_str(),
-                    "the server is a standby: it follows its peer, and listens on the admin port \
-                     only"
-                );
-                let tasks = Arc::new(Tasks::default());
-                {
-                    let _enter = runtime.enter();
-                    follow(builder, peer, stores, &health, &stopping, &tasks)?;
-                }
-                health.opened(found);
-                return Ok(Self {
-                    runtime: Some(runtime),
-                    storages: None,
-                    address: options.listen.clone(),
-                    peer: Some(peer.address.clone()),
-                    socket_file: None,
-                    admin,
-                    mcp: None,
-                    replication: None,
-                    mcp_server: None,
-                    stop_signal,
-                    scrubber: None,
-                    tasks,
-                    shutdown_timeout: options.shutdown_timeout,
-                    signals,
-                    #[cfg(test)]
-                    stop_times: Arc::default(),
-                });
-            }
-            (_, Some(ports)) => ports,
-            (None, None) => unreachable!("a server without a peer bound its ports"),
-        };
-        let stores = stores.into_iter().enumerate();
-        let storages: Vec<_> = stores
-            .map(|(n, store)| {
-                let named = builder.storage(n, store, false);
-                // The catalog mirrors of a registered catalog build in the
-                // background, so the start does not wait for them.
-                named.start_catalog();
-                Arc::new(named)
-            })
-            .collect();
-        let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
-        health.measured(exported.clone());
-        let (mcp, mcp_server) = match ports.mcp {
-            Some((listener, addr)) => {
-                let http = Arc::new(mcp::http(
-                    exported.clone(),
-                    addr.ip().is_loopback(),
-                    options.mcp_principal.clone(),
-                    options.mcp_answers_memory,
-                ));
-                runtime.spawn(mcp::serve(
-                    listener,
-                    Arc::clone(&http),
-                    tls.clone(),
-                    stopping.clone(),
-                ));
-                (Some(addr), Some(http))
-            }
-            None => (None, None),
-        };
-        let pool = Pool::new(options.pool_threads());
-        health.calls(admin::Calls {
-            storages: exported.clone(),
-            pool: pool.clone(),
-            timeout: options.shutdown_timeout,
-        });
-        health.feeds(Feeds::new(
-            exported,
-            pool.clone(),
-            stopping.clone(),
-            options.feed_connections,
-        ));
-        let leader = Arc::new(Leader::new(&storages));
-        let storages = Storages::new(storages, options.queues.client).with_pool(pool);
-        let storages = Arc::new(storages);
-        // The expired keys of the ephemeral namespaces go once a minute.
-        runtime.spawn(protocol::sweep::run(
-            protocol::sweep::stores(&storages),
-            stopping.clone(),
-        ));
-        // The walks of the scrub run on a thread of their own. A thread
-        // that does not start fails the start, as a store that does not
-        // open does.
-        let scrubber = match Scrubber::start(
-            protocol::scrub::stores(&storages),
-            options.scrub_interval,
-            zoe_core::Pace::new(options.scrub_rate),
-        ) {
-            Ok(scrubber) => scrubber,
-            Err(error) => {
-                storages.stop_catalogs();
-                return Err(Error::Runtime(error));
-            }
-        };
-        let tasks = Arc::new(Tasks::default());
-        // The accept loop counts as a task from now on, so a stop waits for
-        // it.
-        let accepting = tasks.start();
-        let accept = accept(
-            ports.listener,
-            Arc::clone(&storages),
-            options.max_frame_size.get(),
-            (!options.idle_timeout.is_zero()).then_some(options.idle_timeout),
-            stopping.clone(),
-            Arc::clone(&tasks),
-            tls.clone(),
-        );
-        runtime.spawn(async move {
-            accept.await;
-            drop(accepting);
-        });
-        let replication = ports.replication.map(|(listener, addr)| {
-            let accepting = tasks.start();
-            let accept = replication::accept(listener, leader, tls, stopping, Arc::clone(&tasks));
-            runtime.spawn(async move {
-                accept.await;
-                drop(accepting);
-            });
-            addr
-        });
-        // Each open loaded the last tid of its store.
-        health.opened(found);
-        Ok(Self {
-            runtime: Some(runtime),
-            storages: Some(storages),
-            address: ports.address,
+        let port = Port::new(options.storages.iter().map(|storage| storage.name.clone()));
+        let (port_signal, port_stopping) = Stopping::new();
+        let port_tasks = Arc::new(Tasks::default());
+        let mut server = Self {
+            clients: None,
+            role: None,
+            address: options.listen.clone(),
             peer: None,
-            socket_file: ports.socket_file,
             admin,
-            mcp,
-            replication,
-            mcp_server,
+            mcp: None,
+            replication: replication.as_ref().map(|(_, addr)| *addr),
             stop_signal,
-            scrubber,
-            tasks,
+            port_signal,
+            port_tasks: Arc::clone(&port_tasks),
+            client_queue: options.queues.client,
             shutdown_timeout: options.shutdown_timeout,
             signals,
             #[cfg(test)]
             stop_times: Arc::default(),
-        })
+            runtime: None,
+        };
+        let accept = replication.map(|(listener, _)| {
+            let accepting = port_tasks.start();
+            let (port, tls, stopping) = (Arc::clone(&port), tls.clone(), port_stopping.clone());
+            let accept = replication::accept(listener, port, tls, stopping, port_tasks);
+            async move {
+                accept.await;
+                drop(accepting);
+            }
+        });
+        match bound {
+            Bound::Listens(ports, address) => {
+                server.address = address;
+                server.mcp = ports.mcp.as_ref().map(|(_, addr)| *addr);
+                // This thread is not a thread of the runtime. Each store has
+                // its own lock manager, and each storage its own
+                // invalidations.
+                let logs_conflicts = builder.conflict_log.is_some();
+                let mut stores = Vec::with_capacity(options.storages.len());
+                for storage in &options.storages {
+                    stores.push(open_store(&options, storage, logs_conflicts, &mut open)?);
+                }
+                let stores = stores.into_iter().enumerate();
+                let storages = stores.map(|(n, store)| {
+                    let named = builder.storage(n, store);
+                    // The catalog mirrors of a registered catalog build in
+                    // the background, so the start does not wait for them.
+                    named.start_catalog();
+                    Arc::new(named)
+                });
+                let storages: Vec<_> = storages.collect();
+                let handle = runtime.handle();
+                let clients =
+                    Clients::start(handle, &options, tls, &health, ports, &storages, None);
+                if clients.is_err() {
+                    protocol::stop_catalogs(&storages);
+                }
+                server.clients = Some(clients?);
+                port.does(Doing::Leads(Arc::new(Leader::new(
+                    &storages,
+                    port_stopping,
+                ))));
+                if let Some(accept) = accept {
+                    runtime.spawn(accept);
+                }
+            }
+            Bound::Takes(addresses) => {
+                server.address = addresses.zeo();
+                server.mcp = addresses.mcp();
+                if let Some(accept) = accept {
+                    runtime.spawn(accept);
+                }
+                let host = Pair {
+                    builder,
+                    runtime: runtime.handle().clone(),
+                    tls,
+                    health: Arc::clone(&health),
+                    addresses: Mutex::new(addresses),
+                };
+                server.takes_role(&runtime, &options, host, port, stopping)?;
+            }
+        }
+        server.runtime = Some(runtime);
+        Ok(server)
+    }
+
+    /// Start the role of a server with a peer, and wait for its first
+    /// decision.
+    fn takes_role(
+        &mut self,
+        runtime: &Runtime,
+        options: &ServeOptions,
+        host: Pair,
+        port: Arc<Port>,
+        stopping: Stopping,
+    ) -> Result<(), Error> {
+        let peer = options.peer.as_ref().expect("the server has a peer");
+        let settings = RoleSettings {
+            names: options.storages.iter().map(|s| s.name.clone()).collect(),
+            peer: peer.address.clone(),
+            timeout: options.replication_timeout,
+            drain: options.shutdown_timeout,
+        };
+        let health = Arc::clone(&host.health);
+        let (role, promotions) = Role::new(
+            settings,
+            crate::replication::dial(peer.address.clone(), peer.tls.clone()),
+            Arc::new(host),
+            port,
+            Arc::new(Tokio),
+            stopping,
+        );
+        health.promotions(promotions);
+        let mut decided = role.decided();
+        let (ended, end) = mpsc::channel();
+        runtime.spawn(async move {
+            // The server that dropped needs no store.
+            let _ = ended.send(role.run().await);
+        });
+        self.role = Some(Mutex::new(end));
+        let first = crate::runtime::block_on(decided.wait_for(Option::is_some));
+        let first = first.ok().and_then(|first| first.clone());
+        let first = first.unwrap_or_else(|| Err("the role of the server ended".to_owned()));
+        if first.map_err(Error::Role)? == Decided::Follows {
+            self.peer = Some(peer.address.clone());
+        }
+        // A standby prints no other line, so the log gives its ports.
+        tracing::info!(
+            listen = %self.address,
+            replication = ?self.replication,
+            mcp = ?self.mcp,
+            "the ports of the server: the replication port is open, and the others open when the \
+             server leads"
+        );
+        Ok(())
     }
 
     /// The TCP address that the server listens on.
@@ -771,16 +662,17 @@ impl Server {
         }
     }
 
-    /// The address of the peer that the server follows as a standby (ADR
-    /// 0075), as its options give it. `None` for a server that serves its
-    /// stores. A standby listens on its admin port only.
+    /// The address of the peer that the server followed at its start as a
+    /// standby (ADR 0075), as its options give it. `None` for another
+    /// server. A standby has its admin port and its replication port open,
+    /// and no port for the clients.
     pub fn follows(&self) -> Option<&str> {
         self.peer.as_deref()
     }
 
     /// The address that the server listens on: the TCP address with the
-    /// port that it took, or the path of its unix domain socket. A standby
-    /// does not listen, and gives the address of its options.
+    /// port that it took, or the path of its unix domain socket. A server
+    /// with a peer listens there while it leads.
     pub fn address(&self) -> &Address {
         &self.address
     }
@@ -840,30 +732,24 @@ impl Server {
         let timeout = self.shutdown_timeout.min(LONGEST_SHUTDOWN_TIMEOUT);
         let start = Instant::now();
         let deadline = start + timeout;
-        // The accept loop drops the listener, and each connection reads no
-        // more calls. The sessions run the calls that wait, then end. Each
-        // connection drops the bytes that arrive until it closes.
         self.stop_signal.send_replace(true);
-        // The MCP sessions end, and an MCP call that did not start fails.
-        if let Some(http) = &self.mcp_server {
-            http.stop();
-        }
-        // A pack, or a close of the windows in the sweep, ends after its
-        // step: the wake ends its pause.
-        if let Some(storages) = &self.storages {
-            storages.wake_packs();
-            // The follower of the vectors ends its step, and a call of its
-            // provider ends at its next check.
-            storages.signal_followers();
-        }
-        // A walk of the scrub ends after its current chunk.
-        if let Some(scrubber) = &self.scrubber {
-            scrubber.signal();
-        }
         let forced = timeout - FORCED_CLOSE.min(timeout / 2);
-        if self.tasks.wait(forced) > 0 {
-            tracing::warn!("the shutdown timeout ends: closing the connections that remain");
+        let clients = self.clients.take();
+        if let Some(clients) = &clients {
+            clients.signal();
+            self.port_signal.send_replace(true);
+            clients.wait(forced);
         }
+        // The role stops the clients, then the streams, and gives its open
+        // stores back.
+        let role = self.role.take().map(|role| {
+            let role = role.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let rest = deadline.saturating_duration_since(Instant::now());
+            role.recv_timeout(rest.max(FORCED_CLOSE))
+        });
+        self.port_signal.send_replace(true);
+        let rest = (start + forced).saturating_duration_since(Instant::now());
+        self.port_tasks.wait(rest);
         // The stop of the runtime drops the tasks that remain, so their
         // connections close and their sessions end after the current call.
         // It waits for the sessions until the deadline, and not longer.
@@ -873,47 +759,37 @@ impl Server {
         std::thread::scope(|scope| {
             scope.spawn(move || runtime.shutdown_timeout(rest));
         });
-        // The listener is gone. The drop removes the socket file.
-        drop(self.socket_file.take());
         #[cfg(test)]
         let _ = self.stop_times.set(StopTimes {
             start,
             waited: Instant::now(),
         });
-        // An MCP call holds the store that it reads while it runs, and does
-        // not stop. The stop of the runtime waited for it until the
-        // deadline.
-        if let Some(http) = self.mcp_server.take()
-            && !http.wait(deadline)
-        {
-            tracing::warn!(
-                "an MCP call still runs at the end of the shutdown timeout: \
-                 the store that it reads does not close cleanly"
-            );
-        }
-        // A walk of the scrub holds its store. The stop signal ends the walk
-        // after its current chunk. Wait for the thread until the deadline.
-        if let Some(scrubber) = self.scrubber.take()
-            && !scrubber.wait(deadline)
-        {
-            tracing::warn!(
-                "a walk of the scrub still runs at the end of the shutdown timeout: \
-                 its store does not close cleanly"
-            );
-        }
+        let storages = match (clients, role) {
+            (Some(clients), _) => clients.finish(deadline),
+            (None, Some(Ok(storages))) => Arc::new(Storages::new(storages, self.client_queue)),
+            (None, Some(Err(_))) => {
+                tracing::warn!(
+                    "the work on the stores still runs at the end of the shutdown timeout: the \
+                     stores do not close cleanly"
+                );
+                return;
+            }
+            (None, None) => return,
+        };
         // A session or an MCP call that runs holds the store of its
         // storage. This drop closes every other store. The catalog mirrors
         // stop first: a build holds a share of its store while it reads.
-        if let Some(storages) = self.storages.take() {
-            storages.stop_catalogs();
-            for name in Storages::held(&storages) {
-                tracing::warn!(
-                    storage = name,
-                    "a session or an MCP call still runs at the end of the shutdown \
-                     timeout: the store of the storage does not close cleanly"
-                );
-            }
-            drop(storages);
+        storages.stop_catalogs();
+        // A walk of the scrub of a standby ends after its current chunk.
+        while !Storages::held(&storages).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for name in Storages::held(&storages) {
+            tracing::warn!(
+                storage = name,
+                "a session or an MCP call still runs at the end of the shutdown \
+                 timeout: the store of the storage does not close cleanly"
+            );
         }
     }
 }
@@ -952,10 +828,10 @@ fn qdrant(
 fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
     let mut places = options.storages.len() * NamedStorage::PLACES;
     if options.replication_listen.is_some() {
-        places += Leader::threads(options.storages.len());
+        places += Port::threads(options.storages.len());
     }
     if options.peer.is_some() {
-        places += options.storages.len() * Standby::THREADS;
+        places += Role::threads(options.storages.len());
     }
     let threads = protocol::server_threads(options.pool_threads(), places);
     tokio::runtime::Builder::new_multi_thread()
@@ -992,12 +868,6 @@ fn open_store(
     // encrypted store (ADR 0068, section 4).
     if logs_conflicts && store.is_encrypted() {
         return Err(Error::SealedConflictLog(storage.name.clone()));
-    }
-    if options.peer.is_some() && store.fork_info().is_some() {
-        return Err(Error::Peer(format!(
-            "the store of the storage {} is a fork, which gives no stream",
-            storage.name
-        )));
     }
     Ok(store)
 }
@@ -1125,7 +995,7 @@ mod tests {
         assert_eq!(admin_get(admin, "/readyz").unwrap(), 200);
 
         // A task that runs holds the stop. The admin port is not one.
-        let holding = server.tasks.start();
+        let holding = server.clients.as_ref().unwrap().tasks.start();
         let stop = std::thread::spawn(move || server.stop());
         let deadline = Instant::now() + Duration::from_secs(10);
         while admin_get(admin, "/readyz").unwrap() != 503 {

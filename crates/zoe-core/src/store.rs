@@ -3,7 +3,7 @@
 use std::io;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use crate::vfs::{Dir, MemVfs, OsVfs, Vfs};
 use crate::wal::Logged;
 
 /// The name of the database file in the store directory.
-const DATABASE: &str = "zoe.redb";
+pub(crate) const DATABASE: &str = "zoe.redb";
 
 /// The name under which a new database is written before it is renamed.
 const NEW_DATABASE: &str = "zoe.redb.new";
@@ -74,10 +74,14 @@ fn repair_database(path: &Path, cache_size: Option<usize>) -> Result<()> {
 /// database for writes, which repairs it, then fold the log into its tables
 /// slice by slice (ADR 0056, section 14). Write only the database file. A
 /// damaged log fails with `CorruptTxn` after the repair of the database,
-/// and folds nothing.
+/// and folds nothing. The log of a store that is not whole does not count
+/// (`cut::drop_unfolded`), so the call does not fold it.
 fn repair_store(dir: &Path, path: &Path, options: &Options) -> Result<()> {
     let db = open_for_repair(path, options.cache_size)?;
     let backend = RedbBackend::open_for(db, reading(options), Given::of(options))?;
+    if backend.pair_rows()?.standby == Some(Standby::Copying) {
+        return Ok(());
+    }
     crate::wal::fold_into(dir, &backend, options.write_log.slice_bytes)
 }
 
@@ -143,12 +147,12 @@ fn blob_location(blob_dir: &Path) -> Result<(PathBuf, String)> {
 /// The directory that holds the blob directory of a store, and the name of
 /// the blob directory there. `None` keeps the blob files in `blobs` in the
 /// store directory.
-type Relocation = Option<(Box<dyn Dir>, String)>;
+pub(crate) type Relocation = Option<(Box<dyn Dir>, String)>;
 
 /// Return the relocation of the blob directory that `options` gives, with
 /// `open` to open the directory that holds it. Without `blob_dir`, return
 /// `None` and open nothing. `blob_location` checks the path first.
-fn relocation(
+pub(crate) fn relocation(
     options: &Options,
     open: impl FnOnce(PathBuf) -> Result<Box<dyn Dir>>,
 ) -> Result<Relocation> {
@@ -157,6 +161,16 @@ fn relocation(
     };
     let (parent, name) = blob_location(blob_dir)?;
     Ok(Some((open(parent)?, name)))
+}
+
+/// Return the directory that holds the blob directory of the store in
+/// `dir`. The blob store shares `dir` with the store, or gets the place that
+/// `relocated` gives.
+pub(crate) fn blob_dir(dir: &Arc<dyn Dir>, relocated: Relocation) -> Arc<dyn Dir> {
+    match relocated {
+        Some((parent, name)) => Arc::new(blob::Relocated::new(Arc::clone(dir), parent, name)),
+        None => Arc::clone(dir),
+    }
 }
 
 /// Return the absolute path of `path`, with no `..` and with no symbolic
@@ -199,7 +213,7 @@ fn outside_bases(fork: &Path, directories: &[PathBuf]) -> Result<()> {
 /// Return `error`, an error of the open of the store in the folder
 /// `folder`, with the folder in a `WrongKey` that names none (ADR 0065,
 /// section 5).
-fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
+pub(crate) fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
     match error {
         ZoeError::WrongKey {
             store,
@@ -380,6 +394,13 @@ pub struct Options {
     /// else. Every other writer open of a standby fails with `Standby`. A
     /// read-only open does not need it. False by default.
     pub open_standby: bool,
+    /// Hold each commit back until a standby confirms it (ADR 0075, section
+    /// 3): the fold and the readers take a commit only after
+    /// `Store::confirm`. Only a server that leads a pair sets it. The hold
+    /// starts with the open, so a commit that the open finds in the log
+    /// waits too. A store with the row `solo` or with the row `standby`, and
+    /// a read-only open, hold nothing back. False by default.
+    pub await_standby: bool,
     /// The age at which a sweep step drops a consumer of the outbox: a
     /// message after its position, or a commit for a consumer of the
     /// feed, whose tid is older than this (ADR 0064, section 4). The
@@ -475,6 +496,7 @@ impl Default for Options {
             without_key: false,
             damaged_headers: false,
             open_standby: false,
+            await_standby: false,
             outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
@@ -664,6 +686,9 @@ pub struct Store {
     /// tables hold them. A write takes this lock under the commit
     /// sequencer.
     pub(crate) pair: Mutex<PairRows>,
+    /// True from an open outside the pair of the store to its first commit,
+    /// which writes the row `solo` first (`Store::leave_pair`).
+    pub(crate) leaves_pair: AtomicBool,
 }
 
 impl Store {
@@ -929,8 +954,13 @@ impl Store {
             .with_compression(options.compression)
             .with_file_len(file_len);
         // The refusal comes before the open creates anything for the log.
-        if !options.open_standby && backend.pair_rows()?.standby.is_some() {
+        let pair = backend.pair_rows()?;
+        if !options.open_standby && pair.standby.is_some() {
             return Err(ZoeError::Standby);
+        }
+        let awaits = options.await_standby && pair.standby.is_none() && pair.solo.is_none();
+        if awaits && backend.fork_rows().is_some() {
+            return Err(ZoeError::Unsupported("a fork has no standby"));
         }
         let link = match (backend.fork_rows().cloned(), given) {
             (None, None) => None,
@@ -962,11 +992,16 @@ impl Store {
         };
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let blob_dir = self::blob_dir(&dir, relocated);
+        if pair.standby == Some(Standby::Copying) {
+            crate::cut::drop_unfolded(&backend, &pair, &*dir, &blob_dir)?;
+        }
         let logged = Logged::open(
             backend,
             Arc::clone(&dir),
             Arc::clone(&clock),
             options.write_log.clone(),
+            awaits,
         )?;
         let next_oid = logged.next_oid();
         let backend: Box<dyn Backend> = match &link {
@@ -978,7 +1013,7 @@ impl Store {
             None => Box::new(logged),
         };
         Self::assemble(
-            backend, next_oid, dir, clock, options, false, relocated, link,
+            backend, next_oid, dir, clock, options, false, blob_dir, link,
         )
     }
 
@@ -1074,6 +1109,7 @@ impl Store {
             None => Box::new(backend),
         };
         let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let blob_dir = self::blob_dir(&dir, relocated);
         let store = Self::assemble(
             backend,
             next_oid,
@@ -1081,7 +1117,7 @@ impl Store {
             Arc::new(SystemClock),
             options,
             true,
-            relocated,
+            blob_dir,
             link,
         )?;
         Ok((Arc::clone(&store.backend), next_oid))
@@ -1412,7 +1448,7 @@ impl Store {
         let backend = RedbBackend::open_migrating(db)?;
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
-        let logged = Logged::open(backend, dir, clock, WriteLog::default())?;
+        let logged = Logged::open(backend, dir, clock, WriteLog::default(), false)?;
         logged.fold(logged.last_tid())?;
         logged.close(true);
         if logged.fold_failed() || logged.backlog_bytes() != 0 {
@@ -1563,6 +1599,7 @@ impl Store {
             None => Box::new(backend),
         };
         let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let blob_dir = self::blob_dir(&dir, relocated);
         let mut store = Self::assemble(
             backend,
             next_oid,
@@ -1570,7 +1607,7 @@ impl Store {
             Arc::new(SystemClock),
             options,
             true,
-            relocated,
+            blob_dir,
             link,
         )?;
         store.repaired = repaired;
@@ -1595,10 +1632,9 @@ impl Store {
     }
 
     /// Make a store from an open backend and the directory that holds its
-    /// lock. The blob store and the staging area share the directory.
-    /// `relocated` puts the blob directory outside it, as `open_full`
-    /// tells: the staging area stays in the store directory. `fork` is the
-    /// base of a fork, whose backend reads it.
+    /// lock. The staging area uses the directory, and so does the blob store
+    /// when `blob_dir` is that directory (`blob_dir`). The store directory is
+    /// held once. `fork` is the base of a fork, whose backend reads it.
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         backend: Box<dyn Backend>,
@@ -1607,12 +1643,16 @@ impl Store {
         clock: Arc<dyn Clock>,
         options: Options,
         read_only: bool,
-        relocated: Relocation,
+        blob_dir: Arc<dyn Dir>,
         fork: Option<ForkLink>,
     ) -> Result<Self> {
         let last_tid = backend.last_tid();
         let frames = backend.frames().clone();
         let pair = backend.pair_rows()?;
+        let leaves_pair = !pair.terms.is_empty()
+            && pair.standby.is_none()
+            && pair.solo.is_none()
+            && !(options.await_standby || read_only || fork.is_some());
         // A store in memory gives its database file a path without a
         // folder.
         let folder = dir
@@ -1624,12 +1664,6 @@ impl Store {
             .blob_dir
             .as_deref()
             .and_then(|path| std::path::absolute(path).ok());
-        // The store directory is held once. The blob store and the staging
-        // area share it.
-        let blob_dir: Arc<dyn Dir> = match relocated {
-            Some((parent, name)) => Arc::new(blob::Relocated::new(Arc::clone(&dir), parent, name)),
-            None => Arc::clone(&dir),
-        };
         let sealed = frames.is_sealed();
         let opened = Arc::new(Opened {
             backend,
@@ -1682,6 +1716,7 @@ impl Store {
             outbox: crate::outbox::State::new(options.outbox_max_age),
             notes: Arc::default(),
             pair: Mutex::new(pair),
+            leaves_pair: AtomicBool::new(leaves_pair),
         })
     }
 
@@ -1975,7 +2010,8 @@ impl Store {
 
     /// Fold every commit that the log holds into the tables, and wait for
     /// the end of that fold (ADR 0056). The commits after the call can
-    /// stay in the log.
+    /// stay in the log, and so does each commit that waits for the
+    /// confirmation of a standby.
     ///
     /// A store with nothing to fold, a read-only store included, returns
     /// at once. A store that halted, or whose fold failed, fails with
@@ -1988,7 +2024,8 @@ impl Store {
             let sequencer = self.lock_sequencer();
             (*sequencer).ok_or(ZoeError::Halted)?
         };
-        self.backend.fold(last.max(self.last_transaction()))
+        let last = last.max(self.last_committed());
+        self.backend.fold(last.min(self.backend.confirmed()))
     }
 
     /// Return the bytes of the backlog: the commits that the log holds and
@@ -2010,7 +2047,8 @@ impl Store {
 
     /// Return the current pickle of `oid` and its serial.
     pub fn load(&self, oid: Oid) -> Result<(Vec<u8>, Tid)> {
-        match self.backend.load_before(oid, Tid::MAX)? {
+        let before = Tid(self.backend.confirmed().0.saturating_add(1));
+        match self.backend.load_before(oid, before)? {
             Some(record) if !record.data.is_empty() => Ok((record.data, record.tid)),
             _ => Err(ZoeError::NotFound { oid }),
         }
@@ -2031,8 +2069,17 @@ impl Store {
         self.compression
     }
 
-    /// Return the tid of the last committed transaction.
+    /// Return the tid of the last committed transaction. A transaction that
+    /// waits for the confirmation of a standby does not count (ADR 0075,
+    /// section 3).
     pub fn last_transaction(&self) -> Tid {
+        self.last_committed().min(self.backend.confirmed())
+    }
+
+    /// Return the tid of the last transaction that the store holds with a
+    /// sync, confirmed or not. The commit path, the stream of a standby and
+    /// the leader read it: no reader gets it.
+    pub fn last_committed(&self) -> Tid {
         self.backend.last_tid()
     }
 
@@ -2345,7 +2392,6 @@ impl std::str::FromStr for Compression {
 pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]

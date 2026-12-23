@@ -1128,11 +1128,11 @@
     </key>
     <key name="peer" datatype="string">
       <description>
-        The replication port of the other server of a pair, as HOST:PORT. A
-        server whose stores are empty copies the stores of its peer and
-        follows it as a standby, with its ZEO port closed. Another server
-        leads. It needs replication-listen. A server with a peer refuses
-        shared-blob-dir, read-only and a fork.
+        The replication port of the other server of a pair, as HOST:PORT.
+        The server asks its peer at its start, then leads, waits, or
+        follows as a standby, with its ZEO port closed. A server whose
+        stores are empty follows. It needs replication-listen. A server
+        with a peer refuses shared-blob-dir, read-only and a fork.
       </description>
     </key>
     <key name="peer-tls-ca" datatype="string">
@@ -1141,6 +1141,13 @@
         as PEM. With it or with tls-cert, the connection to the peer speaks
         TLS. Without it, the CA certificates of the system. A leading ~ is
         the home directory. It needs peer.
+      </description>
+    </key>
+    <key name="replication-timeout" datatype="string">
+      <description>
+        The longest time that a leader waits for its standby, in whole
+        seconds, 1 or more, such as 5s. The default is 5. Past it, the
+        server acknowledges the commits alone.
       </description>
     </key>
     <key name="feed-connections" datatype="string">

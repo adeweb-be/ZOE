@@ -645,7 +645,7 @@ impl Store {
     ) -> Result<()> {
         check_index(index)?;
         check_model(model)?;
-        let snapshot = self.text_snapshot(before);
+        let snapshot = self.text_view(before);
         let clear =
             self.text_clears
                 .newest_before(self, &text::clear_prefix(catalog, index), snapshot)?;

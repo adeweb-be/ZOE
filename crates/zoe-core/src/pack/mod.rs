@@ -208,6 +208,9 @@ pub(crate) const DEFAULT_PAUSE: Duration = Duration::from_millis(2);
 /// pauses this long, so a pack never holds the lock of a pack for ever.
 pub const MAX_PACK_PAUSE: Duration = Duration::from_secs(1);
 
+/// The time between two looks of a pack at the confirmed tid.
+const CONFIRMED: Duration = Duration::from_millis(10);
+
 /// The number of record keys that one read of the key scan asks for.
 const KEY_CHUNK: usize = 4096;
 
@@ -443,6 +446,19 @@ impl<'s, F: FnMut() -> bool> Steps<'s, F> {
         }
         if (self.stop)() {
             return Err(ZoeError::Closed);
+        }
+        Ok(())
+    }
+
+    /// Wait until the standby of the store confirmed each commit up to
+    /// `last`: the fold takes no commit before that (ADR 0075, section 3).
+    /// Fail with `Closed` when the stop returns true.
+    fn confirmed(&mut self, last: Tid) -> Result<()> {
+        while self.store.backend.confirmed() < last {
+            self.store.pack_waker().0.wait(CONFIRMED);
+            if (self.stop)() {
+                return Err(ZoeError::Closed);
+            }
         }
         Ok(())
     }
@@ -733,6 +749,7 @@ impl Store {
         // The tables hold each commit up to the last tid, and the table of
         // the write-ahead log none of them, before the mark: the pack
         // removes rows of the tables only (ADR 0056, section 15).
+        steps.confirmed(last)?;
         self.backend.fold(last)?;
         let mut pack = Pack::new(self, tid, (tid > watermark).then_some(tid));
         pack.gc = steps.garbage;

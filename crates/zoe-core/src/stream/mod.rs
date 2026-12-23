@@ -9,17 +9,21 @@
 //! 2. **The state**, as of one tid T: the sequences, the namespaces, the
 //!    outbox, the consumers, the marks, the kept revisions and the pack
 //!    watermark. The stream folds the log, then opens one snapshot of the
-//!    tables. Each commit writes its state and the last tid in one backend
-//!    write, so the snapshot holds the state of its last tid T and of no
-//!    other tid. The stream first gives the transactions up to T, then the
-//!    state. The snapshot stays open for this short part only, because an
-//!    open snapshot makes the database file grow.
+//!    tables. The fold takes no commit that waits for the confirmation of a
+//!    standby, so such a commit is after T, and the live part gives it
+//!    whole. So a standby can catch up while commits wait for it. Each
+//!    commit writes its state and the last tid in one backend write, so the
+//!    snapshot holds the state of its last tid T and of no other tid. The
+//!    stream first gives the transactions up to T, then the state. The
+//!    snapshot stays open for this short part only, because an open
+//!    snapshot makes the database file grow.
 //! 3. **The live part**: each commit from the unfolded table of the log,
 //!    which holds each write of it. The stream goes back to the first two
 //!    parts when that table does not hold the next commit any more: a
 //!    direct batch, or a reader that is slower than the fold. Then the
 //!    state is only what those commits wrote, as the notes tell
-//!    (`notes`), or the whole state when notes are lost.
+//!    (`notes`), or the whole state when notes are lost. The part ends
+//!    only when each commit that it gave is confirmed.
 //!
 //! A standby applies the stream (`apply`).
 //!
@@ -365,6 +369,8 @@ pub struct Stream {
     position: Tid,
     part: Part,
     pending: Pending,
+    /// True to give only what a standby confirmed.
+    confirmed: bool,
     /// True to give the start of a catch-up in the live part.
     announces: bool,
 }
@@ -379,6 +385,15 @@ impl Stream {
     /// new commits follow. While it is false, no pack may run.
     pub fn is_live(&self) -> bool {
         matches!(self.part, Part::Live)
+    }
+
+    /// Give a commit that waits for the confirmation of a standby only after
+    /// that confirmation. Each reader but the standby itself needs it: a
+    /// backup must not hold a commit that a failover can lose (ADR 0075,
+    /// section 3).
+    pub fn confirmed_only(&mut self) {
+        self.confirmed = true;
+        self.reader.wait_confirmed(true);
     }
 
     /// Give rows `Watermark` without an item each time that the live part
@@ -479,8 +494,10 @@ impl Store {
     /// thread of the write. It must not block and must not call the store.
     ///
     /// The caller checks that the store holds the transaction `after`
-    /// (`stream_goes_on`). A fork fails with `Unsupported`: its history
-    /// is in its base too.
+    /// (`stream_goes_on`). When the reader is the standby of the store, the
+    /// caller also gives `after` to `confirm`: the stream waits until the
+    /// transactions that its reader holds are confirmed. A fork fails with
+    /// `Unsupported`: its history is in its base too.
     pub fn stream(&self, after: Tid, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Stream> {
         if self.fork_info().is_some() {
             return Err(ZoeError::Unsupported("a fork gives no stream"));
@@ -491,6 +508,7 @@ impl Store {
             position: after,
             part: Part::Tables(Box::new(Tables::new(after, true))),
             pending: Pending::default(),
+            confirmed: false,
             announces: false,
         })
     }
@@ -504,10 +522,14 @@ impl Store {
     }
 
     /// Return the next parts of `stream`, about `most` bytes of them, and
-    /// at least one whole transaction when there is one. An empty list of a
-    /// live stream tells that nothing waits: `wake` tells when to call
-    /// again. `None` tells that a pack removed transactions after the
-    /// position, so the reader needs a new copy.
+    /// at least one whole transaction when there is one.
+    ///
+    /// An empty list tells that nothing waits, or that the stream waits for
+    /// the confirmation of a transaction that its reader holds: `wake` tells
+    /// when to call again. A live stream that goes back to the tables can
+    /// give an empty list too, and it is no longer live: call again at once.
+    /// `None` tells that a pack removed transactions after the position, so
+    /// the reader needs a new copy.
     ///
     /// The call reads the tables and can wait for the fold. No commit waits
     /// for it.
@@ -520,6 +542,10 @@ impl Store {
         loop {
             match std::mem::replace(&mut stream.part, Part::Live) {
                 Part::Tables(tables) => {
+                    if self.waits_to_fold(stream) {
+                        stream.part = Part::Tables(tables);
+                        return Ok(Some(out.parts));
+                    }
                     if !self.tables_part(stream, tables, &mut out)? {
                         return Ok(None);
                     }
@@ -616,6 +642,8 @@ impl Store {
                 let published = self.published();
                 (self.backend.frozen()?, published)
             };
+            // An older state takes writes from the reader (`waits_to_fold`).
+            debug_assert!(tables.last_tid() >= stream.position);
             // A batch notes its state under the sequencer after its write.
             // So the notes hold each commit of the snapshot from here.
             drop(self.lock_sequencer());
@@ -728,12 +756,28 @@ impl Store {
         Ok(())
     }
 
+    /// Tell if the reader holds a commit that waits for the confirmation of
+    /// a standby. The fold cannot take that commit yet, and a state from the
+    /// tables would be older than the reader. The confirmation wakes the
+    /// reader.
+    fn waits_to_fold(&self, stream: &Stream) -> bool {
+        if self.backend.confirmed() >= stream.position {
+            return false;
+        }
+        stream.reader.wait_confirmed(true);
+        self.backend.confirmed() < stream.position
+    }
+
     /// Give the new commits and the other new writes. Set the next part
     /// when the table of the log does not hold the next commit.
     fn live_part(&self, stream: &mut Stream, out: &mut Out) -> Result<()> {
         // A sequence goes before the commits that use its values. So the
         // notes come after this tid, and the commits after it wait.
-        let last = self.last_transaction();
+        let last = if stream.confirmed {
+            self.last_transaction()
+        } else {
+            self.last_committed()
+        };
         stream.take_notes();
         stream.sequences(out);
         let commits = if stream.pending.lost {
@@ -745,6 +789,12 @@ impl Store {
                 .logged_commits(stream.position, last, out.most as u64)?
         };
         let Some(commits) = commits else {
+            // The live part ends after the confirmation of its commits: a
+            // standby confirms nothing between it and the end of the next
+            // state.
+            if self.waits_to_fold(stream) {
+                return Ok(());
+            }
             if stream.announces {
                 let start = Rows {
                     of: RowsOf::Watermark,

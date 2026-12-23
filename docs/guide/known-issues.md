@@ -46,6 +46,14 @@ After a process ends without a close, the next open repairs the database file. T
 
 When the host of the server loses its power, a stock ZEO client waits about 15 minutes before it connects again. The native client of `<zoeclient>` needs at most 5 seconds. A setting of the operating system makes the time of the stock client shorter (see [Connect clients](clients.md#a-server-host-that-dies)).
 
+## A pair of servers
+
+- While the leader acknowledges alone, a loss of its host loses the commits that the standby does not hold (see [A commit waits for the standby](server.md#a-commit-waits-for-the-standby)).
+- `zoe admin promote --leader-is-stopped` believes the person. When the other server still runs and nobody reaches it, both servers take commits. At the first contact, one of them stops, and its later commits do not come over.
+- When the connection breaks in the middle of a switchover, both servers can be standbys. Run `zoe admin promote` again on one of them.
+- A store whose copy, catch-up or return stopped in its middle cannot lead before it followed its leader to the end.
+- A server that was away when its leader wrote vectors for old texts embeds these texts again after its promotion.
+
 ## The KV namespaces outside ZOE
 
 A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `zodbconvert`, and a copy through the ZODB iterator leave them out: the queue of queued indexing, the locks of edit forms, and the records of a moved registry. See [Plone](plone.md#uninstall) before you leave ZOE.
@@ -55,7 +63,7 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 The store and the server:
 
 - a backup of a store that a Zope instance holds in-process, a continuous backup, and dumps to a bucket;
-- a failover: a server can follow another one as [a standby](server.md#a-standby), but the leader does not wait for it, no command promotes it, and it serves no reads and no backup;
+- a failover without a person: [a standby](server.md#a-leader-and-its-standby) takes the lead only after `zoe admin promote`, on Kubernetes too, and it serves no reads and no backup;
 - a second replica, a Helm chart, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
 - a fork of a store that a server holds;

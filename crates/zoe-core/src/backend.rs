@@ -232,6 +232,45 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Return the last tid that a standby confirmed, or `Tid::MAX` for a
+    /// store that waits for no standby (ADR 0075, section 3). The fold takes
+    /// no commit after it, and these reads give nothing of one:
+    /// `load_before_next`, `history`, `txns_before`, `current_from`,
+    /// `kv_row`, `kv_rows`, `kv_expiry_has` and `mark_rows`. The other reads
+    /// serve the commit path too, so they give each commit of the log.
+    /// This default waits for no standby.
+    fn confirmed(&self) -> Tid {
+        Tid::MAX
+    }
+
+    /// Raise the confirmed tid to `tid`. `Tid::MAX` ends the wait for a
+    /// standby. A lower tid changes nothing.
+    fn confirm(&self, tid: Tid) {
+        let _ = tid;
+    }
+
+    /// Wait for a standby from now on: set the confirmed tid to `last`, the
+    /// last tid of the store. The caller holds the commit sequencer.
+    fn await_standby(&self, last: Tid) {
+        let _ = last;
+    }
+
+    /// Tell if the backlog of the log has room for a commit batch of `bytes`
+    /// bytes, so that `begin_batch` does not wait for the fold. This default
+    /// has no log.
+    fn has_room(&self, bytes: u64) -> bool {
+        let _ = bytes;
+        true
+    }
+
+    /// Wait until `has_room` is true. A failed fold gives `Halted`. The
+    /// caller holds no lock: the wait can be as long as the wait for a
+    /// standby.
+    fn wait_for_room(&self, bytes: u64) -> Result<()> {
+        let _ = bytes;
+        Ok(())
+    }
+
     /// Return the bytes of the backlog of the log (ADR 0056). This default
     /// has no log: it gives 0.
     fn backlog_bytes(&self) -> u64 {
@@ -1240,6 +1279,14 @@ pub trait WriteTxn {
     /// store. The default fails: the backend keeps no delta.
     fn remove_text(&mut self, _key: &[u8]) -> Result<()> {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
+    }
+
+    /// Stage the removal of each vector of the delta `key`, a key of
+    /// `text_deltas`. The delta can be missing: the cut of the log uses
+    /// this (`Store::cut`). The default removes nothing: the backend keeps
+    /// no vector.
+    fn remove_vectors(&mut self, _key: &[u8]) -> Result<()> {
+        Ok(())
     }
 
     /// Stage the move of a store of format 4 or of format 3 to this

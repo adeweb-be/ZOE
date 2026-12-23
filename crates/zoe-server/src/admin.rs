@@ -6,9 +6,11 @@
 //! - `GET /readyz` gives 200 when every store loaded its last tid and its
 //!   lock table held no entry at the open, and the server does not stop.
 //!   Otherwise it gives 503.
-//! - On a standby (ADR 0075), both say `standby` for each storage. `/healthz`
-//!   gives 200, and `/readyz` gives 503, so nothing sends a client there.
-//!   The feed and the calls give 503 with the code `standby`.
+//! - On a server with a peer that does not lead (ADR 0075), both say
+//!   `standby`, `waiting: REASON` or `stopped: REASON` for each storage.
+//!   `/healthz` gives 200, and `/readyz` gives 503, so nothing sends a client
+//!   there. The feed and the calls give 503 with the code `standby` or
+//!   `waiting`, except `promote`.
 //! - `GET /metrics` gives the metrics of each storage in the Prometheus
 //!   text format once every store is open, and 503 before.
 //! - `GET /feed?storage=NAME&from=TID` streams the transactions of a
@@ -19,6 +21,9 @@
 //!   when each one is quiet, with its report (F27,
 //!   `protocol::maintenance`). `POST /admin/resume?storage=NAME` ends the
 //!   mode.
+//! - `POST /admin/promote[?leader-is-stopped=yes]` makes a standby or a
+//!   server that waits lead (`replication::role`), and replies when it
+//!   serves.
 //! - `POST /admin/subscribe?storage=NAME&consumer=NAME[&from=TID]`,
 //!   `POST /admin/acknowledge?storage=NAME&consumer=NAME&tid=TID`,
 //!   `POST /admin/unsubscribe?storage=NAME&consumer=NAME` and
@@ -56,7 +61,7 @@
 //! the probes. A call holds its place until its reply.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value as Json, json};
@@ -70,7 +75,7 @@ use crate::feed::{self, Feeds};
 use crate::protocol::maintenance::{Drain, Phase, Report, Unsettled};
 use crate::protocol::metrics::{self, Exported};
 use crate::protocol::{self, Pool};
-use crate::replication;
+use crate::replication::{self, Promotions, Shown};
 use crate::runtime::{Runtime, Tokio};
 use crate::serve::failures::AcceptFailures;
 
@@ -98,18 +103,22 @@ const MAX_CONNECTIONS: usize = 64;
 pub(crate) struct Health {
     /// The stores, in the order of the configuration. It is empty until
     /// every store is open.
-    stores: OnceLock<Vec<StoreHealth>>,
-    /// The metrics of each storage, in the order of the configuration. It
-    /// is empty until every store is open.
-    metrics: RwLock<Vec<Exported>>,
-    /// Set on a standby, before `stores`.
-    standby: OnceLock<()>,
+    stores: RwLock<Vec<StoreHealth>>,
+    /// The metrics of each open storage, by its number in the
+    /// configuration.
+    metrics: RwLock<BTreeMap<usize, Exported>>,
+    /// What a server with a peer does with each store while it does not
+    /// lead, by the number of the storage, with its name. Empty on a server
+    /// that leads or has no peer.
+    away: RwLock<BTreeMap<usize, (String, Shown)>>,
+    /// The way to promote a server with a peer.
+    promotions: OnceLock<Promotions>,
     /// The stop signal of the server. `true` from the stop on.
     stopping: watch::Receiver<bool>,
     /// The feeds of the storages. It is empty until every store is open.
-    feeds: OnceLock<Arc<Feeds>>,
+    feeds: RwLock<Option<Arc<Feeds>>>,
     /// What the admin calls act on. It is empty until every store is open.
-    calls: OnceLock<Calls>,
+    calls: RwLock<Option<Arc<Calls>>>,
     /// True when the port listens on a loopback address. It is empty until
     /// `serve` starts, and in the simulator.
     loopback: OnceLock<bool>,
@@ -140,24 +149,25 @@ impl Health {
     /// `stopping` is the stop signal of the server.
     pub(crate) fn new(stopping: watch::Receiver<bool>) -> Arc<Self> {
         Arc::new(Self {
-            stores: OnceLock::new(),
+            stores: RwLock::default(),
             metrics: RwLock::default(),
-            standby: OnceLock::new(),
+            away: RwLock::default(),
+            promotions: OnceLock::new(),
             stopping,
-            feeds: OnceLock::new(),
-            calls: OnceLock::new(),
+            feeds: RwLock::default(),
+            calls: RwLock::default(),
             loopback: OnceLock::new(),
         })
     }
 
     /// Record the feeds of the storages, once every store is open.
     pub(crate) fn feeds(&self, feeds: Feeds) {
-        let _ = self.feeds.set(Arc::new(feeds));
+        *write(&self.feeds) = Some(Arc::new(feeds));
     }
 
     /// Record what the admin calls act on, once every store is open.
     pub(crate) fn calls(&self, calls: Calls) {
-        let _ = self.calls.set(calls);
+        *write(&self.calls) = Some(Arc::new(calls));
     }
 
     /// Record the address of the port, before its first connection. An
@@ -173,7 +183,7 @@ impl Health {
     /// Return the phase of the maintenance mode of the storage `name`, or
     /// `None` before the stores open.
     fn phase(&self, name: &str) -> Option<Phase> {
-        let calls = self.calls.get()?;
+        let calls = read(&self.calls).clone()?;
         let storage = calls.storages.iter().find(|storage| storage.name == name)?;
         Some(storage.maintenance.phase())
     }
@@ -181,38 +191,64 @@ impl Health {
     /// Record that every store is open. The open of a store loads its last
     /// tid.
     pub(crate) fn opened(&self, stores: Vec<StoreHealth>) {
-        let _ = self.stores.set(stores);
+        *write(&self.stores) = stores;
     }
 
     /// Record the metrics of each storage, once every store is open.
     pub(crate) fn measured(&self, storages: Vec<Exported>) {
-        *self.metrics.write().unwrap_or_else(PoisonError::into_inner) = storages;
+        *write(&self.metrics) = storages.into_iter().enumerate().collect();
     }
 
-    /// Record the metrics of a storage whose store opened again, in the
-    /// place of those that it had.
-    pub(crate) fn measured_again(&self, storage: Exported) {
-        let mut storages = self.metrics.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(old) = storages.iter_mut().find(|old| old.name == storage.name) {
-            *old = storage;
+    /// Record the metrics of the storage number `n`, whose store opened, in
+    /// the place of those that it had.
+    pub(crate) fn measured_one(&self, n: usize, storage: Exported) {
+        write(&self.metrics).insert(n, storage);
+    }
+
+    /// Record the way to promote the server.
+    pub(crate) fn promotions(&self, promotions: Promotions) {
+        let _ = self.promotions.set(promotions);
+    }
+
+    /// Record what a server that does not lead does with the storage number
+    /// `n`. A store that is not a standby is closed, and has no metrics.
+    pub(crate) fn shows(&self, n: usize, name: &str, shown: Shown) {
+        if shown != Shown::Standby {
+            write(&self.metrics).remove(&n);
         }
+        write(&self.away).insert(n, (name.to_owned(), shown));
     }
 
-    /// Record that the server is a standby. Call it before `opened`.
-    pub(crate) fn follows(&self) {
-        let _ = self.standby.set(());
+    /// Record that the server takes the lead. `opened` comes once its ports
+    /// are open.
+    pub(crate) fn leads(&self) {
+        write(&self.stores).clear();
+        write(&self.away).clear();
     }
 
-    fn is_standby(&self) -> bool {
-        self.standby.get().is_some()
+    /// Return the refusal of a feed or of a call on a server that does not
+    /// lead, or `None`.
+    fn refusal_of_a_role(&self) -> Option<Reply> {
+        let away = read(&self.away);
+        let (_, shown) = away.values().next()?;
+        let (code, message) = match shown {
+            Shown::Standby => (
+                "standby",
+                "the server is a standby: ask its leader".to_owned(),
+            ),
+            Shown::Waiting(why) | Shown::Stopped(why) => {
+                ("waiting", format!("the server serves no client: {why}"))
+            }
+        };
+        let status = Status::Unavailable;
+        Some(feed::refusal(status, code, &message, Json::Null))
     }
 
     /// The reply to `/metrics`.
     fn metrics(&self) -> Reply {
         // The copy holds no store, and the reads of the stores hold no lock.
-        let storages = self.metrics.read().unwrap_or_else(PoisonError::into_inner);
-        let storages = storages.clone();
-        if storages.is_empty() {
+        let storages: Vec<_> = read(&self.metrics).values().cloned().collect();
+        if storages.is_empty() && read(&self.away).is_empty() {
             return Reply::text(Status::Unavailable, "starting\n".to_owned());
         }
         let body = [
@@ -226,27 +262,41 @@ impl Health {
         }
     }
 
+    /// Return one line for each store of a server that does not lead, or
+    /// `None` for another server.
+    fn away(&self) -> Option<String> {
+        let away = read(&self.away);
+        let line = |(name, shown): &(String, Shown)| match shown {
+            Shown::Standby => format!("{name}: standby\n"),
+            Shown::Waiting(why) => format!("{name}: waiting: {why}\n"),
+            Shown::Stopped(why) => format!("{name}: stopped: {why}\n"),
+        };
+        (!away.is_empty()).then(|| away.values().map(line).collect())
+    }
+
     /// The reply to `/healthz`.
     fn live(&self) -> Reply {
-        match self.stores.get() {
-            Some(stores) if self.is_standby() => {
-                Reply::text(Status::Ok, lines(stores, |_| "standby"))
-            }
-            Some(stores) => Reply::text(Status::Ok, lines(stores, |_| "open")),
-            None => Reply::text(Status::Unavailable, "starting\n".to_owned()),
+        if let Some(body) = self.away() {
+            return Reply::text(Status::Ok, body);
         }
+        let stores = read(&self.stores);
+        if stores.is_empty() {
+            return Reply::text(Status::Unavailable, "starting\n".to_owned());
+        }
+        Reply::text(Status::Ok, lines(&stores, |_| "open"))
     }
 
     /// The reply to `/readyz`.
     fn ready(&self) -> Reply {
-        let Some(stores) = self.stores.get() else {
+        let (away, stores) = (self.away(), read(&self.stores).clone());
+        if away.is_none() && stores.is_empty() {
             return Reply::text(Status::Unavailable, "starting\n".to_owned());
-        };
+        }
         if *self.stopping.borrow() {
             return Reply::text(Status::Unavailable, "stopping\n".to_owned());
         }
-        if self.is_standby() {
-            return Reply::text(Status::Unavailable, lines(stores, |_| "standby"));
+        if let Some(body) = away {
+            return Reply::text(Status::Unavailable, body);
         }
         // Read each phase once, so the body and the status agree.
         let states: Vec<&'static str> = stores
@@ -259,13 +309,21 @@ impl Health {
             })
             .collect();
         let mut states_of = states.iter();
-        let body = lines(stores, |_| states_of.next().copied().unwrap_or_default());
+        let body = lines(&stores, |_| states_of.next().copied().unwrap_or_default());
         if states.iter().all(|state| *state == "ready") {
             Reply::text(Status::Ok, body)
         } else {
             Reply::text(Status::Unavailable, body)
         }
     }
+}
+
+fn read<T>(state: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    state.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(state: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    state.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Return one line for each store: its name, then `state`.
@@ -394,6 +452,10 @@ enum Call {
     Consumers { storage: String, act: Act },
     /// A read of the table of the clients of the storage `storage`.
     Table { storage: String, list: List },
+    /// `POST /admin/promote`: make the server lead. With
+    /// `leader_is_stopped`, a person looked at a leader that does not
+    /// answer.
+    Promote { leader_is_stopped: bool },
 }
 
 /// What a read of the table of the clients lists.
@@ -528,6 +590,7 @@ fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Rep
     let (known, own, allow): (&[&str], _, _) = match name {
         "drain" => (&["storage", "timeout"], "POST", "Allow: POST\r\n"),
         "resume" => (&["storage"], "POST", "Allow: POST\r\n"),
+        "promote" => (&["leader-is-stopped"], "POST", "Allow: POST\r\n"),
         "subscribe" => (&["storage", "consumer", "from"], "POST", "Allow: POST\r\n"),
         "acknowledge" => (&["storage", "consumer", "tid"], "POST", "Allow: POST\r\n"),
         "unsubscribe" => (&["storage", "consumer"], "POST", "Allow: POST\r\n"),
@@ -560,6 +623,14 @@ fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Rep
     }
     if name == "resume" {
         return Ok(Call::Resume { storage });
+    }
+    if name == "promote" {
+        let leader_is_stopped = match values.remove("leader-is-stopped").as_deref() {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(_) => return Err(bad("leader-is-stopped is yes or no".to_owned())),
+        };
+        return Ok(Call::Promote { leader_is_stopped });
     }
     if name == "clients" || name == "locks" {
         let storage =
@@ -661,13 +732,17 @@ fn stopping() -> Reply {
 /// that drains with 409, and then changes no storage. From the stop
 /// signal on, each call gets 503 `stopping`.
 async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
-    let Some(calls) = health.calls.get() else {
-        return feed::starting();
-    };
     let mut stop = health.stopping.clone();
     if *stop.borrow() {
         return stopping();
     }
+    if let Call::Promote { leader_is_stopped } = call {
+        return promote(health, leader_is_stopped).await;
+    }
+    let calls = read(&health.calls).clone();
+    let Some(calls) = calls.as_deref() else {
+        return feed::starting();
+    };
     // A drain gets its timeout, and a resume none.
     let (storage, drain_for) = match call {
         Call::Drain { storage, timeout } => (storage, Some(timeout.unwrap_or(calls.timeout))),
@@ -686,6 +761,8 @@ async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
             };
             return table(exported, list, runtime).await;
         }
+        // The call ran above.
+        Call::Promote { .. } => return feed::starting(),
     };
     let storages: Vec<&Exported> = match &storage {
         None => calls.storages.iter().collect(),
@@ -707,6 +784,31 @@ async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
             ..Reply::text(Status::Ok, format!("{}\n", json!({ "storages": states })))
         },
         Err(reply) => reply,
+    }
+}
+
+/// Promote the server, and return the reply once it serves its clients. A
+/// refusal gives 409 with its code.
+async fn promote(health: &Health, leader_is_stopped: bool) -> Reply {
+    let refuse = |code, text: &str| feed::refusal(Status::Conflict, code, text, Json::Null);
+    let Some(promotions) = health.promotions.get() else {
+        return refuse(
+            "no_peer",
+            "the server has no peer (--peer), so it leads always",
+        );
+    };
+    match promotions.promote(leader_is_stopped).await {
+        Ok(promoted) => {
+            let storage =
+                |(name, last): &(String, Tid)| json!({"storage": name, "last_tid": last.repr()});
+            let storages: Vec<_> = promoted.storages.iter().map(storage).collect();
+            let body = json!({ "term": promoted.term, "storages": storages });
+            Reply {
+                content_type: "application/json",
+                ..Reply::text(Status::Ok, format!("{body}\n"))
+            }
+        }
+        Err(refused) => refuse(refused.code, &refused.text),
     }
 }
 
@@ -1219,7 +1321,7 @@ pub(crate) async fn connection<S>(
     match ask {
         Some(Ask::Feed(query)) => {
             drop(place);
-            let feeds = health.feeds.get().cloned();
+            let feeds = read(&health.feeds).clone();
             feed::serve(stream, peer, query, feeds, runtime).await;
         }
         Some(Ask::Call(call)) => {
@@ -1265,16 +1367,15 @@ where
         match scan(&head, from) {
             Scan::End(end) => match route(health, &head[..end], head.len() > end) {
                 Answer::Reply(reply) => break reply,
-                Answer::Feed(_) | Answer::Call(_) if health.is_standby() => {
-                    break feed::refusal(
-                        Status::Unavailable,
-                        "standby",
-                        "the server is a standby: ask its leader",
-                        Json::Null,
-                    );
-                }
-                Answer::Feed(query) => return Some(Ask::Feed(query)),
-                Answer::Call(call) => return Some(Ask::Call(call)),
+                Answer::Call(call @ Call::Promote { .. }) => return Some(Ask::Call(call)),
+                Answer::Feed(query) => match health.refusal_of_a_role() {
+                    Some(refusal) => break refusal,
+                    None => return Some(Ask::Feed(query)),
+                },
+                Answer::Call(call) => match health.refusal_of_a_role() {
+                    Some(refusal) => break refusal,
+                    None => return Some(Ask::Call(call)),
+                },
             },
             Scan::TooLarge => break Reply::text(Status::HeadTooLarge, "request head too large\n"),
             Scan::More => {}
@@ -1322,6 +1423,63 @@ mod tests {
         assert_eq!(code(&get(&health, "/healthz")), 503);
         assert_eq!(code(&get(&health, "/readyz")), 503);
         assert_eq!(get(&health, "/readyz").body, "starting\n");
+    }
+
+    #[test]
+    fn a_server_that_does_not_lead_is_healthy_and_not_ready_and_says_why() {
+        let (stop, stopping) = watch::channel(false);
+        let health = Health::new(stopping);
+        health.shows(1, "b", Shown::Stopped("two leaders".to_owned()));
+        health.shows(0, "a", Shown::Standby);
+        let lines = "a: standby\nb: stopped: two leaders\n";
+        assert_eq!(get(&health, "/healthz"), Reply::text(Status::Ok, lines));
+        let ready = get(&health, "/readyz");
+        assert_eq!(ready, Reply::text(Status::Unavailable, lines));
+        assert_eq!(code(&get(&health, "/metrics")), 200);
+        health.shows(1, "b", Shown::Waiting("no peer".to_owned()));
+        assert!(
+            get(&health, "/readyz")
+                .body
+                .ends_with("b: waiting: no peer\n")
+        );
+        let refusal = health.refusal_of_a_role().unwrap();
+        assert!(
+            refusal.body.contains("\"error\":\"standby\""),
+            "{}",
+            refusal.body
+        );
+
+        // The server takes the lead, and its ports open later.
+        health.leads();
+        assert_eq!(get(&health, "/readyz").body, "starting\n");
+        assert_eq!(health.refusal_of_a_role(), None);
+        health.opened(vec![StoreHealth {
+            name: "a".to_owned(),
+            no_stale_locks: true,
+        }]);
+        assert_eq!(get(&health, "/readyz").body, "a: ready\n");
+        health.shows(0, "a", Shown::Standby);
+        assert_eq!(get(&health, "/healthz").body, "a: standby\n");
+        stop.send(true).unwrap();
+        assert_eq!(get(&health, "/readyz").body, "stopping\n");
+    }
+
+    #[test]
+    fn a_promotion_takes_the_word_of_a_person_about_the_leader() {
+        let (_stop, health) = health(&[true]);
+        let call = |head: &str| parsed(&health, head, false);
+        let promote = |leader_is_stopped| Ok(Call::Promote { leader_is_stopped });
+        assert_eq!(call("POST /admin/promote HTTP/1.1\r\n\r\n"), promote(false));
+        assert_eq!(
+            call("POST /admin/promote?leader-is-stopped=yes HTTP/1.1\r\n\r\n"),
+            promote(true)
+        );
+        for bad in ["leader-is-stopped=maybe", "storage=1"] {
+            let head = format!("POST /admin/promote?{bad} HTTP/1.1\r\n\r\n");
+            assert_eq!(call(&head).unwrap_err().0, 400, "{bad}");
+        }
+        let head = "GET /admin/promote HTTP/1.1\r\n\r\n";
+        assert_eq!(call(head).unwrap_err().0, 405);
     }
 
     #[test]
@@ -1698,7 +1856,8 @@ mod tests {
             pool: Pool::new(std::num::NonZeroUsize::MIN),
             timeout: Duration::from_secs(1),
         });
-        let maintenance = &health.calls.get().unwrap().storages[1].maintenance;
+        let calls = read(&health.calls).clone().unwrap();
+        let maintenance = &calls.storages[1].maintenance;
         let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
         assert_eq!(drain.report(), None);
         let ready = get(&health, "/readyz");
@@ -1706,7 +1865,7 @@ mod tests {
             (code(&ready), ready.body.as_str()),
             (503, "s0: ready\ns1: draining\n")
         );
-        let resumed = resume(&[&health.calls.get().unwrap().storages[1]]);
+        let resumed = resume(&[&calls.storages[1]]);
         let (status, body) = match resumed {
             Err(reply) => (code(&reply), reply.body),
             Ok(states) => panic!("{states:?}"),

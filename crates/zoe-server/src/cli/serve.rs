@@ -192,11 +192,11 @@ pub(super) struct ServeArgs {
     /// name, and the server resolves the name at each try. Both servers of
     /// a pair have this option. Without it, the server has no peer.
     ///
-    /// A server whose stores are empty copies the stores of its peer and
-    /// follows it: it is the standby, and keeps its ZEO port closed. A
-    /// server whose stores hold transactions leads, unless they are the
-    /// stores of a standby. Needs --replication-listen. A server with a
-    /// peer refuses --shared-blob-dir, --read-only and a fork.
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty copies the stores of its peer. `zoe
+    /// admin promote` makes the server lead. Needs --replication-listen. A
+    /// server with a peer refuses --shared-blob-dir, --read-only and a fork.
     #[arg(
         long,
         env = "ZOE_PEER",
@@ -213,6 +213,22 @@ pub(super) struct ServeArgs {
     /// the CA certificates of the system. Needs --peer.
     #[arg(long, env = "ZOE_PEER_TLS_CA", value_name = "FILE", requires = "peer")]
     peer_tls_ca: Option<PathBuf>,
+
+    /// The longest time that the leader of a pair waits for its standby, in
+    /// whole seconds, such as 5, 5s or 1m, 1 or more. The leader publishes a
+    /// commit only after the standby confirmed it. When the standby confirms
+    /// nothing for this time, or no standby is connected for this time, the
+    /// leader writes so into its stores, logs an ERROR line and acknowledges
+    /// the commits alone, until the standby caught up. The ZEO port accepts
+    /// its first client after this time at the latest. Used with --peer.
+    #[arg(
+        long,
+        env = "ZOE_REPLICATION_TIMEOUT",
+        value_name = "SECONDS",
+        default_value = defaults::REPLICATION_TIMEOUT,
+        value_parser = some_seconds
+    )]
+    replication_timeout: Duration,
 
     /// The principal of each session of the MCP listener: the tokens of
     /// allowedRolesAndUsers of one user of the sites, separated by commas,
@@ -1468,6 +1484,15 @@ pub(super) fn configure(
     Ok(cli)
 }
 
+/// Parse a time in whole seconds, 1 or more.
+fn some_seconds(value: &str) -> Result<Duration, String> {
+    let time = whole_seconds(value)?;
+    if time.is_zero() {
+        return Err("the time is 1 second or more".to_owned());
+    }
+    Ok(time)
+}
+
 /// Parse the address of a peer: a host and a port.
 fn peer(value: &str) -> Result<String, String> {
     let port = value
@@ -1676,7 +1701,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         options = options.replication_listen(addr);
     }
     if let Some(address) = &args.peer {
-        options = options.peer(address);
+        options = options
+            .peer(address)
+            .replication_timeout(args.replication_timeout);
         if let Some(tls) = args.peer_tls() {
             options = options.peer_tls(tls);
         }
@@ -1717,13 +1744,16 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(admin) = server.admin_addr() {
         writeln!(out, "admin {admin}")?;
     }
-    if let Some(mcp) = server.mcp_addr() {
-        writeln!(out, "mcp {mcp}")?;
-    }
-    if let Some(replication) = server.replication_addr() {
-        writeln!(out, "replication {replication}")?;
-    }
     let peer = server.follows().map(str::to_owned);
+    // The log of a standby gives its other ports.
+    if peer.is_none() {
+        if let Some(mcp) = server.mcp_addr() {
+            writeln!(out, "mcp {mcp}")?;
+        }
+        if let Some(replication) = server.replication_addr() {
+            writeln!(out, "replication {replication}")?;
+        }
+    }
     server.serve_until_signal(|addr| {
         match peer {
             // A standby does not listen for clients.
@@ -1847,6 +1877,17 @@ mod tests {
         assert!(with(&["--peer-tls-ca", "ca.pem"]).is_err());
         let args = with(&["--peer", "other:1", "--peer-tls-ca", "ca.pem"]).unwrap();
         assert!(args.peer_tls().is_some());
+    }
+
+    #[test]
+    fn the_replication_timeout_is_5_seconds_by_default_and_at_least_1() {
+        let default = serve(&[]).unwrap().replication_timeout;
+        assert_eq!(default, Duration::from_secs(5));
+        let args = serve(&["--replication-timeout", "1m"]).unwrap();
+        assert_eq!(args.replication_timeout, Duration::from_secs(60));
+        for bad in ["0", "1.5"] {
+            assert!(serve(&["--replication-timeout", bad]).is_err(), "{bad}");
+        }
     }
 
     #[cfg(feature = "serve")]

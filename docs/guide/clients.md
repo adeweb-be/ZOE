@@ -140,6 +140,20 @@ A client that asks to write gets `ReadOnlyError` from a store that serves reads 
 
 `read-only true` connects read-only from the start. Both keys work in `<zeoclient>` and in `<zoeclient>`.
 
+## Two servers
+
+A client of [a pair of servers](server.md#a-leader-and-its-standby) lists the ZEO address of both. Only the leader takes clients. The other one refuses the connection, and the client tries both again until one takes it:
+
+```xml
+<zoeclient>
+  server 192.0.2.10:8100
+  server 192.0.2.11:8100
+  storage 1
+</zoeclient>
+```
+
+`<zeoclient>` takes the same lines. After a change of the leader, the client connects to the new one within a few seconds and checks its cache, as after a restart of the server. A transaction that is open then fails, and Zope runs the request again when the error allows it. A commit whose reply did not come can be in the store or not, as at each loss of a connection.
+
 ## A server host that dies
 
 A server process that ends closes its connections, so each client knows at once. A host that loses its power closes nothing, and the client must find out.

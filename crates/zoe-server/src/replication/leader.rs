@@ -1,11 +1,12 @@
 //! The leader side of the stream: one task for each connection of the
 //! replication port, and one storage for each connection.
 //!
-//! After the `hello` of the reader, the task takes a share of the place of
-//! the packs, so no pack starts until the end of the copy. It answers
-//! `welcome`, then gives the parts of `zoe_core::Stream`: the transactions,
-//! the state, and each new commit after its sync. When the stream goes back
-//! to the tables, the task takes a share again.
+//! `port` answers the `hello` of a server that does not lead, and of a peer
+//! that only asks. After the `hello` of a reader, the task takes a share of
+//! the place of the packs, so no pack starts until the end of the copy. It
+//! answers `welcome`, then gives the parts of `zoe_core::Stream`: the
+//! transactions, the state, and each new commit after its sync. When the
+//! stream goes back to the tables, the task takes a share again.
 //!
 //! **The bounds.** At most `STREAMS` connections stream one storage at
 //! once. The bounds of `protocol::newcomer` hold until the `hello`. A step
@@ -21,30 +22,45 @@
 //! is open, the file of the store grows with each commit. `WRITE_WAIT`
 //! bounds a reader that stops there.
 //!
-//! **The reader** sends only `confirm` after its `hello`. The leader reads
-//! it and does not use it. Any other bytes end the connection.
+//! **The terms** (`terms::answer`). A standby that does not go on from its
+//! last tid can hold commits that this server does not have. The answer is
+//! then `cut` or a refusal, and no stream follows. The last tid of a standby
+//! counts as confirmed only when the answer is `follow`.
+//!
+//! **The reader** sends only `confirm` after its `hello`, and a standby also
+//! `lead`. Any other bytes end the connection. The answer to `lead` goes out
+//! when the stream has nothing to give, so it comes after the last
+//! transaction. A reader that says `standby` is the standby of a server with
+//! a peer: its confirmations go to `leading`, and it gets each commit after
+//! its sync. Each other reader, such as a backup, gets a commit only after
+//! the standby confirmed it: a failover can lose the others. The leader does
+//! not use the confirmations of these readers. A reader whose client
+//! certificate is read-only cannot say `standby`: its confirmation would
+//! publish a commit that no other server holds.
 //!
 //! The task holds no store while it waits. The code reaches its tasks, its
 //! threads and the time only through `Runtime`, and takes a stream of
 //! bytes. So the simulator can run it.
 
 use std::io;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::sync::{Notify, watch};
 use zoe_core::{
-    BlobReader, BlobRecord, FORMAT_NAME, Item, Oid, Rows, Store, Stream, Streamed, Tid, ZoeError,
-    fill,
+    BlobReader, BlobRecord, FORMAT_NAME, Item, Oid, Rows, RowsOf, Store, Stream, Streamed, Tid,
+    ZoeError, fill,
 };
 
+use super::leading::{Confirmations, Standby, What, Word};
 use super::message::{
     self, Follows, FromLeader, FromReader, Hello, MAX_READER_FRAME, Refusal, VERSION, Welcome,
 };
+use super::port::{Port, refusing, unknown};
+use super::terms;
 use crate::protocol::metrics::Metrics;
 use crate::protocol::newcomer::{self, Newcomer};
 use crate::protocol::{NamedStorage, Place, Places, Pool, Stopping, frame};
@@ -70,11 +86,11 @@ const WRITE_WAIT: Duration = Duration::from_secs(60);
 /// The time between two messages `beat`.
 const BEAT: Duration = Duration::from_secs(1);
 
-/// The replication port of a server: its storages and its bounds.
+/// The storages of a server that leads, as its replication port gives them.
 pub(crate) struct Leader {
     storages: Vec<Served>,
-    /// One thread for each stream.
-    pool: Pool,
+    /// The end of the lead. Each stream then ends.
+    ending: Stopping,
 }
 
 /// A storage of the replication port. It holds no store.
@@ -88,34 +104,29 @@ struct Served {
     packs: Places,
     /// The places of the streams.
     streams: Places,
+    /// The confirmations of the standby, when the server has a peer.
+    confirmations: Option<Arc<Confirmations>>,
 }
 
 impl Leader {
-    /// Return the replication port of `storages`.
-    pub(crate) fn new(storages: &[Arc<NamedStorage>]) -> Self {
-        let served = storages.iter().map(|storage| storage.replicated());
-        let storages: Vec<_> = served
-            .map(|(name, store, metrics, published, packs)| Served {
+    /// Return the streams of `storages`, which end when `ending` tells it.
+    pub(crate) fn new(storages: &[Arc<NamedStorage>], ending: Stopping) -> Self {
+        let served = storages.iter().map(|storage| {
+            let (name, store, metrics, published, packs) = storage.replicated();
+            Served {
                 name,
                 store,
                 metrics,
                 published,
                 packs,
                 streams: Places::new(STREAMS as usize),
-            })
-            .collect();
+                confirmations: storage.confirmations().cloned(),
+            }
+        });
         Self {
-            pool: Pool::new(
-                NonZeroUsize::new(Self::threads(storages.len())).unwrap_or(NonZeroUsize::MIN),
-            ),
-            storages,
+            storages: served.collect(),
+            ending,
         }
-    }
-
-    /// Return the blocking threads of the port of a server with `storages`
-    /// storages.
-    pub(crate) fn threads(storages: usize) -> usize {
-        storages * STREAMS as usize
     }
 }
 
@@ -152,18 +163,30 @@ impl End {
     }
 }
 
+/// What the TLS of a connection says about its reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Security {
+    /// The connection has no TLS.
+    Plain,
+    /// The bytes go through TLS. With `read_only`, the client certificate
+    /// gives no right to write.
+    Tls { read_only: bool },
+}
+
 /// The wait for the end of the messages of the reader.
 type Incoming = Pin<Box<dyn Future<Output = End> + Send>>;
 
+/// The standby at the other side of a connection, from its `welcome` on.
+type Seat = Arc<OnceLock<Arc<Standby>>>;
+
 /// Serve the reader `peer` on `stream` until the connection ends, or until
-/// `stopping` tells that the server stops. `tls` tells if the bytes go
-/// through TLS. The connection has the bounds of `newcomer` until its
-/// `hello`.
+/// `stopping` tells that the server stops. The connection has the bounds
+/// of `newcomer` until its `hello`.
 pub(crate) async fn serve<S>(
     stream: S,
     peer: String,
-    tls: bool,
-    leader: Arc<Leader>,
+    security: Security,
+    port: Arc<Port>,
     mut newcomer: Newcomer,
     mut stopping: Stopping,
     runtime: Arc<dyn Runtime>,
@@ -184,7 +207,7 @@ pub(crate) async fn serve<S>(
     let hello = match first {
         Ok(Some(payload)) => match FromReader::decode(&payload) {
             Ok(FromReader::Hello(hello)) => hello,
-            Ok(FromReader::Confirm(_)) | Err(_) => {
+            Ok(FromReader::Confirm(_) | FromReader::Lead) | Err(_) => {
                 tracing::warn!(client = peer.as_str(), "{}: closing", End::Bad.text());
                 return;
             }
@@ -196,48 +219,54 @@ pub(crate) async fn serve<S>(
         }
         Ok(None) | Err(_) => return,
     };
-    let served = leader
-        .storages
-        .iter()
-        .find(|served| served.name == hello.storage);
-    let place = match (served, refused(&hello)) {
-        (_, Some(refusal)) => Err(refusal),
-        (None, None) => Err(Refusal::new(
-            "unknown_storage",
-            format!("the server serves no storage {:?}", hello.storage),
-        )),
-        (Some(served), None) => match served.streams.take() {
-            Some(place) => Ok((served, place)),
-            None => Err(Refusal::new(
-                "busy",
-                "the streams of the storage are at their bound",
-            )),
-        },
+    let answer = match refused(&hello, security) {
+        Some(refusal) => Err(refusing(refusal, None)),
+        None => port.answer(&hello, &*runtime, &mut stopping).await,
     };
+    let find = |leader: &Arc<Leader>| {
+        let mut storages = leader.storages.iter();
+        storages.position(|served| served.name == hello.storage)
+    };
+    let place = answer.and_then(|leader| {
+        let n = find(&leader).ok_or_else(|| refusing(unknown(&hello.storage), None))?;
+        let full = "the streams of the storage are at their bound";
+        let place = leader.storages[n].streams.take();
+        let place = place.ok_or_else(|| refusing(Refusal::new("busy", full), None))?;
+        Ok((leader, n, place))
+    });
     let now = runtime.now();
+    let standby = Seat::default();
     let mut connection = Connection {
         writer,
-        incoming: Box::pin(incoming(reader)),
+        incoming: Box::pin(incoming(reader, Arc::clone(&standby))),
+        standby,
         runtime,
         stopping,
         number: 0,
         beaten: now,
-        published: served.map(|served| served.published.clone()),
+        published: None,
     };
-    let (served, _place) = match place {
+    let (leader, n, _place) = match place {
         Ok(place) => place,
-        Err(refusal) => {
-            connection.refuse(refusal, &peer).await;
+        Err(welcome) => {
+            connection.refuse(*welcome, &peer, hello.asks).await;
             return;
         }
     };
+    let served = &leader.storages[n];
+    connection.published = Some(served.published.clone());
+    // The clients of a server that stops need the confirmations of its
+    // standby. So a stream ends with the lead, not with the port.
+    connection.stopping = leader.ending.connection();
     let _open = Open::new(&served.metrics);
     let mut link = Link {
         connection,
         served,
-        pool: &leader.pool,
+        pool: &port.pool,
+        live: false,
     };
     let last = hello.last;
+    let tls = security != Security::Plain;
     let end = match link.welcome(hello, tls, &peer).await {
         Ok(Some((stream, woken, share))) => {
             tracing::info!(
@@ -251,6 +280,9 @@ pub(crate) async fn serve<S>(
         Ok(None) => return,
         Err(end) => end,
     };
+    if let Some(standby) = link.connection.standby.get() {
+        standby.leave();
+    }
     let from = last.repr();
     match end {
         End::Bad | End::Slow | End::Packed => tracing::warn!(
@@ -272,7 +304,7 @@ pub(crate) async fn serve<S>(
 }
 
 /// Return the refusal of `hello` that needs no store.
-fn refused(hello: &Hello) -> Option<Refusal> {
+fn refused(hello: &Hello, security: Security) -> Option<Refusal> {
     let ours = String::from_utf8_lossy(FORMAT_NAME);
     if hello.version < VERSION {
         Some(Refusal::new(
@@ -291,18 +323,36 @@ fn refused(hello: &Hello) -> Option<Refusal> {
                 hello.format
             ),
         ))
+    } else if hello.standby && security == (Security::Tls { read_only: true }) {
+        Some(Refusal::new(
+            "read_only",
+            "the client certificate of the standby is read-only: the CA of --tls-client-ca must \
+             sign it, because a standby confirms the commits of its leader",
+        ))
     } else {
         None
     }
 }
 
 /// Read the messages of the reader until its side ends, or until it sends
-/// something else than `confirm`.
-async fn incoming<R: AsyncRead + Unpin>(mut reader: R) -> End {
+/// something else than `confirm` and, for a standby, `lead`. The
+/// confirmations of `standby` count.
+async fn incoming<R: AsyncRead + Unpin>(mut reader: R, standby: Seat) -> End {
     loop {
         match frame::read(&mut reader, MAX_READER_FRAME).await {
             Ok(Some(payload)) => match FromReader::decode(&payload) {
-                Ok(FromReader::Confirm(_)) => {}
+                Ok(FromReader::Confirm(number)) => {
+                    if standby
+                        .get()
+                        .is_some_and(|standby| !standby.confirm(number))
+                    {
+                        return End::Bad;
+                    }
+                }
+                Ok(FromReader::Lead) => match standby.get() {
+                    Some(standby) => standby.asks_lead(),
+                    None => return End::Bad,
+                },
                 Ok(FromReader::Hello(_)) | Err(_) => return End::Bad,
             },
             Err(error) if error.kind() == io::ErrorKind::InvalidData => return End::Bad,
@@ -332,6 +382,7 @@ impl Drop for Open {
 struct Connection<S> {
     writer: WriteHalf<S>,
     incoming: Incoming,
+    standby: Seat,
     runtime: Arc<dyn Runtime>,
     stopping: Stopping,
     /// The number of the last message.
@@ -346,9 +397,33 @@ struct Connection<S> {
 impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
     /// Write `message`, then a `beat` when one is due.
     async fn send(&mut self, message: FromLeader) -> Result<(), End> {
-        self.write(message).await?;
-        if self.runtime.now().saturating_sub(self.beaten) >= BEAT {
-            self.beat().await?;
+        self.send_all(std::iter::once(message), None).await
+    }
+
+    /// Write `messages`, whose last one ends `what`, and each `beat` that is
+    /// due.
+    async fn send_all(
+        &mut self,
+        messages: impl Iterator<Item = FromLeader> + Send,
+        mut what: Option<What>,
+    ) -> Result<(), End> {
+        let mut messages = messages.peekable();
+        while let Some(message) = messages.next() {
+            let ends = if messages.peek().is_none() {
+                what.take()
+            } else {
+                None
+            };
+            if let Some(standby) = self.standby.get() {
+                standby.writes(self.number + 1, ends);
+            }
+            self.write(message).await?;
+            if let Some(standby) = self.standby.get() {
+                standby.wrote(self.number);
+            }
+            if self.runtime.now().saturating_sub(self.beaten) >= BEAT {
+                self.beat().await?;
+            }
         }
         Ok(())
     }
@@ -356,10 +431,13 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
     async fn beat(&mut self) -> Result<(), End> {
         self.beaten = self.runtime.now();
         let published = self.published.as_ref().map(|last| *last.borrow());
-        match published {
-            Some(last) => self.write(FromLeader::Beat(last)).await,
-            None => Ok(()),
+        let Some(last) = published else {
+            return Ok(());
+        };
+        if let Some(standby) = self.standby.get() {
+            standby.writes(self.number + 1, None);
         }
+        self.write(FromLeader::Beat(last)).await
     }
 
     /// Write the frame of `message`. The end of the reader, the stop and a
@@ -404,22 +482,23 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Connection<S> {
         }
     }
 
-    /// Send a `welcome` that refuses the reader, and close.
-    async fn refuse(&mut self, refusal: Refusal, peer: &str) {
-        tracing::warn!(
-            client = peer,
-            "the replication port refuses a reader: {}",
-            refusal.text
-        );
-        let welcome = Welcome {
-            version: VERSION,
-            identity: None,
-            terms: Vec::new(),
-            last: Tid::ZERO,
-            watermark: Tid::ZERO,
-            encrypted: false,
-            follows: Follows::Refused(refusal),
-        };
+    /// Send `welcome`, which no stream follows, and close. With `asks`, the
+    /// reader wanted no stream.
+    async fn refuse(&mut self, welcome: Welcome, peer: &str, asks: bool) {
+        match &welcome.follows {
+            Follows::Refused(refusal) if !asks => tracing::warn!(
+                client = peer,
+                "the replication port refuses a reader: {}",
+                refusal.text
+            ),
+            Follows::Cut(end) => tracing::info!(
+                client = peer,
+                end = end.repr().as_str(),
+                "the store of a reader holds commits that this server does not have: it must \
+                 remove them first"
+            ),
+            _ => {}
+        }
         if self.write(FromLeader::Welcome(welcome)).await.is_ok() {
             let _ = self.writer.shutdown().await;
         }
@@ -443,8 +522,11 @@ impl From<ZoeError> for Failure {
 /// refuses it.
 type Started = (Welcome, Option<Stream>);
 
-/// Check `hello` against `store`, and open the stream of its reader.
-/// `woken` gets a permit after each write of the store.
+/// Check `hello` against `store`, and open the stream of its reader, unless
+/// the reader must cut its store first. `woken` gets a permit after each
+/// write of the store. The transactions that a standby holds count as
+/// confirmed from here when it goes on from its last one: it got a commit
+/// that waits only after a whole state.
 fn start(
     store: &Weak<Store>,
     hello: &Hello,
@@ -454,6 +536,7 @@ fn start(
     let store = store.upgrade().ok_or(Failure::Closed)?;
     let identity = store.identity();
     let encrypted = store.is_encrypted();
+    let ours = hello.identity.is_none_or(|theirs| theirs == identity);
     let mut welcome = Welcome {
         version: VERSION,
         identity: Some(identity),
@@ -461,6 +544,8 @@ fn start(
         last: store.last_transaction(),
         watermark: store.pack_watermark()?,
         encrypted,
+        standby: store.standby(),
+        solo: store.solo(),
         follows: Follows::Copy,
     };
     let refusal = if store.fork_info().is_some() {
@@ -470,7 +555,7 @@ fn start(
             "tls",
             "the store is encrypted: its stream needs TLS on the replication port",
         ))
-    } else if hello.identity.is_some_and(|theirs| theirs != identity) {
+    } else if !ours {
         Some(Refusal::new(
             "identity",
             "the store of the reader is another store",
@@ -482,15 +567,21 @@ fn start(
         welcome.follows = Follows::Refused(refusal);
         return Ok((welcome, None));
     }
-    let mut from = Tid::ZERO;
-    if hello.last != Tid::ZERO && store.stream_goes_on(hello.last)? {
-        welcome.follows = Follows::Follow;
-        from = hello.last;
+    welcome.follows = terms::answer(&welcome.terms, hello, |tid| store.stream_goes_on(tid))?;
+    let from = match welcome.follows {
+        Follows::Follow => hello.last,
+        Follows::Copy => Tid::ZERO,
+        Follows::Cut(_) | Follows::Refused(_) => return Ok((welcome, None)),
+    };
+    if hello.standby {
+        store.confirm(from);
     }
     let woken = Arc::clone(woken);
     let mut stream = store.stream(from, Arc::new(move || woken.notify_one()))?;
     if hello.standby {
         stream.announce();
+    } else {
+        stream.confirmed_only();
     }
     Ok((welcome, Some(stream)))
 }
@@ -527,11 +618,22 @@ fn read_blob(mut reader: BlobReader, oid: Oid, tid: Tid) -> Result<(BlobReader, 
     Ok((reader, bytes))
 }
 
+/// Wait for the answer to `standby` when it asks for the lead. Another
+/// reader gets none.
+async fn word(standby: Option<&Standby>) -> Word {
+    match standby {
+        Some(standby) => standby.word().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A connection with the storage that it streams.
 struct Link<'a, S> {
     connection: Connection<S>,
     served: &'a Served,
     pool: &'a Pool,
+    /// The next part comes after the end of a state.
+    live: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
@@ -571,16 +673,19 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
         let share = self.connection.wait(self.served.packs.share()).await?;
         let woken = Arc::new(Notify::new());
         let wake = Arc::clone(&woken);
+        let standby = hello.standby;
         let (welcome, stream) = self
             .read(move |store| start(store, &hello, tls, &wake))
             .await?;
         if let Some(stream) = stream {
+            if standby && let Some(confirmations) = &self.served.confirmations {
+                let seat = &self.connection.standby;
+                seat.get_or_init(|| Arc::new(confirmations.join(stream.position())));
+            }
             self.connection.send(FromLeader::Welcome(welcome)).await?;
             return Ok(Some((stream, woken, share)));
         }
-        if let Follows::Refused(refusal) = welcome.follows {
-            self.connection.refuse(refusal, peer).await;
-        }
+        self.connection.refuse(welcome, peer, false).await;
         Ok(None)
     }
 
@@ -607,18 +712,44 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
         if share.is_none() && !stream.is_live() {
             *share = Some(self.connection.wait(self.served.packs.share()).await?);
         }
+        let was_live = stream.is_live();
         let (stream, parts) = self.read(move |store| step(store, stream)).await?;
         let parts = parts.ok_or(End::Packed)?;
-        let waits = parts.is_empty() && stream.is_live();
+        // A live stream with no part can go back to the tables. Then the
+        // next step gives a part. Otherwise nothing waits, or the stream
+        // waits for a confirmation.
+        let goes_back = was_live && !stream.is_live();
+        let waits = parts.is_empty() && !goes_back;
+        self.live = was_live;
         for part in parts {
             self.part(part).await?;
+        }
+        if let Some(standby) = self.connection.standby.get() {
+            standby.gave(stream.position());
+            if self.live && !stream.is_live() {
+                standby.went_back();
+            }
         }
         // The blobs of the step are sent too, so a pack can run.
         if stream.is_live() {
             *share = None;
         }
         if waits {
-            self.connection.wait(woken.notified()).await?;
+            let standby = self.connection.standby.get().cloned();
+            let work = async {
+                tokio::select! {
+                    biased;
+                    () = woken.notified() => None,
+                    word = word(standby.as_deref()) => Some(word),
+                }
+            };
+            if let Some(word) = self.connection.wait(work).await? {
+                let message = match word {
+                    Word::Yours(tid) => FromLeader::Yours(tid),
+                    Word::Stays(reason) => FromLeader::Stays(reason),
+                };
+                self.connection.send(message).await?;
+            }
         }
         Ok(stream)
     }
@@ -638,14 +769,20 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                         self.blob(*oid, tid, *blob).await?;
                     }
                 }
-                for message in message::transaction(commit) {
-                    self.connection.send(message).await?;
-                }
+                // The state holds a part of the writes of a transaction that
+                // is not live, so its end confirms the transaction.
+                let what = self.live.then_some(What::Commit(tid));
+                let messages = message::transaction(commit);
+                self.connection.send_all(messages, what).await?;
             }
             Streamed::Rows(rows) => self.rows(rows).await?,
             Streamed::Sequence { name, end } => {
-                let message = FromLeader::Sequence { name, end };
-                self.connection.send(message).await?;
+                let what = What::Sequence {
+                    name: name.clone(),
+                    end,
+                };
+                let message = std::iter::once(FromLeader::Sequence { name, end });
+                self.connection.send_all(message, Some(what)).await?;
             }
             Streamed::Packed { tid, garbage } => {
                 let message = FromLeader::Packed { tid, garbage };
@@ -667,10 +804,11 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                 self.blob(*oid, *tid, *blob).await?;
             }
         }
-        for message in message::rows(rows) {
-            self.connection.send(message).await?;
-        }
-        Ok(())
+        let ends = rows.of == RowsOf::Watermark && !rows.items.is_empty();
+        let what = ends.then_some(What::State(rows.tid));
+        self.live |= ends;
+        let messages = message::rows(rows);
+        self.connection.send_all(messages, what).await
     }
 
     /// Send the blob of `oid` at `tid` in parts. No thread waits for the
@@ -701,5 +839,34 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> Link<'_, S> {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_certificate_that_can_write_makes_a_standby() {
+        let refusal = |standby, security| {
+            let hello = Hello {
+                version: VERSION,
+                format: String::from_utf8_lossy(FORMAT_NAME).into_owned(),
+                storage: "1".to_owned(),
+                identity: None,
+                term: 0,
+                last: Tid::ZERO,
+                standby,
+                asks: false,
+            };
+            refused(&hello, security).map(|refusal| refusal.code)
+        };
+        let writer = Security::Tls { read_only: false };
+        let reader = Security::Tls { read_only: true };
+        for security in [Security::Plain, writer] {
+            assert_eq!(refusal(true, security), None, "{security:?}");
+        }
+        assert_eq!(refusal(true, reader).as_deref(), Some("read_only"));
+        assert_eq!(refusal(false, reader), None, "a backup");
     }
 }

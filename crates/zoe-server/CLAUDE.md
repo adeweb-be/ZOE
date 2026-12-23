@@ -10,14 +10,14 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 - `main.rs`: the binary. `cli/`: the command line, with a file for each subcommand. `cli/mod.rs` holds the parse, the exit codes, the key options and the read-only opens. `cli/config.rs` (s) reads the file of `zoe serve`, `cli/tail.rs` (s) follows the feed for `zoe mcp`, and `cli/descriptors.rs` (s) raises the limit of open files.
 - `settings.rs`: the settings of a store. `defaults.rs`: the default values that the command and the server share.
-- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
+- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `clients.rs` what runs for the clients, `pair.rs` the stores and the ports of a server with a peer, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `replication.rs` the accept loop of the replication port, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
 - `protocol/` (s): the protocol.
   - The bytes: `frame.rs`, `message.rs`, `method.rs` (the table of the methods), `negotiation.rs` (the extensions), `fuzz.rs` (the entry of the fuzz targets).
   - A connection: `pipeline.rs` (the lanes and the end of the calls), `sending.rs`, `send_queue.rs`, `progress.rs`, `newcomer.rs`, `blob.rs`, `iteration.rs`, `compress.rs`.
   - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
   - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
 - `admin.rs` (s): the admin port. `feed/` (s): the change feed.
-- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication.
+- `replication/` (s): the replication port. `message.rs` holds the messages, `leader.rs` the side of the server, `leading.rs` the wait for the standby and the steps to solo and back, `reader.rs` the side of the reader, `backup.rs` the backup of `zoe backup --server`, `standby.rs` the task of a standby, `lag.rs` the metrics of the replication. `role.rs` moves a server with a peer between its roles, and `port.rs` answers a reader in each role. `terms.rs` decides what a store does to follow a leader, and `start.rs` what a server with a peer does when it starts.
 - `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
 - `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
 - `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
@@ -176,12 +176,26 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 ### The replication port
 
 - Take the share of the place of the packs before the first read of the store, and give it back only when the stream is live. A pack between the two removes records that the reader did not get. Take the share again before the stream goes back to the tables.
-- A stream holds a thread of `Leader::pool` only for one step. It holds no thread, and no lock of the store, while a write waits for the reader.
-- The pool has a thread for each stream, `STREAMS` for each storage. `Leader::threads` is its term in the blocking threads of the runtime. A new wait on a thread there needs its own bound.
+- A stream holds a thread of `Port::pool` only for one step. It holds no thread, and no lock of the store, while a write waits for the reader.
+- The pool has a thread for each stream, `STREAMS` for each storage. `Port::threads` is its term in the blocking threads of the runtime. A new wait on a thread there needs its own bound.
 - The refusal of an encrypted store without TLS comes before the first content of the store. Keep each refusal in the `welcome`: the reader shows its text.
 - The leader keeps only weak references to the stores, and upgrades one for one step. Else a stream keeps a store open at a stop.
 - A change of a message is a change of the wire: `VERSION` of `message.rs`, and a reader also reads the version before it. An unknown key of `hello` or `welcome` is not an error.
 - `zoe backup --server` ends the connection before it writes the dump, so a pack waits for the stream only.
+- The reader decides about its own store (`terms::next_step`), from both lists of terms. It never trusts the answer of the leader alone: only the reader knows its row `solo` and the end of its tables.
+- A change of `start::start` keeps this: of two servers that ask each other, at most one leads.
+
+### The leader of a pair
+
+- The order of a confirmation is the store, then the hub (`Confirmations::confirmed`). The hub hands a published tid to readers that read the store up to it.
+- The row `solo` is durable before `go_alone`. After the way back, `wait_for_standby` sets the limit of the hub before `remove_solo`. A change of this order loses a commit that a client saw.
+- Give a commit that waits only to a reader that says `standby` (`Stream::confirmed_only`). A backup that holds a lost commit cannot go on after a failover.
+- Refuse a reader that says `standby` with a read-only client certificate before the `hello` reaches the store: a `hello` confirms its last tid.
+- No thread and no lock waits for a confirmation. The hub keeps the commits, and `Confirmations` the replies of the sequences.
+- Each new reply that shows a commit takes its tid from the hub, or reads the store without an exact serial. `tests/leader.rs` checks each call.
+- A message of the stream that ends a commit, a state or a block needs its `What`. Without it, its commit waits until the server goes alone.
+- The streams of a leader end after the clients (`Role::lead`). Else the last commits get no confirmation.
+- The ports for the clients open through `Gate`. A new port for clients needs it too.
 
 ### The standby
 
@@ -191,8 +205,19 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 - `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
 - Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
 - Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.
-- The ports for clients bind after the role is known. A standby that opens its ZEO port gives old data as current.
+- The ports for clients listen only while the server leads. A standby that opens its ZEO port gives old data as current.
 - A store that a failed apply halted opens again before the next stream. A halted store follows nothing.
+
+### The roles of a pair
+
+- `role.rs` decides nothing of its own: `start::start` and `start::promotion_term` decide the role, `terms::next_step` the return. `Role::ask_and_decide` is the one place where a server without a promotion takes the lead.
+- No store opens before the answer of the peer, except one with the row `standby` and an empty one. An open of a store that led folds and publishes commits that no standby confirmed. Read a closed store with `Store::standing`.
+- `role.rs`, `port.rs` and `standby.rs` use no socket, no path and no timer of tokio. They reach the stores and the clients through `Host`, `Stores` and `Serving`, the peer through `Dial`, and the time through `Runtime`. The simulator gives its own ones.
+- The order of a switchover on the leader: end the work of the clients, wait for the last confirmation, write the row `standby` into each store with a sync, then answer `yours`. An answer before the last sync gives two leaders after a crash.
+- A server that was replaced must not go alone while it closes: `Leading::gives` comes before the end of its clients.
+- `Doing::Stops` goes to the port before a promotion writes a term. A peer that asks at that time must not lead.
+- After the end of a lead, nothing may hold a store: `close` waits until it is the only holder. A new part of `Clients` needs its stop in `Clients::signal`.
+- A port that answers without a state of the store says `busy`, never an empty state: the peer would lead over it.
 
 ### TLS and the read-only clients
 

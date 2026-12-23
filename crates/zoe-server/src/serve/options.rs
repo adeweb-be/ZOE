@@ -24,6 +24,9 @@ use crate::tls::TlsOptions;
 /// is less than 64 KiB. So a stock client stays far below this limit.
 pub const DEFAULT_MAX_FRAME_SIZE: NonZeroU32 = NonZeroU32::new(256 << 20).unwrap();
 
+/// The default of `--replication-timeout`: 5 seconds.
+pub const DEFAULT_REPLICATION_TIMEOUT: Duration = whole_seconds(defaults::REPLICATION_TIMEOUT);
+
 /// The default of `--shutdown-timeout`: 30 seconds.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = whole_seconds(defaults::SHUTDOWN_TIMEOUT);
 
@@ -188,6 +191,7 @@ pub struct ServeOptions {
     pub(super) mcp_listen: Option<SocketAddr>,
     pub(super) replication_listen: Option<SocketAddr>,
     pub(super) peer: Option<Peer>,
+    pub(super) replication_timeout: Duration,
     pub(super) mcp_principal: Option<zoe_mcp::Principal>,
     pub(super) mcp_answers_memory: usize,
     pub(super) feed_connections: NonZeroUsize,
@@ -235,6 +239,7 @@ impl ServeOptions {
             mcp_listen: None,
             replication_listen: None,
             peer: None,
+            replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             mcp_principal: None,
             mcp_answers_memory: defaults::MCP_ANSWERS_MEMORY,
             feed_connections: defaults::FEED_CONNECTIONS,
@@ -311,9 +316,10 @@ impl ServeOptions {
     /// the host at each connection. Without this call, the server has no
     /// peer.
     ///
-    /// A server whose stores are empty, or are the stores of a standby,
-    /// follows its peer and keeps its ZEO port closed. Another server leads.
-    /// `Server::start` fails with `Error::Peer` for a shared blob directory,
+    /// The server asks its peer at its start, then leads, follows as a
+    /// standby or waits. It keeps its ZEO port closed until it leads. A
+    /// server whose stores are empty, or are the stores of a standby,
+    /// follows. `Server::start` fails with `Error::Peer` for a shared blob directory,
     /// a read-only storage and a fork.
     #[must_use]
     pub fn peer(mut self, address: impl Into<String>) -> Self {
@@ -332,6 +338,18 @@ impl ServeOptions {
         if let Some(peer) = &mut self.peer {
             peer.tls = Some(tls);
         }
+        self
+    }
+
+    /// Wait at most `timeout` for the standby of the pair (ADR 0075, section
+    /// 4). When the standby confirms nothing for longer, or no standby is
+    /// connected for longer, the server writes the row `solo` into its
+    /// stores and acknowledges the commits alone, until the standby caught
+    /// up. The default is [`DEFAULT_REPLICATION_TIMEOUT`]. It has no use
+    /// without [`ServeOptions::peer`].
+    #[must_use]
+    pub fn replication_timeout(mut self, timeout: Duration) -> Self {
+        self.replication_timeout = timeout;
         self
     }
 
@@ -646,6 +664,7 @@ impl ServeOptions {
         options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
+        options.await_standby = self.peer.is_some();
         options.open_standby = self.peer.is_some();
         options
     }
