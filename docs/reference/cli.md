@@ -63,6 +63,8 @@ An encrypted store opens only with its wrapping key (ADR 0065). The subcommands 
 
 Convert a `Data.fs` into a store, or a store into a `Data.fs`. Give `--from-data-fs` or `--to-data-fs`, not both. Each conversion resumes after the last transaction of its target, verifies the target, and writes a report. A report that lists a problem fails the command with 1.
 
+With `--to-data-fs`, the store of a [standby](../guide/server.md#a-standby) must be whole. A standby whose copy or catch-up did not end fails the command with 1, and it writes nothing.
+
 Each conversion keeps the last pack of its source, so the target refuses the undo of a transaction at or before that pack. With `--from-data-fs`, the last pack of the store is the last transaction of the file with the status `p`, which a pack of FileStorage gives to the transactions that it keeps. With `--to-data-fs`, each transaction at or before the last pack of the store gets the status `p`. The command does not change the transactions of an existing `Data.fs`, so it fails with 1 and keeps the file when the store was packed after the file was written.
 
 A `Data.fs` has no place for the text deltas of the text indexes of ZOE (ADR 0060, section 6). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, with no text, and a warning goes to stderr. With `--from-data-fs`, it writes no delta.
@@ -437,7 +439,7 @@ Write the current records of one class of a store as one Parquet file, with one 
 
 - The file has the columns `oid` and `tid`, the serial of the record, both unsigned 64-bit integers, then one column for each attribute, in the order of the command line. It holds one row for each current record of the class: no other class and no other attribute.
 - Each column has one type, from the values of all its rows (see the table below). `None` and a missing attribute are null. The command never changes a value to fit the type of its column.
-- The command opens the store read-only, as Loupe does, and holds its lock until it ends. A damaged write-ahead log fails the command, so an export never misses a commit. A record that does not decode, whose state is not a dict, or whose JSON does not hold the value of a `json (text)` column, is no row: the command writes the file without it, counts it on the line `not decoded`, and fails with 1. A record whose class does not decode counts too.
+- The command opens the store read-only, as Loupe does, and holds its lock until it ends. A damaged write-ahead log fails the command, so an export never misses a commit. A [standby](../guide/server.md#a-standby) that is not whole fails it too, and it writes nothing. A record that does not decode, whose state is not a dict, or whose JSON does not hold the value of a `json (text)` column, is no row: the command writes the file without it, counts it on the line `not decoded`, and fails with 1. A record whose class does not decode counts too.
 - The report names the class, the store, the tid of the view, the file, the counts and the type of each column, never a value.
 
 | Values of the column | Type in the file | In the report |
@@ -529,7 +531,7 @@ Make a fork of a store: a new store in the folder `FORK` that reads the base `BA
 
 The command opens the base read-only, with a shared lock: it writes no byte of the base, and a base that a writer holds (`zoe serve`, a `zoe.Storage`, another tool that writes) fails with 1. Other forks and other readers that take the shared lock can hold the base at the same time. The fork tid is the newest tid of the base at or before `--at`, or the last tid of the base. Each later open of the fork takes the same shared lock of the base and checks that the base still holds the fork tid.
 
-The command fails with 1 and writes nothing in `FORK` when `FORK` holds a file or is in a directory of the base, the base is missing, a writer holds the base or left it open, `--at` is before the first transaction of a base that has one, or the pack watermark of the base is after the fork tid. A tid that is not in ZODB form is a usage error, with 2.
+The command fails with 1 and writes nothing in `FORK` when `FORK` holds a file or is in a directory of the base, the base is missing, a writer holds the base or left it open, `--at` is before the first transaction of a base that has one, the pack watermark of the base is after the fork tid, or the base is a [standby](../guide/server.md#a-standby) whose copy or catch-up did not end. A tid that is not in ZODB form is a usage error, with 2.
 
 ```text
 $ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
@@ -659,7 +661,7 @@ The vector indexes of the store var/zoe at tid 0x03f6db4f22222222, in the backen
 
 Write a dump of a store into a backup directory: the full dump the first time, then the transactions after the last dump. With nothing new, the command writes nothing.
 
-- `--path` opens the store, so it needs the lock of the store: no instance and no server may hold it.
+- `--path` opens the store, so it needs the lock of the store: no instance and no server may hold it. The store of a [standby](../guide/server.md#a-standby) must be whole: when its copy or its catch-up did not end, the command fails with 1 and writes nothing.
 - `--server` reads the store of a running `zoe serve` from its [replication port](protocol.md#the-replication-port) (ADR 0075, section 9). The clients of the server go on meanwhile. The dump ends at the last commit that the command read, and holds the sequences, the namespaces, the marks and the kept revisions as of that tid. A pack of that storage waits until the command read everything. The command needs the `zoe` binary: the console script of the wheel refuses the option.
 
 Give one of the two. Both write the same dumps, so one chain can hold dumps of both.

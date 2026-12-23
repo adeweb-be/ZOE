@@ -18,8 +18,8 @@
 //!   the next sweep removes. The key of each row that exists counts;
 //! - the rows `standby` and `solo`, which are the state of one server.
 //!
-//! The stream does not tell of a sweep. So the caller sweeps no store
-//! between the last whole state and the comparison.
+//! Each server sweeps its store at a time of its own. So the caller sweeps
+//! no store between the last whole state and the comparison.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

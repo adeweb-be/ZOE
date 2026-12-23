@@ -100,7 +100,7 @@ zoe backup --server 192.0.2.10:8102 --to backups/zoe \
 - **A pack** of the store waits until the command read everything. No commit waits. A first backup reads the whole store, so do not start it just before a pack.
 - **The space.** During the backup, the backup directory needs about twice the bytes of the new transactions: the command first keeps what it reads in files that have no name, then writes the dump. A command that stops leaves nothing of them behind.
 - **A failure of the connection** ends the command with 1, and writes no dump. Run it again.
-- **A pair of servers.** Read the leader: a [standby](server.md#a-standby) opens no replication port.
+- **A pair of servers.** Read the leader: a [standby](server.md#a-standby) opens no replication port. `zoe backup --path` also takes the store of a stopped standby. It fails with 1 and writes no dump when the copy or the catch-up of that standby did not end.
 - The command does not know the directories of the server. Do not put the backup directory in the directory of the store or in its blob directory. It refuses only a blob directory, which it knows by its layout file.
 
 ### A pack and the chain of dumps

@@ -256,6 +256,8 @@ In `crates/zoe-core/src/`:
 
 - Give messages up to `Store::published` only, and each transaction whole. A position is a tid: a read that ends inside a transaction loses its other messages.
 - A sweep step holds the mutex of the outbox from its first read of the consumers to its commit. A subscribe takes it too. Else the step removes messages after the new position.
+- Take the mutex of the outbox after the sequencer, and before the rows of the pair and `begin_write`.
+- The sweep of a standby removes no message after the tid of the last consumers of the stream, and drops no consumer. Only the leader knows each consumer: a later message can be unread.
 - A consumer row that does not read keeps every message of its topic. A consumer key that does not parse keeps every message.
 
 ### The write-ahead log
@@ -278,12 +280,16 @@ In `crates/zoe-core/src/`:
 - The notes have bounds. A stream that lost notes of the state gives the whole state again: never drop such a note without that sign. A stream that lost notes of vectors or derivations leaves those rows out, because their writers make them again.
 - A stream does not hold back a pack. Its caller lets no pack run while `Stream::is_live` is false.
 - A stream gives content, never a stored frame: its reader can hold another key.
+- The rows `Consumers` carry the last published tid, and hold each subscription with a position before it. So read that tid, then the rows or their snapshot, under the mutex of the outbox. Without the mutex, a subscribe writes an older position after the read, and a standby removes its messages.
+- A write that changes the consumers, and a sweep step that removed messages, notes the consumers. A standby removes a message only after such a note.
 - A stream gives `Packed` after each commit that ended before the pack did. Such a commit can link an object that the pack then kept, and a standby that packs without it loses the object.
 
 ### The apply of a standby
 
 - A store with the row `standby` 2 is whole: it holds each write of each transaction up to its last tid. A transaction from the tables of the leader comes without its namespace writes, messages and marks, so it never goes into a store with that row before the end of the state. Write the two in one backend write, or write the row 1 first (`Store::apply`).
 - The write of the end of the state sets the row to 2 itself. Never set it in a write of its own.
+- Fold the log before the write of the row 1. An open with that row can drop the log, and the log can hold transactions that the standby confirmed.
+- The apply gives the tid of the consumers to the sweep after their commit, and `Tid::ZERO` from the start of a catch-up to the end of its state. The consumers come in one part: a part of them would let the sweep remove unread messages.
 - The apply writes no transaction in part, and places each blob file before the write of its record.
 - `Apply::is_live` lets the leader acknowledge what an apply got. It is true only when a sync covers each part, a blob file without its transaction left out.
 - Only `Store::renew_standby` replaces a store, and only one with the row `standby`. The log goes before the tables: an empty store would read its entries again.

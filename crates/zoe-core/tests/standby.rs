@@ -20,11 +20,18 @@
 //!   pack of its leader. A crash leaves the old standby or an empty one.
 //! - A store that is no standby, another identity, and terms that the
 //!   leader does not hold are refused.
+//! - The tables of a standby that is not whole hold each transaction that
+//!   it confirmed.
+//! - The sweep of a standby removes the messages that the consumers of its
+//!   leader passed, and the expired keys. It keeps each message that a
+//!   consumer of the leader can need, also when the subscription comes after
+//!   the message, and removes no message during a catch-up.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use common::blobs::commit_blob;
@@ -35,12 +42,12 @@ use common::stores::{ROOT, held_options, open};
 use common::texts::{CATALOG, INDEX, MODEL, TITLE, Write, commit, snapshot};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{
-    self, Contents, Difference, assert_none, assert_same, commit_txn, contents,
+    self, Contents, Difference, ManualClock, assert_none, assert_same, commit_txn, contents,
 };
-use zoe_core::vfs::{CrashImage, MemVfs};
+use zoe_core::vfs::{CrashImage, MemVfs, Vfs};
 use zoe_core::{
-    Flavour, Identity, Oid, Options, Passage, Standby, Store, SystemClock, Term, Tid, Txn,
-    VectorEncoding, ZoeError,
+    Flavour, Identity, Oid, Options, Passage, Rows, RowsOf, SWEEP_LIMIT, Standby, Store, Streamed,
+    SystemClock, Term, Tid, Txn, VectorEncoding, ZoeError,
 };
 
 const PAGE: Oid = Oid(1);
@@ -544,6 +551,50 @@ fn every_crash_image_of_a_catch_up_goes_on() {
     }
 }
 
+/// An open of a store that is not whole can drop its log. So the tables
+/// alone hold each transaction that the standby confirmed.
+#[test]
+fn the_tables_of_a_store_that_is_not_whole_hold_each_confirmed_transaction() {
+    let (leader, _) = leader();
+    write_everything(&leader);
+    let vfs = copied(&leader);
+    let standby = open_standby(vfs.clone());
+    let mut link = Link::open(&leader, &standby);
+    link.drain(&leader, &standby);
+    commit(&leader, &[Write::Record(PAGE, &[])]);
+    link.drain(&leader, &standby);
+    let confirmed = standby.last_transaction();
+    assert!(standby.backlog_bytes() > 0, "the log holds nothing");
+    vfs.mark("confirmed");
+    write_everything(&leader);
+    let mut link = Link::open(&leader, &standby);
+    link.apply.hold_at_most(1, 1);
+    while standby.standby() != Some(Standby::Copying) {
+        link.step(&leader, &standby).unwrap();
+    }
+    let images: Vec<_> = vfs
+        .crash_images()
+        .into_iter()
+        .filter(|image| image.is_after("confirmed"))
+        .collect();
+    let mut copying = 0;
+    for image in images.iter().step_by(images.len().div_ceil(IMAGES)) {
+        let files = image.vfs();
+        if open_standby(files.durable_copy()).standby() != Some(Standby::Copying) {
+            continue;
+        }
+        copying += 1;
+        for name in files.names() {
+            if name.starts_with("wal/") {
+                files.remove(&name).unwrap();
+            }
+        }
+        let tables = open_standby(files);
+        assert!(tables.last_transaction() >= confirmed, "{image:?}");
+    }
+    assert!(copying > 0, "no crash came during the catch-up");
+}
+
 /// The rows of a namespace come in more than one part. The first part
 /// replaces the rows of the standby, and the next ones add to it.
 #[test]
@@ -746,4 +797,260 @@ fn an_apply_refuses_a_stream_that_breaks_its_rules() {
     write_everything(&leader);
     Link::open(&leader, &standby).drain(&leader, &standby);
     assert_same(&leader, &standby, true, "after a refused stream");
+}
+
+/// Commit `payload` as a message of `topic`.
+fn send(store: &Store, topic: &str, payload: &[u8]) -> Tid {
+    commit_with(store, |txn| txn.outbox_put(topic, payload).unwrap())
+}
+
+/// Return the messages that `store` holds, folded into its tables: a sweep
+/// removes only those.
+fn messages(store: &Store) -> u64 {
+    store.fold().unwrap();
+    store.verify_outbox().unwrap().topics.values().sum()
+}
+
+/// Run one sweep step on `store`, and return the messages that it removed.
+fn sweep(store: &Store) -> usize {
+    store.fold().unwrap();
+    let swept = store.sweep(SWEEP_LIMIT).unwrap();
+    assert!(swept.dropped.is_empty(), "{:?}", swept.dropped);
+    swept.messages
+}
+
+#[test]
+fn a_read_message_goes_on_both_stores() {
+    let (leader, _) = leader();
+    let standby = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &standby);
+    leader.outbox_subscribe("mail", "sender").unwrap();
+    let read = send(&leader, "mail", b"one");
+    send(&leader, "mail", b"two");
+    link.drain(&leader, &standby);
+    assert_eq!((sweep(&standby), messages(&standby)), (0, 2));
+    // This topic has no consumer. The standby removes the message after the
+    // leader did.
+    send(&leader, "audit", b"three");
+    link.drain(&leader, &standby);
+    assert_eq!((sweep(&standby), messages(&standby)), (0, 3));
+    assert_eq!(sweep(&leader), 1);
+    link.drain(&leader, &standby);
+    assert_eq!((sweep(&standby), messages(&standby)), (1, 2));
+
+    leader.outbox_acknowledge("mail", "sender", read).unwrap();
+    assert_eq!(sweep(&leader), 1);
+    link.drain(&leader, &standby);
+    assert_eq!(sweep(&standby), 1);
+    assert_same(&leader, &standby, true, "a sweep on both stores");
+    let left = standby.outbox_read("mail", "sender", None, 10).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].payload, b"two");
+
+    // The bound of the sweep stays after a catch-up without consumers.
+    let read = left[0].tid;
+    leader.outbox_acknowledge("mail", "sender", read).unwrap();
+    link.drain(&leader, &standby);
+    STEPS[0].1(&leader);
+    leader.fold().unwrap();
+    link.drain(&leader, &standby);
+    assert_eq!(sweep(&standby), 1);
+    // A promoted standby sweeps as a leader does.
+    standby.promote(1).unwrap();
+    standby.outbox_unsubscribe("mail", "sender").unwrap();
+    send(&standby, "mail", b"four");
+    assert_eq!((sweep(&standby), messages(&standby)), (1, 0));
+}
+
+/// A subscription takes its position at the last published tid. That tid can
+/// be before a commit whose message the standby already holds.
+#[test]
+fn a_message_stays_until_the_consumer_that_needs_it_comes() {
+    let (leader, _) = leader();
+    let published = Arc::new(Mutex::new(Tid::ZERO));
+    let gives = Arc::clone(&published);
+    leader.set_published(Arc::new(move || *gives.lock().unwrap()));
+    let publish = |tid| *published.lock().unwrap() = tid;
+    let standby = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &standby);
+    leader.outbox_subscribe("audit", "reader").unwrap();
+    let before = send(&leader, "audit", b"before");
+    publish(before);
+    link.drain(&leader, &standby);
+
+    // The leader did not publish this commit yet. A change of the other
+    // consumer gives the consumers to the standby again.
+    let needed = send(&leader, "mail", b"needed");
+    leader
+        .outbox_acknowledge("audit", "reader", before)
+        .unwrap();
+    link.drain(&leader, &standby);
+    assert_eq!(standby.last_transaction(), needed);
+    // Only the message of the other topic goes.
+    assert_eq!((sweep(&standby), messages(&standby)), (1, 1));
+    // The state of a new stream has the same bound. It gives both messages
+    // again.
+    drop(link);
+    let mut link = Link::open(&leader, &standby);
+    link.drain(&leader, &standby);
+    assert_eq!((sweep(&standby), messages(&standby)), (1, 1));
+
+    let position = leader.outbox_subscribe("mail", "sender").unwrap().position;
+    assert!(position < needed);
+    publish(needed);
+    link.drain(&leader, &standby);
+    assert_eq!((sweep(&standby), messages(&standby)), (0, 1));
+    let read = standby.outbox_read("mail", "sender", None, 10).unwrap();
+    assert_eq!(read[0].payload, b"needed");
+}
+
+/// A leader that waits for its standby publishes a commit after the
+/// confirmation. A subscription before that takes a tid before the commit,
+/// and the standby already holds the commit.
+#[test]
+fn a_message_that_waits_for_its_confirmation_stays_for_a_later_consumer() {
+    let options = Options {
+        await_standby: true,
+        ..held_options()
+    };
+    let leader = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let standby = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &standby);
+    leader.outbox_subscribe("audit", "reader").unwrap();
+    let before = send(&leader, "audit", b"before");
+    link.drain(&leader, &standby);
+    leader.confirm(before);
+
+    let needed = send(&leader, "mail", b"needed");
+    leader
+        .outbox_acknowledge("audit", "reader", before)
+        .unwrap();
+    link.drain(&leader, &standby);
+    // A new copy gets the consumers with the state, and the commit after it.
+    let copy = open_standby(MemVfs::new());
+    let mut copies = Link::open(&leader, &copy);
+    copies.drain(&leader, &copy);
+    for store in [&standby, &copy] {
+        assert_eq!(store.last_transaction(), needed);
+        // Only the message of the other topic goes.
+        assert_eq!((sweep(store), messages(store)), (1, 1));
+    }
+
+    let position = leader.outbox_subscribe("mail", "sender").unwrap().position;
+    assert_eq!(position, before);
+    leader.confirm(needed);
+    for (store, link) in [(&standby, &mut link), (&copy, &mut copies)] {
+        link.drain(&leader, store);
+        assert_eq!((sweep(store), messages(store)), (0, 1));
+        let read = store.outbox_read("mail", "sender", None, 10).unwrap();
+        assert_eq!(read[0].payload, b"needed");
+    }
+}
+
+/// A subscription reads the last published tid, then writes its row. A commit
+/// that comes between the two gives the consumers to the standby only after
+/// that row.
+#[test]
+fn a_message_stays_when_a_subscription_runs_during_its_commit() {
+    const SUBSCRIBER: &str = "subscriber";
+    let (leader, _) = leader();
+    let standby = open_standby(MemVfs::new());
+    let mut link = Link::open(&leader, &standby);
+    leader.outbox_subscribe("audit", "reader").unwrap();
+    let before = send(&leader, "audit", b"before");
+    link.drain(&leader, &standby);
+
+    let published = Arc::new(Mutex::new(before));
+    let gives = Arc::clone(&published);
+    let (reads, inside) = mpsc::channel();
+    leader.set_published(Arc::new(move || {
+        let tid = *gives.lock().unwrap();
+        if thread::current().name() == Some(SUBSCRIBER) {
+            reads.send(()).unwrap();
+            // The other thread commits, and reads the stream.
+            thread::sleep(Duration::from_millis(500));
+        }
+        tid
+    }));
+    thread::scope(|scope| {
+        let subscriber = thread::Builder::new().name(SUBSCRIBER.to_owned());
+        let subscribe = || leader.outbox_subscribe("mail", "sender").unwrap().position;
+        let subscriber = subscriber.spawn_scoped(scope, subscribe).unwrap();
+        inside.recv().unwrap();
+        let needed = send(&leader, "mail", b"needed");
+        *published.lock().unwrap() = needed;
+        leader
+            .outbox_acknowledge("audit", "reader", needed)
+            .unwrap();
+        link.drain(&leader, &standby);
+        // Only the message of the other topic goes.
+        assert_eq!((sweep(&standby), messages(&standby)), (1, 1));
+        assert_eq!(subscriber.join().unwrap(), before);
+    });
+    link.drain(&leader, &standby);
+    let read = standby.outbox_read("mail", "sender", None, 10).unwrap();
+    assert_eq!(read[0].payload, b"needed");
+}
+
+#[test]
+fn a_catch_up_removes_no_message() {
+    let (leader, _) = leader();
+    send(&leader, "mail", b"no consumer reads it");
+    let vfs = copied(&leader);
+    // Nothing tells the consumers of the leader after an open.
+    let standby = open_standby(vfs);
+    assert_eq!((sweep(&standby), messages(&standby)), (0, 1));
+    write_everything(&leader);
+    leader.fold().unwrap();
+    // A catch-up in parts, then one that waits in memory.
+    for held in [1, usize::MAX] {
+        send(&leader, "mail", b"another one");
+        let mut link = Link::open(&leader, &standby);
+        link.one_by_one = true;
+        link.apply.hold_at_most(held, 1);
+        while !link.apply.is_live() {
+            let before = messages(&standby);
+            assert_eq!((sweep(&standby), messages(&standby)), (0, before));
+            link.step(&leader, &standby).unwrap();
+        }
+        link.drain(&leader, &standby);
+        assert!(sweep(&standby) > 0);
+    }
+    // The start of a catch-up in the live part stops the removal too. The
+    // new state gives the messages again.
+    let mut link = Link::open(&leader, &standby);
+    link.drain(&leader, &standby);
+    let start = Rows {
+        of: RowsOf::Watermark,
+        name: None,
+        replace: false,
+        tid: standby.last_transaction(),
+        items: Vec::new(),
+    };
+    standby
+        .apply(&mut link.apply, vec![Streamed::Rows(start)])
+        .unwrap();
+    let before = messages(&standby);
+    assert!(before > 0);
+    assert_eq!((sweep(&standby), messages(&standby)), (0, before));
+}
+
+#[test]
+fn an_expired_key_goes_on_a_standby_by_its_own_clock() {
+    let (leader, _) = leader();
+    let clock = ManualClock::new();
+    let standby = Store::open_full(MemVfs::new(), clock.clone(), standby_options()).unwrap();
+    let mut link = Link::open(&leader, &standby);
+    commit_with(&leader, |txn| {
+        let hour = Some(Duration::from_secs(3600));
+        txn.kv_set(Flavour::Ephemeral, "sessions", b"a", b"1", hour)
+            .unwrap();
+    });
+    link.drain(&leader, &standby);
+    let keys = |store: &Store| store.verify_kv().unwrap().ephemeral_keys;
+    standby.fold().unwrap();
+    assert_eq!(standby.sweep(SWEEP_LIMIT).unwrap().removed, 0);
+    clock.advance(Duration::from_secs(1 << 40));
+    assert_eq!(standby.sweep(SWEEP_LIMIT).unwrap().removed, 1);
+    assert_eq!((keys(&leader), keys(&standby)), (1, 0));
 }

@@ -194,7 +194,9 @@ In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature 
 
 ### The standby
 
-- A standby writes only what the stream gives, and its packs. A new background writer of `zoe serve` must not start on it: `Builder::storage` and the start of `Server` choose.
+- A standby writes only what the stream gives, its packs and its sweep. Another background writer of `zoe serve` must not start on it: `Builder::storage` and the start of `Server` choose.
+- The sweep of a standby runs in the task of its storage (`Standby::sweep`), not in the task of the server: its store closes and opens again. Each work beside the apply takes a thread of `Standby::THREADS` and the signal `Opened::closing`.
+- Send the rows `consumers` in one message (`message::rows`). The apply refuses a part of them.
 - `zoe serve` replaces a store only after the leader said `copy` and `Store::may_follow` passed. Without that check, another server at the address of the peer could remove a good copy.
 - Confirm a message only while `Apply::is_live` is true. Before that, the store can hold a part of a transaction only.
 - Nothing may keep the store of a standby open: `Opened::close` waits until it is the only holder. Give a new holder a stop there, or a weak reference.

@@ -32,6 +32,11 @@
 //! stop: the stop of the runtime drops it, and waits until the shutdown
 //! timeout for a step that runs. A step that still runs then counts in
 //! `Storages::held`.
+//!
+//! The task of a standby runs the rounds of its storage
+//! (`NamedStorage::sweep`), on its own threads. The storage closes and
+//! opens again under that task (`replication::standby`). A step there
+//! drops no consumer (`Store::sweep`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -39,7 +44,7 @@ use std::sync::{Arc, Weak};
 use zoe_core::{ConsumerState, SWEEP_INTERVAL, SWEEP_LIMIT, Store, ZoeError};
 
 use super::metrics::Metrics;
-use super::{Stopping, Storages};
+use super::{NamedStorage, Stopping, Storages};
 
 /// A writable store of the sweep: its name, the store, the metrics of its
 /// storage, and the steps of the packs of its clients before the last
@@ -92,6 +97,14 @@ pub(crate) async fn run(stores: Vec<Swept>, stopping: Stopping) {
             })
             .await;
         }
+    }
+}
+
+impl NamedStorage {
+    /// Run one round of the sweep on the store of the storage, as `round`
+    /// does.
+    pub(crate) fn sweep(&self, walked: &AtomicU64, stopping: &Stopping) {
+        round(&self.name, &self.store, &self.metrics, walked, stopping);
     }
 }
 

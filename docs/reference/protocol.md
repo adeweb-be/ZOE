@@ -408,6 +408,8 @@ An item is an array: its kind, then its values. A blob record is `[hash, size]`,
 
 The first value of `rows` is `ephemeral`, `durable`, `outbox`, `consumers`, `marks`, `kept`, `vectors`, `derivations` or `watermark`.
 
+The rows `consumers` come in one message, and replace the consumers of the reader. Their tid is the last published tid, or the last tid of the reader when that one is before it. Each consumer that subscribed with a position before their tid is in them. So a standby removes a message at or before that tid when each live consumer of its topic passed it, or when the topic has none. The server sends the rows after each change of a consumer, and after it removed messages itself.
+
 ### The three parts of a stream
 
 1. **The transactions**, in tid order, each with its records and its text deltas. The vectors and the derivations of a transaction follow it, as `rows`.
@@ -427,6 +429,7 @@ On the leader of a pair, a `hello` of the standby confirms each transaction up t
 | the time to the `hello` | the bounds of [a new connection](#the-end-of-a-connection) | The connection closes. |
 | a write of 64 KiB that waits for the reader | 60 seconds | The connection closes. |
 | the items of one message | about 1 MiB, and one item when it is larger | Another message follows. |
+| the consumers of a storage | about 16,000, because they come in one message | The reader closes the connection. |
 
 - **No commit waits for a reader**, but for the standby of a leader: the reply of a commit waits for its confirmation, for `--replication-timeout` at most (see [A leader and its standby](../guide/server.md#a-leader-and-its-standby)). No thread and no lock waits with it. The streams have threads of their own, 4 for each storage, and hold none while they wait for a reader. A stream holds in memory about 1 MiB of parts and their message, or one transaction when it is larger.
 - **A pack** of the storage waits for the end of each copy, until the stream is live. A reader that a pack left behind gets the end of the connection, connects again, and gets `copy`.

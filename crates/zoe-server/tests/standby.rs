@@ -18,6 +18,9 @@
 //!   So is a store of a standby without a peer.
 //! - The catalog mirrors and the text and vector indexes of a standby
 //!   follow the applied commits, and the standby embeds nothing.
+//! - A whole stopped standby is a source of a backup and of a fork. A
+//!   standby that is not whole is no source of a backup, a fork, a
+//!   conversion or an export.
 
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -454,6 +457,61 @@ fn a_server_has_one_role() {
     stop(waits);
     // Without a peer, it is a new store as any other.
     assert_eq!(open_store(&empty).standby(), None);
+}
+
+#[test]
+fn only_a_whole_standby_is_a_source() {
+    let dir = fresh_dir("standby-source");
+    let pair = Pair::new(&dir);
+    let (leader, standby) = (pair.lead(), pair.follow());
+    let last = commits(&mut leader.client("1"), 1);
+    wait_for(&standby, last);
+    pair.check(leader, standby, "the first copy");
+
+    let path = s(&pair.standby);
+    let (dumps, fork) = (dir.join("dumps"), dir.join("fork"));
+    let (data_fs, blobs) = (dir.join("Data.fs"), dir.join("blobs"));
+    let table = dir.join("table.parquet");
+    let backup = ["backup", "--path", path, "--to", s(&dumps)];
+    assert_exit(&zoe(&backup, &[]), 0, "a backup of a whole standby");
+    let restored = dir.join("restored");
+    let restore = ["restore", "--from", s(&dumps), "--path", s(&restored)];
+    assert_exit(&zoe(&restore, &[]), 0, "a restore of its dump");
+    let restored = open_store(&restored);
+    assert_eq!(restored.last_transaction(), Tid(last));
+    assert_eq!(restored.standby(), None);
+    let forks = ["fork", path, s(&fork)];
+    assert_exit(&zoe(&forks, &[]), 0, "a fork of a whole standby");
+    std::fs::remove_dir_all(&dumps).unwrap();
+    std::fs::remove_dir_all(&fork).unwrap();
+
+    let store = open_standby(&pair.standby);
+    let (identity, terms) = (store.identity(), store.terms());
+    store
+        .set_standby(Standby::Copying, identity, &terms)
+        .unwrap();
+    drop(store);
+    let converts = ["convert", "--to-data-fs", s(&data_fs)];
+    let converts = [
+        &converts[..],
+        &["--data-fs-blob-dir", s(&blobs), "--path", path],
+    ];
+    let exports = ["export", "--parquet", s(&table), "--path", path];
+    let exports = [&exports[..], &["--class", "a.Class", "--attribute", "a"]];
+    for args in [
+        &backup[..],
+        &forks[..],
+        &converts.concat(),
+        &exports.concat(),
+    ] {
+        let refused = zoe(args, &[]);
+        assert_exit(&refused, 1, args[0]);
+        let said = stderr(&refused);
+        assert!(said.contains("not whole"), "{said}");
+        for path in [&dumps, &fork, &data_fs, &blobs, &table] {
+            assert!(!path.exists(), "{} wrote {}", args[0], path.display());
+        }
+    }
 }
 
 /// Return the value of `name` for the catalog `catalog` of `server`.
