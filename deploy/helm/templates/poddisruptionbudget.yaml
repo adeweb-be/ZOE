@@ -1,0 +1,15 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "zoe.labels" . | nindent 4 }}
+spec:
+  {{- if eq (int .Values.tier) 2 }}
+  minAvailable: 1
+  {{- else }}
+  maxUnavailable: 0
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "zoe.labels" . | nindent 6 }}

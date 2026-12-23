@@ -1,0 +1,11 @@
+# The values of the Helm chart for `just deploy kind`. The run adds the image.
+tier: 2
+
+# The class that a kind cluster has. Its volumes are directories of the node.
+storage:
+  className: standard
+  size: 1Gi
+
+# The cluster has no Prometheus Operator.
+prometheus:
+  serviceMonitor: false

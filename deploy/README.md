@@ -1,6 +1,6 @@
 # Deployment
 
-This directory holds the files that run `zoe serve`: the Tier 1 and Tier 2 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built, such as a Helm chart.
+This directory holds the files that run `zoe serve`: the Tier 1 and Tier 2 manifests for Kubernetes, a Helm chart with the same objects, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them, and `just deploy kind` runs a pair on a cluster. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built.
 
 The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md) and [Monitoring](../docs/guide/monitoring.md).
 
@@ -8,10 +8,12 @@ The user guide gives the steps for a user: [Deploy on a host](../docs/guide/depl
 | --- | --- |
 | `tier1/` | the Tier 1 manifests: one server as a StatefulSet |
 | `tier2/` | the Tier 2 manifests: a leader and a standby as a StatefulSet of two |
+| `helm/` | the Helm chart, with the values for Tier 1 and Tier 2 |
 | `systemd/zoe.service` | the systemd unit of `zoe serve` on a host |
 | `supervisor/zoe.conf` | the supervisor program of `zoe serve` on a host |
 | `zoe.toml` | an example of the configuration file on a host |
 | `grafana/zoe.json` | the Grafana dashboard |
+| `kind/` | the scenarios of a pair on a cluster in Docker, which `just deploy kind` runs |
 | `tests/` | the tests that `just deploy check` runs |
 
 ## Tier 1 on Kubernetes
@@ -60,6 +62,36 @@ Tier 2 is a pair of `zoe serve`, a leader and a standby (ADR 0075). It has the o
 - **The Lease is not in the manifests.** The servers make it, because it must live as long as the volumes. A delete of the manifests that removes it lets an old leader come back with an old state. So the Role gives `create`, in a rule of its own: Kubernetes cannot limit it to a name.
 - **No TLS on the replication port.** The certificates come from the site, and the ZEO port takes them too. The NetworkPolicy lets only the pair reach the port. The ConfigMap holds the keys as comments.
 - **No rule for the traffic that the pods send.** A wrong address of the API server in such a rule stops the election without a word.
+
+## The Helm chart
+
+`helm/` gives the objects of `tier1/` by default, and those of `tier2/` with the value `tier: 2`. [The guide](../docs/guide/deploy-helm.md) lists the values.
+
+- **The plain manifests come first.** They hold the comments that explain each field. A change of a manifest needs the same change in the template: `tests/test_helm.py` compares the two.
+- **A value is there only when a site must set it.** Another field needs the plain manifests.
+- **The release gives the names.** Its name is the name of the objects and the label `app.kubernetes.io/name`, so two releases can share a namespace.
+- **The volume of the certificate is in `templates/_helpers.tpl`.** `tests/test_tier1.py` refuses its key in each YAML file here.
+
+## The scenarios on a cluster
+
+`just deploy kind` starts a cluster of [kind](https://kind.sigs.k8s.io/) in Docker, with a control plane and two workers, and puts the chart on it as a pair. Then it runs each scenario while four native clients commit:
+
+| Scenario | What stops |
+| --- | --- |
+| `kill` | the process of the leader, with SIGKILL, two times |
+| `node` | the node of the leader, as a loss of power does; it starts again after the failover |
+| `partition` | the network between the leader and the rest: its standby and the API server. The clients still reach it |
+| `rolling` | each server, one after the other, with `kubectl rollout restart` |
+| `api` | the API server; the lead must not move |
+
+After each one, it checks that the leader holds every commit of the run that a client got a reply for, that one server led in each term, and that the pair is in sync again. It prints the time without a leader: the longest time in which no client got a reply. It fails when a client waited more than 10 seconds.
+
+    devenv --profile kind shell -- just deploy kind
+
+- **The binary.** The run builds the static binary of the checkout and puts it into an image with the user and the settings of the release image. `--binary FILE` takes the file of `just release binary DIR` or another static binary, and `--image NAME` takes an image that Docker holds, by its name or its id, such as the one of `just release` after `docker load`. The clients are the ones of the checkout, so uv builds the package `zoedb` too.
+- **What it needs.** Linux and Docker, because the run reaches the nodes on the network of Docker. The first run fetches the image of the nodes, and Docker keeps it.
+- **What it leaves.** The cluster, its network, its image and its kubeconfig have a name of their own, `zoe-kind-` and eight hexadecimal digits. The run removes them at the end, also after a failure or Ctrl-C, and touches nothing else. After a failure, the logs of the cluster are in `target/deploy/kind/`. A run that gets SIGKILL cleans nothing: `kind delete cluster --name NAME`, `docker network rm NAME` and `docker image rm NAME:run` do.
+- **A pod of the cluster that ends with `too many open files`** hits the limit of the host. `sudo sysctl fs.inotify.max_user_instances=512` raises it until the next start.
 
 ## A host with systemd or supervisor
 

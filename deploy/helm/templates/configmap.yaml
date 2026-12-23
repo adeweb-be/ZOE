@@ -1,0 +1,17 @@
+{{- $name := .Release.Name }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "zoe.labels" . | nindent 4 }}
+data:
+  {{- if eq (int .Values.tier) 2 }}
+  {{ $name }}-0.toml: |
+    {{- include "zoe.config" (dict "root" . "peer" (printf "%s-1" $name)) | nindent 4 }}
+  {{ $name }}-1.toml: |
+    {{- include "zoe.config" (dict "root" . "peer" (printf "%s-0" $name)) | nindent 4 }}
+  {{- else }}
+  zoe.toml: |
+    {{- include "zoe.config" (dict "root" .) | nindent 4 }}
+  {{- end }}
