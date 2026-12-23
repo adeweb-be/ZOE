@@ -46,7 +46,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_load_latency_seconds` | histogram | `storage` | The time of each `loadBefore` call. |
 | `zoe_commits_total` | counter | `storage` | The commits that `tpc_finish` made. |
 | `zoe_vote_latency_seconds` | histogram | `storage` | The time of each `vote` call, its lock wait included. |
-| `zoe_finish_latency_seconds` | histogram | `storage` | The time of each `tpc_finish` call that ended a transaction, until the commit is durable and published. |
+| `zoe_finish_latency_seconds` | histogram | `storage` | The time of each `tpc_finish` call that ended a transaction, until the commit is durable on this server. It does not hold the wait for a standby: `zoe_replication_confirm_seconds` gives that one. |
 | `zoe_fsync_batch_size` | histogram | `storage` | The commits that one sync made durable, in commits. |
 | `zoe_fold_seconds` | histogram | `storage` | The time of each slice of the fold: one durable write of commits of the write-ahead log into the tables (ADR 0056). |
 | `zoe_fold_commits_total` | counter | `storage` | The commits that the fold wrote from the write-ahead log into the tables. |
