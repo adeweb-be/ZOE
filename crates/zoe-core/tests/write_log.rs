@@ -11,11 +11,11 @@
 //! whose header is damaged from its first entry and never reuses its file,
 //! reports an entry that it cuts, and fails on an I/O error. A reader sees
 //! a prefix of the commits, also while the fold runs. A batch of large
-//! records, a batch larger than half of the backlog and a batch of deferred
-//! restores go into the tables directly. An idle store folds by age. The
-//! format of such a store is `ZOE format 7` (ADR 0075), whose log is the
-//! log of `ZOE format 5` (ADR 0067): the log of `ZOE format 4` with the ops
-//! of format 5 declared.
+//! records without a pause before it, a batch larger than half of the
+//! backlog and a batch of deferred restores go into the tables directly. An
+//! idle store folds by age. The format of such a store is `ZOE format 7`
+//! (ADR 0075), whose log is the log of `ZOE format 5` (ADR 0067): the log
+//! of `ZOE format 4` with the ops of format 5 declared.
 //!
 //! The crash images are in `write_log_crash.rs`, the bytes of a commit in
 //! `write_log_bytes.rs`, and the read-only opens in
@@ -35,7 +35,9 @@ use common::pickles::{item, length};
 use common::stores::{HOUR, held, open, options};
 use redb::StorageBackend;
 use support::{CountingClock, MeteredVfs, Rng, wal};
-use zoe_core::testing::{self, ManualClock, commit, commit_all, commit_as, new_oid, try_commit};
+use zoe_core::testing::{
+    self, HeldClock, ManualClock, commit, commit_all, commit_as, new_oid, try_commit,
+};
 use zoe_core::vfs::{MemVfs, Vfs};
 use zoe_core::{
     Clock, DurableRow, Flavour, Observer, Oid, PackReport, Store, SystemClock, Tid, Waiter,
@@ -577,7 +579,9 @@ fn a_failed_fold_halts_the_store_and_the_next_open_replays_the_log() {
 fn a_batch_of_large_records_goes_into_the_tables_when_the_backlog_is_empty() {
     const LARGE: usize = 100 << 10;
     let metered = MeteredVfs::default();
-    let store = Store::open_full(metered.clone(), SystemClock, options(held())).unwrap();
+    // The time stands still, so no pause comes before a batch.
+    let clock = HeldClock::default();
+    let store = Store::open_full(metered.clone(), clock, options(held())).unwrap();
     let oids: Vec<Oid> = (0..10).map(|_| new_oid(&store)).collect();
 
     metered.meter.reset();
@@ -612,11 +616,90 @@ fn a_batch_of_large_records_goes_into_the_tables_when_the_backlog_is_empty() {
     }
 }
 
+/// Commit `data` for each oid of `oids`, over the serial `serial`.
+fn commit_each(store: &Store, oids: &[Oid], serial: Tid, data: Vec<u8>) -> Tid {
+    let writes: Vec<_> = oids.iter().map(|&o| (o, serial, data.clone())).collect();
+    commit_all(store, &writes)
+}
+
+#[test]
+fn a_batch_of_large_records_goes_to_the_log_after_a_pause() {
+    const LARGE: usize = 100 << 10;
+    let metered = MeteredVfs::default();
+    let clock = HeldClock::default();
+    let store = Store::open_full(metered.clone(), clock.clone(), options(held())).unwrap();
+    let oids: Vec<Oid> = (0..10).map(|_| new_oid(&store)).collect();
+    let mut tid = Tid::ZERO;
+    for round in 0..5u8 {
+        clock.advance(Duration::from_millis(1));
+        metered.meter.reset();
+        let held = metered.meter.hold();
+        tid = commit_each(&store, &oids, tid, vec![round; LARGE]);
+        assert!(metered.meter.log_bytes() >= 10 * LARGE as u64);
+        assert_eq!(metered.meter.log_syncs(), 1);
+        assert!(store.backlog_bytes() >= 10 * LARGE as u64);
+        drop(held);
+        // The batch asked for a fold, so the pause empties the backlog.
+        testing::wait_until(|| store.backlog_bytes() == 0);
+    }
+    for &oid in &oids {
+        assert_eq!(store.load(oid).unwrap(), (vec![4; LARGE], tid));
+    }
+}
+
+#[test]
+fn a_pause_is_longer_than_the_large_batch_before_it_took() {
+    const LARGE: usize = 100 << 10;
+    const TOOK: Duration = Duration::from_millis(20);
+    for (pause, logged) in [(TOOK, false), (TOOK + Duration::from_nanos(1), true)] {
+        let metered = MeteredVfs::default();
+        let clock = HeldClock::default();
+        let store = Store::open_full(metered.clone(), clock.clone(), options(held())).unwrap();
+        let oid = new_oid(&store);
+        // The first batch goes into the tables, and its sync takes `TOOK`.
+        let t1 = thread::scope(|scope| {
+            let held = metered.meter.hold();
+            let writer = scope.spawn(|| commit_each(&store, &[oid], Tid::ZERO, vec![1; LARGE]));
+            testing::wait_until(|| metered.meter.database_gate.waiting() > 0);
+            clock.advance(TOOK);
+            drop(held);
+            writer.join().unwrap()
+        });
+
+        clock.advance(pause);
+        metered.meter.reset();
+        let t2 = commit_each(&store, &[oid], t1, vec![2; LARGE]);
+        assert_eq!(metered.meter.log_bytes() > 0, logged, "{pause:?}");
+        assert_eq!(store.load(oid).unwrap(), (vec![2; LARGE], t2));
+    }
+}
+
+#[test]
+fn a_large_batch_of_more_than_one_slice_goes_into_the_tables_after_a_pause() {
+    const LARGE: usize = 100 << 10;
+    let metered = MeteredVfs::default();
+    let clock = HeldClock::default();
+    let write_log = WriteLog {
+        slice_bytes: 4 * LARGE as u64,
+        ..held()
+    };
+    let store = Store::open_full(metered.clone(), clock.clone(), options(write_log)).unwrap();
+    for (records, logged) in [(3, true), (4, false)] {
+        clock.advance(Duration::from_secs(1));
+        let oids: Vec<Oid> = (0..records).map(|_| new_oid(&store)).collect();
+        metered.meter.reset();
+        let tid = commit_each(&store, &oids, Tid::ZERO, vec![1; LARGE]);
+        assert_eq!(metered.meter.log_bytes() > 0, logged, "{records} records");
+        store.fold().unwrap();
+        assert_eq!(store.load(oids[0]).unwrap(), (vec![1; LARGE], tid));
+    }
+}
+
 #[test]
 fn a_series_of_large_batches_leaves_the_log_after_its_first_batch() {
     const LARGE: usize = 100 << 10;
     let metered = MeteredVfs::default();
-    let store = Store::open_full(metered.clone(), SystemClock, options(held())).unwrap();
+    let store = Store::open_full(metered.clone(), HeldClock::default(), options(held())).unwrap();
     let seen = Arc::new(Seen::default());
     store.set_observer(seen.clone());
     let oids: Vec<Oid> = (0..10).map(|_| new_oid(&store)).collect();
@@ -1331,7 +1414,9 @@ fn one_oid_written_through_the_log_and_through_direct_batches_reads_in_order() {
         fold_age: HOUR,
         ..WriteLog::default()
     };
-    let store = open(&vfs, write_log.clone());
+    // The time stands still, so no pause comes before a large record.
+    let clock = HeldClock::default();
+    let store = Store::open_full(vfs.clone(), clock, options(write_log.clone())).unwrap();
     let x = new_oid(&store);
     let mut versions = Vec::new();
 

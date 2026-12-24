@@ -447,7 +447,8 @@ pub struct WriteLog {
     pub backlog_bytes: u64,
     /// The pickle size from which a record is large. A batch whose large
     /// records hold at least half of its pickle bytes goes into the tables
-    /// directly when the backlog is empty. The default is 64 KiB.
+    /// directly when the backlog is empty, unless a pause came before it.
+    /// The default is 64 KiB.
     pub large_record: u64,
     /// Not an option. This field makes `..WriteLog::default()` necessary
     /// when a caller sets every option.

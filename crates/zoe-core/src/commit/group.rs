@@ -143,6 +143,11 @@ pub(crate) struct GroupCommit {
     /// tid of the store when that member failed at its blob files. A leader
     /// uses it under the commit sequencer.
     given: AtomicU64,
+    /// The time after which a batch of large records comes after a pause, in
+    /// nanoseconds of the monotonic time of the store clock: the end of the
+    /// last such batch, plus the time that it took. A leader uses it under
+    /// the commit sequencer.
+    rested_at: AtomicU64,
     /// The observer of the store. A leader tells it the size of each
     /// batch that it made durable.
     pub(super) observer: OnceLock<Arc<dyn Observer>>,
@@ -547,6 +552,7 @@ fn plan<'m>(
         estimate,
         deferred,
         alone: count == 1,
+        rested: false,
     }
 }
 
@@ -634,6 +640,12 @@ fn write(
         // estimate sends the batch into the tables, not into the log.
         plan.estimate = u64::MAX;
     }
+    // Only a batch of large records reads the clock.
+    let large_at = plan.is_large().then(|| store.clock.monotonic());
+    if let Some(started) = large_at {
+        let rested_at = store.group.rested_at.load(Ordering::Relaxed);
+        plan.rested = started > Duration::from_nanos(rested_at);
+    }
     let mut write = store.backend.begin_batch(&plan)?;
     let mut intents = Vec::new();
     let mut last = previous;
@@ -696,6 +708,12 @@ fn write(
     });
     if !clears.is_empty() {
         store.text_clears.end();
+    }
+    if let Some(started) = large_at {
+        let ended = store.clock.monotonic();
+        let rested_at = ended.saturating_add(ended.saturating_sub(started));
+        let rested_at = u64::try_from(rested_at.as_nanos()).unwrap_or(u64::MAX);
+        store.group.rested_at.store(rested_at, Ordering::Relaxed);
     }
     written.map(|()| intents)
 }

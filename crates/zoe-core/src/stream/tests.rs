@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
+use crate::testing::HeldClock;
 use crate::vectors::Passage;
 use crate::vfs::MemVfs;
 use crate::{Options, Subscribed, SystemClock, VectorEncoding};
@@ -132,8 +133,10 @@ impl Model {
     }
 }
 
+/// Return a new store. Its time stands still, so no pause comes before a
+/// large pickle.
 fn store() -> Store {
-    Store::open_vfs(MemVfs::new()).unwrap()
+    Store::open_full(MemVfs::new(), HeldClock::default(), Options::default()).unwrap()
 }
 
 fn open(store: &Store, after: Tid) -> Stream {

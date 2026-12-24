@@ -670,6 +670,7 @@ impl Store {
             estimate: 0,
             deferred: false,
             alone: commits.len() == 1,
+            rested: false,
         };
         for commit in commits {
             let Streamed::Commit(commit) = commit else {

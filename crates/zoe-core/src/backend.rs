@@ -237,6 +237,17 @@ pub struct BatchPlan {
     pub(crate) deferred: bool,
     /// True when the batch is one commit.
     pub(crate) alone: bool,
+    /// True when the pause before the batch was longer than the last batch
+    /// of large records took. So the disk has the time to write the batch
+    /// twice.
+    pub(crate) rested: bool,
+}
+
+impl BatchPlan {
+    /// Tell if the large records hold at least half of the pickle bytes.
+    pub(crate) fn is_large(&self) -> bool {
+        self.large_bytes > 0 && self.large_bytes.saturating_mul(2) >= self.pickle_bytes
+    }
 }
 
 /// The work that a backend runs before a durable commit that makes deferred
