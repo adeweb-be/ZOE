@@ -282,6 +282,7 @@ In `crates/zoe-core/src/`:
 - A direct batch waits for an empty backlog. The open takes the last tid of the tables as folded, so it would drop an earlier commit that only the log holds.
 - Recover `blobs/tmp/` after the replay. Else the recovery removes the file of a blob record of the log.
 - The fold thread holds `Core`, never the store: else the store never closes. It holds no lock across a write, a sync or a wait. A failed slice halts the store. A spare that the fold cannot prepare does not.
+- Two threads never sync a file through one open of it. Linux reports a write error once to each open, so one sync takes the error of the other, and a commit is acknowledged without its bytes on the disk.
 
 ### The stream
 

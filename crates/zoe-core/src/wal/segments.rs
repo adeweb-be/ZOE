@@ -551,7 +551,7 @@ impl Segments {
             state.growing.push(seg.number);
             (seg, target)
         };
-        let grown = seg.file.set_len(target).and_then(|()| seg.file.sync_data());
+        let grown = self.grow_file(seg.number, target);
         let mut state = self.lock();
         state.growing.retain(|&number| number != seg.number);
         if grown.is_ok() {
@@ -562,6 +562,17 @@ impl Segments {
         }
         grown?;
         Ok(true)
+    }
+
+    /// Grow the file of the segment `number` to `len` and sync it, through
+    /// an open of its own. Linux reports a write error once to each open of
+    /// a file. So this sync takes no error from the sync of an entry that
+    /// the leader appends at the same time.
+    fn grow_file(&self, number: u64, len: u64) -> Result<()> {
+        let file = self.dir.open_log(&wal::segment_name(number))?;
+        file.set_len(len)?;
+        file.sync_data()?;
+        Ok(())
     }
 
     /// Retire each segment of an earlier use whose entries are all at or
