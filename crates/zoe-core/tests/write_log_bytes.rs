@@ -15,8 +15,8 @@
 //! writes at most 200,000 bytes in all; and writes at least three times
 //! fewer bytes than the same commits without the log. A log entry holds
 //! the record frames and a fixed part of the format, and nothing else. A
-//! commit of large records writes the bytes that it writes without the
-//! log, because it goes into the tables directly.
+//! commit of large records with no pause before it writes the bytes that it
+//! writes without the log, because it goes into the tables directly.
 //!
 //! The times of `finish` are not in this test: `finish_time.rs` of
 //! zoe-bench measures them on a disk.
@@ -24,7 +24,7 @@
 mod support;
 
 use support::{MeteredVfs, Rng};
-use zoe_core::testing::{commit_all, new_oid};
+use zoe_core::testing::{HeldClock, commit_all, new_oid};
 use zoe_core::{Compression, Oid, Options, Store, SystemClock, Tid, WriteLog};
 
 /// The records of a commit.
@@ -177,15 +177,15 @@ fn an_add_of_100_records_of_1_kb_syncs_its_entry_alone() {
     );
 }
 
-/// Commit 10 new records of 100 KiB in a new store and return the bytes
-/// written to the log and to the database file.
+/// Commit 10 new records of 100 KiB in a new store, with no pause before
+/// them, and return the bytes written to the log and to the database file.
 fn large_run(write_log: WriteLog) -> (u64, u64) {
     let metered = MeteredVfs::default();
     let options = Options {
         write_log,
         ..Options::default()
     };
-    let store = Store::open_full(metered.clone(), SystemClock, options).unwrap();
+    let store = Store::open_full(metered.clone(), HeldClock::default(), options).unwrap();
     let oids: Vec<Oid> = (0..10).map(|_| new_oid(&store)).collect();
     metered.meter.reset();
     let writes: Vec<_> = oids

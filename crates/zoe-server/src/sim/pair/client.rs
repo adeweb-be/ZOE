@@ -36,7 +36,7 @@ use crate::protocol::STORAGE_NAME;
 /// The oids of the blobs, after the shared oids.
 pub(super) const BLOBS: RangeInclusive<u64> = OIDS + 1..=OIDS + 3;
 
-/// The oid of the large record, which goes into a direct batch.
+/// The oid of the large record, which can go into a direct batch.
 pub(super) const LARGE: u64 = OIDS + 4;
 
 /// The oid of the first holder. A holder names one object or none, and the

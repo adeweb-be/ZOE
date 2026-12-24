@@ -9,9 +9,9 @@
 //! commit order: a commit is whole or absent, and no commit is there
 //! without the commits before it. The tests cover the finishes across
 //! segments and into a spare, a fold, an entry that the folded tid cuts in
-//! two, one oid through the log and through direct batches, a pack that
-//! waits for the fold while finishes run, the open that replays a log and
-//! a clean close.
+//! two, one oid through the log and through direct batches, large records
+//! before and after a pause, a pack that waits for the fold while finishes
+//! run, the open that replays a log and a clean close.
 
 mod common;
 mod support;
@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 use common::pickles::item;
 use common::stores::{held, open, options};
 use support::{CountingClock, MeteredVfs, wal};
-use zoe_core::testing::{commit, commit_all, new_oid, wait_until};
+use zoe_core::testing::{HeldClock, commit, commit_all, new_oid, wait_until};
 use zoe_core::vfs::{CrashImage, MemVfs};
 use zoe_core::{Flavour, Oid, Store, SystemClock, Tid, WriteLog, ZoeError, timestamp};
 
@@ -350,7 +350,9 @@ fn update(
 fn every_crash_image_of_one_oid_through_the_log_and_direct_batches_keeps_its_versions() {
     const ACK: &str = "acknowledged";
     let vfs = created(&held());
-    let store = open(&vfs, held());
+    // The time stands still, so no pause comes before a large record.
+    let clock = HeldClock::default();
+    let store = Store::open_full(vfs.clone(), clock, options(held())).unwrap();
     let x = new_oid(&store);
     let mut versions: Vec<(Tid, Vec<u8>)> = Vec::new();
     // Through the log.
@@ -388,6 +390,30 @@ fn every_crash_image_of_one_oid_through_the_log_and_direct_batches_keeps_its_ver
     drop(store);
 
     assert!(images.iter().any(|image| image.is_after("acknowledged 6")));
+    for image in &images {
+        let store = reopen(image, &held());
+        check_version_prefix(&store, x, &versions, image);
+    }
+}
+
+#[test]
+fn every_crash_image_of_large_records_around_a_pause_keeps_their_versions() {
+    const ACK: &str = "acknowledged";
+    let vfs = created(&held());
+    let clock = HeldClock::default();
+    let store = Store::open_full(vfs.clone(), clock.clone(), options(held())).unwrap();
+    let x = new_oid(&store);
+    let mut versions: Vec<(Tid, Vec<u8>)> = Vec::new();
+    // A direct batch, then the log after a pause, then a direct batch.
+    update(&vfs, &store, x, &mut versions, vec![1; 64 << 10], ACK);
+    clock.advance(Duration::from_secs(1));
+    update(&vfs, &store, x, &mut versions, vec![2; 64 << 10], ACK);
+    store.fold().unwrap();
+    update(&vfs, &store, x, &mut versions, vec![3; 64 << 10], ACK);
+    let images = vfs.crash_images();
+    drop(store);
+
+    assert!(images.iter().any(|image| image.is_after("acknowledged 2")));
     for image in &images {
         let store = reopen(image, &held());
         check_version_prefix(&store, x, &versions, image);

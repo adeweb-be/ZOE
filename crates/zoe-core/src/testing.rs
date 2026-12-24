@@ -804,6 +804,32 @@ impl Clock for ManualClock {
     }
 }
 
+/// A clock of the system whose monotonic time moves only when a test moves
+/// it. It starts at 0. Its clones share the time.
+///
+/// The store sees no pause before a batch of large records until the test
+/// moves the time. So such a batch goes into the tables when the backlog is
+/// empty.
+#[derive(Clone, Debug, Default)]
+pub struct HeldClock(Arc<Mutex<Duration>>);
+
+impl HeldClock {
+    /// Move the monotonic time forward by `by`.
+    pub fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+impl Clock for HeldClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+}
+
 /// Open a store in memory with `options` and a clock that the test moves.
 pub fn open_with_clock(options: Options) -> (Store, ManualClock) {
     let clock = ManualClock::new();

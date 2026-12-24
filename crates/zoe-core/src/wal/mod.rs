@@ -5,9 +5,9 @@
 //! segment alone. The batch goes into the unfolded table, which each read
 //! reads before the tables of redb. The fold thread writes the commits of
 //! the backlog into the tables later, in slices, each a durable backend
-//! write. A batch of mostly large records, a batch larger than half of the
-//! bound of the backlog and a batch of deferred restores go into the tables
-//! directly.
+//! write. A batch of mostly large records without a pause before it, a batch
+//! larger than half of the bound of the backlog and a batch of deferred
+//! restores go into the tables directly.
 //!
 //! `segments` holds the files of the log, `table` the unfolded table,
 //! `replay` the reading of the log at an open, `fold` the fold, `read` the
@@ -598,7 +598,7 @@ struct LogWrite<'a> {
     frames: &'a Frames,
     /// The records with the previous serial `Tid::ZERO`: new oids.
     new_oids: u64,
-    /// A batch of large records that found a backlog asks for a fold.
+    /// A batch of large records asks for a fold.
     fold_after: bool,
 }
 
@@ -799,8 +799,11 @@ impl Logged {
             core.waited(waited);
             return core.redb.begin_write();
         }
-        let large = plan.large_bytes > 0 && plan.large_bytes.saturating_mul(2) >= plan.pickle_bytes;
-        if large && !awaits {
+        let large = plan.is_large();
+        // After a pause, the log is the shorter commit, and the fold writes
+        // the tables in the next pause.
+        let after_pause = plan.rested && core.empty() && plan.estimate <= settings.slice_bytes;
+        if large && !awaits && !after_pause {
             // Without this wait, each batch of a series finds the one before
             // it in the backlog, and the store writes each record twice. The
             // wait holds the sequencer, so it is only for a commit that

@@ -43,7 +43,8 @@ use common::stores::{ROOT, held_options, open};
 use common::texts::{CATALOG, INDEX, MODEL, TITLE, Write, commit, snapshot};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{
-    self, Contents, Difference, ManualClock, assert_none, assert_same, commit_txn, contents,
+    self, Contents, Difference, HeldClock, ManualClock, assert_none, assert_same, commit_txn,
+    contents,
 };
 use zoe_core::vfs::{CrashImage, MemVfs, Vfs};
 use zoe_core::{
@@ -243,10 +244,12 @@ fn write_everything(store: &Store) {
     }
 }
 
-/// Return a new leader, and its files.
+/// Return a new leader, and its files. Its time stands still, so no pause
+/// comes before a large record.
 fn leader() -> (Store, MemVfs) {
     let vfs = MemVfs::new();
-    (open(&vfs, held_options().write_log), vfs)
+    let store = Store::open_full(vfs.clone(), HeldClock::default(), held_options()).unwrap();
+    (store, vfs)
 }
 
 /// Return the files of a new, closed store.

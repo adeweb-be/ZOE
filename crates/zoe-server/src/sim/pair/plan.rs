@@ -107,7 +107,7 @@ impl Settings {
     }
 
     /// Return the options of a store that no server runs. A record of 4 KiB
-    /// makes a direct batch.
+    /// can make a direct batch.
     pub(super) fn options(&self) -> Options {
         let small = WriteLog {
             segment_bytes: 32 << 10,

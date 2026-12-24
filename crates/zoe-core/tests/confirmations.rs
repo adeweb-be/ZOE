@@ -194,7 +194,7 @@ fn the_fold_takes_a_commit_only_after_its_confirmation() {
     let store = open(&vfs, eager.clone());
     let oids: Vec<Oid> = (0..3).map(|_| new_oid(&store)).collect();
     // The first commit is large. In a store that waits for no standby, it
-    // goes into the tables at once.
+    // can go into the tables at once.
     let first = commit(&store, oids[0], Tid::ZERO, &vec![7; 1 << 20]);
     let second = commit(&store, oids[1], Tid::ZERO, b"second");
     store.fold().unwrap();

@@ -387,3 +387,4 @@ In `crates/zoe-core/src/`:
 - A new kind of content joins the writes of `tests/encryption.rs`, which scans every file for plain bytes.
 - A new write path of a fork joins a test that compares the bytes of every file of the base (`tests/forks.rs`, `tests/fork_key_spaces.rs`, `tests/fork_pack.rs`).
 - A test that copies or damages the files of a store includes `wal/`, or calls `Store::fold` first.
+- A test that needs a direct batch of large records opens its store with `testing::HeldClock`. After a pause, such a batch goes to the log.
