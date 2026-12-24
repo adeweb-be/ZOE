@@ -19,8 +19,24 @@ driver of RelStorage, turns the GIL on, and ZOE runs without it. So the
 threads of RelStorage would wait for the GIL before their clocks start, and
 that wait would not count.
 
-Each storage runs with its default settings. The two storages take turns, so
-work of one storage in the background can slow a batch of the other.
+ZOE and FileStorage run with their default settings, as in a Plone site. There
+`zoe.plone` gives the reader of ZOE to the database when its storage is one of
+ZOE, and a database on a rival keeps the reader of ZODB. The reader decodes a
+record in Rust. `reader="zodb"` runs ZOE as an application without `zoe.plone`
+does.
+
+RelStorage alone gets settings, in `CACHE`. Its cache holds 10 MB and no
+record above 16 KB by default, so many of its hot reads would go to
+PostgreSQL. A site on it raises both limits.
+
+The workers of both storages run with the settings of glibc in `ALLOCATOR`.
+By default, glibc gives the end of its heap back to the kernel when it is
+free, and the next allocation takes page faults to get it again. If a cell of
+100 KB meets this depends on the layout of its heap, and the time of a hot read
+is then two to three times as long.
+
+The two storages take turns, so work of one storage in the background can
+slow a batch of the other.
 
 `run` returns one result document for one rival. The document validates
 against `bench/schema/versus.schema.json`. `report` prints its rows.
@@ -30,7 +46,7 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
-from shootout import environment, native, publish
+from shootout import KB, environment, native, publish
 
 SCHEMA_VERSION = native.SCHEMA_VERSION
 SCHEMA = publish.SCHEMAS / publish.SCHEMA_OF["versus"]
@@ -40,6 +56,17 @@ RIVALS = {
     "relstorage": "zoe-native",
     "relstorage-hf": "zoe-native",
 }
+# The cache of RelStorage in each process: it holds every record of a cell, so
+# each hot read is a hit.
+CACHE = {"cache-local-mb": "500", "cache-local-object-max": "1MB"}
+# The environment of the workers: the heap of glibc keeps its free memory.
+ALLOCATOR = {
+    "MALLOC_TRIM_THRESHOLD_": str(256 * 1024 * KB),
+    "MALLOC_TOP_PAD_": str(64 * 1024 * KB),
+    "MALLOC_MMAP_THRESHOLD_": str(32 * 1024 * KB),
+}
+# The reader of the records in ZOE: its own, or the one of ZODB.
+READERS = ("zoe", "zodb")
 
 
 def cells_of(rival: str) -> tuple[native.Cell, ...]:
@@ -57,17 +84,20 @@ def run(
     workdir: Path | None = None,
     machine: str | None = None,
     dsn: str | None = None,
+    reader: str = "zoe",
     out: TextIO = sys.stdout,
 ) -> dict:
     """Run rival against ZOE, and return the result document.
 
     Without cells, run each cell that rival can run. RelStorage needs dsn, a
-    database that the run empties.
+    database that the run empties. reader is the one that ZOE runs with.
     """
     storage = RIVALS[rival]
     software = native.SOFTWARE
+    settings = {}
     if native.STORAGES[rival].needs_dsn:
         software += environment.RELSTORAGE_SOFTWARE
+        settings = CACHE
     head, entries = native.measure(
         (rival, storage),
         cells or cells_of(rival),
@@ -77,9 +107,21 @@ def run(
         machine,
         out,
         dsn,
-        wall=True,
+        {
+            rival: {"wall": True, "environ": ALLOCATOR},
+            storage: {"wall": True, "environ": ALLOCATOR, "reader": reader == "zoe"},
+        },
+        settings,
     )
-    return head | {"versus": {"rival": rival, "storage": storage, "cells": entries}}
+    versus = {
+        "rival": rival,
+        "rival_settings": settings,
+        "storage": storage,
+        "reader": reader,
+        "worker_environment": ALLOCATOR,
+        "cells": entries,
+    }
+    return head | {"versus": versus}
 
 
 def report(result: dict, out: TextIO) -> int:
@@ -89,7 +131,8 @@ def report(result: dict, out: TextIO) -> int:
     rival, storage = versus["rival"], versus["storage"]
     python = environment.python_tag(result["python"])
     print(
-        f"{storage} against {rival} on {python}, {result['machine']['name']}, "
+        f"{storage} with the reader of {versus['reader']} against {rival} on "
+        f"{python}, {result['machine']['name']}, "
         f"commit {run_['commit'] or 'unknown'}, {run_['seconds']:.0f} s",
         file=out,
     )

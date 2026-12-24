@@ -16,6 +16,7 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench native report FILE` | the rows of a result of the phase 3 gate and its verdict |
 | `just bench versus` | ZOE against `FileStorage` and against RelStorage with history and without, with the method of the native gate; writes `target/bench/versus/<started>-<rival>.json` for each rival, and prints its rows (see [The comparison with the other storages](#the-comparison-with-the-other-storages)) |
 | `just bench versus --rival filestorage --cell threads:1:1024` | a part of the comparison |
+| `just bench versus --reader zodb` | the comparison without the reader of ZOE, as in an application without `zoe.plone` |
 | `just bench versus report FILE` | the rows of a result of the comparison and their counts |
 | `just bench test` | the tests of the harness (the acceptance test of the baseline) and of `bench/common` |
 | `just bench test FILE...` | the tests of those files only |
@@ -140,7 +141,14 @@ just bench native report target/bench/native/<started>.json
 | `relstorage`, with history | `zoe-native`, the native client of `zoe serve` | the 6 cells of the gate |
 | `relstorage-hf`, without history | `zoe-native` | the 6 cells of the gate |
 
-The ratio is the time of the rival divided by the time of ZOE: above 1, ZOE is faster. Each storage runs with its default settings. RelStorage needs `ZOE_BENCH_PG_DSN` or `--dsn`, a PostgreSQL database that the run empties before each cell; without it, the run skips the two rivals and says so. On CPython 3.14t, `psycopg2-binary` has no wheel: its build needs `pg_config`, and `LD_LIBRARY_PATH` must hold the directory of `libpq.so.5` for the run. The run prints one report for each rival and exits with 1 when ZOE is not faster in each cell. It is a measure, not a gate of a phase.
+The ratio is the time of the rival divided by the time of ZOE: above 1, ZOE is faster. The storages run as a site runs them:
+
+- **ZOE and `FileStorage`** run with their default settings.
+- **RelStorage** gets a cache of 500 MB in each process that takes records up to 1 MB (`cache-local-mb`, `cache-local-object-max`), and `rival_settings` in the document holds these keys. By default its cache holds 10 MB and no record above 16 KB. Then its hot reads of 100 KB all go to PostgreSQL, and so do most of its hot reads of 1 KB with 16 threads after a write: the ratio says how small that cache is, and a site on RelStorage raises it.
+- **The reader.** In a Plone site `zoe.plone` gives the [reader of ZOE](../docs/adr/0057-the-reader-of-zoe.md), which decodes a record in Rust, to the database of a ZOE storage, and a database on a rival keeps the reader of ZODB. So the run gives the reader to the storage of ZOE only. `--reader zodb` runs ZOE with the reader of ZODB, as in an application without `zoe.plone`; `reader` in the document says which one ran.
+- **The allocator.** The workers of both storages run with `MALLOC_TRIM_THRESHOLD_`, `MALLOC_TOP_PAD_` and `MALLOC_MMAP_THRESHOLD_`, and `worker_environment` in the document holds them. By default, glibc gives the end of its heap back to the kernel when it is free, and the next round of reads takes 22 to 32 page faults for each object of 100 KB to get it again. If a run meets this depends on the layout of its heap: hot reads of 100 KB from `FileStorage` on 3.13 took 25 or 53 µs. The settings keep the memory, so each run measures the storages. They change nothing in the commits.
+
+RelStorage needs `ZOE_BENCH_PG_DSN` or `--dsn`, a PostgreSQL database that the run empties before each cell; without it, the run skips the two rivals and says so. On CPython 3.14t, `psycopg2-binary` has no wheel: its build needs `pg_config`, and `LD_LIBRARY_PATH` must hold the directory of `libpq.so.5` for the run. The run prints one report for each rival and exits with 1 when ZOE is not faster in each cell. It is a measure, not a gate of a phase.
 
 The time of a transaction is its wall time: from the start of the workers to the end of the last one. The gate takes the time of the slowest worker, whose clock starts when its thread runs, so it does not count the wait for the GIL before that. ZEO and ZOE both run with the GIL or both without it, so the clock leaves out the same wait for both. RelStorage does not: `psycopg2`, its driver, turns the GIL on in a free-threaded build. With 16 threads and hot reads of 1 KB, the clock of the gate gives 0.8 for a pair whose wall times give 7.5. `workers` in the document says for each process if it ran with the GIL.
 

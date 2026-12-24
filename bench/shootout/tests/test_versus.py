@@ -10,6 +10,7 @@ synthetic pairs. No test needs PostgreSQL.
 
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -18,9 +19,11 @@ import time
 
 import jsonschema
 import pytest
+from zoe.reader import Reader
 
 from shootout import KB, layout, native, nativeworker, versus
 from shootout.__main__ import main
+from shootout.storages import zconfig
 
 TESTS = pathlib.Path(__file__).parent
 GATE = TESTS / "data" / "publish" / "native.json"
@@ -55,7 +58,15 @@ def document(rival="filestorage", ratio=2.0, cells=None):
     ]
     head = json.loads(GATE.read_text())
     del head["cells"]
-    return head | {"versus": {"rival": rival, "storage": storages[1], "cells": entries}}
+    found = {
+        "rival": rival,
+        "rival_settings": {} if rival == "filestorage" else versus.CACHE,
+        "storage": storages[1],
+        "reader": "zoe",
+        "worker_environment": versus.ALLOCATOR,
+        "cells": entries,
+    }
+    return head | {"versus": found}
 
 
 class Stopped:
@@ -160,6 +171,93 @@ def test_a_batch_counts_the_wait_of_a_thread_before_it_runs(monkeypatch):
 
     assert times[False] == [0.002, 0.002]
     assert min(times[True]) >= 0.1
+
+
+@pytest.mark.parametrize("reader", versus.READERS)
+def test_only_zoe_runs_with_its_reader(monkeypatch, tmp_path, reader):
+    given = []
+
+    class Group(native._Group):
+        def __init__(self, config, cell, records, **options):
+            given.append((records.name, options))
+            super().__init__(config, cell, records, **options)
+
+    monkeypatch.setattr(native, "_Group", Group)
+    result = versus.run(
+        "filestorage",
+        cells=[native.Cell("threads", 1, KB)],
+        scenarios=("read_hot",),
+        workdir=tmp_path,
+        reader=reader,
+        out=io.StringIO(),
+    )
+
+    jsonschema.validate(result, SCHEMA)
+    assert result["versus"]["reader"] == reader
+    assert result["versus"]["rival_settings"] == {}
+    both = {"wall": True, "environ": versus.ALLOCATOR}
+    assert given == [
+        ("gil-filestorage", both),
+        ("gil-zoe", both | {"reader": reader == "zoe"}),
+    ]
+
+
+def test_the_workers_get_the_environment_of_their_group(monkeypatch, tmp_path):
+    seen = []
+
+    class Process:
+        def __init__(self, target, args, daemon):
+            self.args = args
+
+        def start(self):
+            seen.append(dict(os.environ))
+            self.args[0].send(("ok", None))
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+    context = native.multiprocessing.get_context("spawn")
+    monkeypatch.setattr(type(context), "Process", Process)
+    before = dict(os.environ)
+    cell = native.Cell("threads", 1, KB)
+    with native._Group("", cell, tmp_path, environ={"BENCH_KEY": "1"}):
+        assert dict(os.environ) == before
+
+    assert [environ["BENCH_KEY"] for environ in seen] == ["1"]
+
+
+@pytest.mark.parametrize("name", ("relstorage", "relstorage-hf"))
+def test_the_cache_of_relstorage_is_in_its_section(tmp_path, name):
+    storage = native.STORAGES[name]
+    with zconfig(storage, tmp_path, "dbname=bench", versus.CACHE) as text:
+        section = text[text.index("<relstorage>") : text.index("<postgresql>")]
+    with zconfig(storage, tmp_path, "dbname=bench") as text:
+        assert "cache-local" not in text
+
+    assert "cache-local-mb 500" in section
+    assert "cache-local-object-max 1MB" in section
+
+
+@pytest.mark.parametrize("reader", (True, False))
+def test_a_worker_reads_with_the_reader_that_it_gets(monkeypatch, reader):
+    seen = []
+
+    class Worker(Stopped):
+        def __init__(self, db, data, number):
+            conn = db.open()
+            seen.append(isinstance(conn._reader, Reader))
+            conn.close()
+
+    monkeypatch.setattr(nativeworker, "_Worker", Worker)
+    config = "<zodb>\n  <mappingstorage>\n  </mappingstorage>\n</zodb>\n"
+    pipe = Pipe([("open",), ("stop",)])
+    nativeworker.main(pipe, config, [0], 1, 1, KB, reader)
+
+    assert {status for status, _ in pipe.sent} == {"ok"}
+    assert seen == [reader]
 
 
 def test_a_rival_without_its_database_is_a_usage_error(monkeypatch, capsys):
