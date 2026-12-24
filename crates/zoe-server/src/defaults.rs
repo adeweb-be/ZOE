@@ -24,6 +24,10 @@ pub(crate) const IDLE_TIMEOUT: &str = "300";
 /// A store is served for writes.
 pub(crate) const READ_ONLY: bool = false;
 
+/// The records that a server writes: zstd at level 1. On a disk that many
+/// clients share, the bytes of a large record cost more than its zstd.
+pub(crate) const COMPRESSION: zoe_core::Compression = zoe_core::Compression::Zstd { level: 1 };
+
 /// A pack collects garbage.
 pub(crate) const PACK_GC: bool = true;
 

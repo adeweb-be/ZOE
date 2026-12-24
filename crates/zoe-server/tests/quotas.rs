@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::random::noise;
 use common::records::BLOB_RECORD as BLOB_PICKLE;
 use common::{
     Conn, Fault, STORAGE_ERROR, Server, Value, admin, assert_exit, begin, commit, fresh_dir, load,
@@ -45,6 +46,19 @@ fn pickle(len: usize) -> Vec<u8> {
     data.extend_from_slice(b"\x80\x03X");
     data.extend_from_slice(&(text_len as u32).to_le_bytes());
     data.extend(std::iter::repeat_n(b'x', text_len));
+    data.push(b'.');
+    assert_eq!(data.len(), len);
+    data
+}
+
+/// A pickle of exactly `len` bytes that zstd does not make smaller: the
+/// class pickle, then random bytes. The store holds all its bytes.
+fn dense_pickle(len: usize) -> Vec<u8> {
+    let bytes_len = len - CLASS.len() - 8;
+    let mut data = CLASS.to_vec();
+    data.extend_from_slice(b"\x80\x03B");
+    data.extend_from_slice(&(bytes_len as u32).to_le_bytes());
+    data.extend(noise(0x2545_f491_4f6c_dd1d, bytes_len));
     data.push(b'.');
     assert_eq!(data.len(), len);
     data
@@ -277,7 +291,7 @@ fn fill(conn: &mut Conn, oids: &[u64]) -> (Vec<u64>, Fault) {
     let mut tids = Vec::new();
     for &oid in oids {
         let txn = tids.len() as i64 + 1;
-        match commit(conn, txn, &[(oid, 0, pickle(4096))]) {
+        match commit(conn, txn, &[(oid, 0, dense_pickle(4096))]) {
             Ok(tid) => tids.push(tid),
             Err(fault) => {
                 conn.call("tpc_abort", vec![Value::from(txn)]).unwrap();
@@ -329,7 +343,10 @@ fn a_storage_at_its_quota_refuses_the_vote_and_the_other_storage_commits() {
     // The refused vote wrote nothing, and the connection stays open: it
     // reads, and its next vote fails the same way.
     assert!(load(&mut full, oids[tids.len()]).is_err());
-    assert_eq!(load(&mut full, oids[0]).unwrap(), (pickle(4096), tids[0]));
+    assert_eq!(
+        load(&mut full, oids[0]).unwrap(),
+        (dense_pickle(4096), tids[0])
+    );
     let fault = commit(&mut full, 100, &[(oids[63], 0, pickle(100))]).unwrap_err();
     assert_refused(&fault, "quota");
     full.call("tpc_abort", vec![Value::from(100)]).unwrap();
@@ -339,7 +356,7 @@ fn a_storage_at_its_quota_refuses_the_vote_and_the_other_storage_commits() {
     let mut other = server.client("1");
     let oids = new_oids(&mut other, 24);
     for (n, &oid) in oids.iter().enumerate() {
-        commit(&mut other, n as i64 + 1, &[(oid, 0, pickle(4096))]).unwrap();
+        commit(&mut other, n as i64 + 1, &[(oid, 0, dense_pickle(4096))]).unwrap();
     }
     assert!(sample(admin, "zoe_store_bytes", "1") > QUOTA);
     assert_eq!(sample(admin, "zoe_quota_bytes", "1"), 0.0);

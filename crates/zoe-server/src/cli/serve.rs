@@ -649,8 +649,8 @@ pub(super) struct ServeArgs {
 
     /// The compression of the records that the stores write: `none`, `zstd`,
     /// or `zstd:LEVEL`, such as `zstd:3`. A store reads every compression,
-    /// whatever this option. The default is the default of the store, none:
-    /// the records are raw.
+    /// whatever this option. The default is zstd:1. A record that zstd does
+    /// not make smaller stays raw.
     #[arg(
         long,
         env = "ZOE_COMPRESSION",

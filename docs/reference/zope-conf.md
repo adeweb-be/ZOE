@@ -204,7 +204,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `catalog-window-seconds` | `--catalog-window-seconds` | The age past which a change set leaves the mirror window, in whole seconds. The default is 600. |
 | `catalog-rebase-rows` | `--catalog-rebase-rows` | The rows of the overrides past which a mirror rebases, 1 or more. The default is 20000. |
 | `catalog-wait` | `--catalog-wait` | The longest wait of a catalog query for the mirror, in whole seconds. The default is 1. |
-| `compression` | `--compression` | `none`, `zstd` or `zstd:LEVEL`. The default is `none`. |
+| `compression` | `--compression` | `none`, `zstd` or `zstd:LEVEL`. The default is `zstd:1`. |
 | `lock-timeout` | `--lock-timeout` | The longest lock wait of a vote, in whole seconds. |
 | `max-frame-size` | `--max-frame-size` | The longest frame that a client can send, in bytes. |
 | `shutdown-timeout` | `--shutdown-timeout` | The longest wait of a stop for the calls and the connections, in whole seconds. The stores close after it. |

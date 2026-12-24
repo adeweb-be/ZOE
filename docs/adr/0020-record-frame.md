@@ -56,13 +56,20 @@ The tag is in the checksum input of `ZOE format 1` and of every later format. A 
 
 Codec 0 is the data as it is. Codec 1 is one zstd frame that states the data length. Every other value is reserved for a later codec, such as zstd with a dictionary trained on the store. A build refuses a frame with an unknown codec, any flag that it does not know, or a non-zero reserved byte, as a frame of a newer format: a `Format` error (`FrameError::Unsupported`). The checksum covers the stored bytes, so a read verifies them before it decompresses.
 
-### 6. Compression is a setting, and records are raw by default
+### 6. Compression is a setting, and the store writes raw records by default
 
 The setting `compression` takes `none`, `zstd` (level 3) or `zstd:LEVEL`. The default is `none` (`Compression::None` in `Options::default()`). It is `--compression` of `zoe serve`, `ZOE_COMPRESSION`, the key `compression` of the configuration file, `<zoe-server>`, `<zoe>` and `zoe://`, and the argument `compression` of `zoe.Storage`. One parser, `FromStr` for `Compression` in `zoe-core`, reads them all.
 
 With zstd, a record keeps its zstd payload only when it is smaller, else it gets codec 0. The other frames use codec 0. A store reads every codec, so the setting can change between opens.
 
 Amendment (ZOE-502): the rule of the records also holds for the frames of `text_deltas` (ADR 0060), `outbox` and `derivations` (ADR 0064). The other frames use codec 0. A row of `pack_window` or of `pack_kept` (ADR 0066) is one of these, and the frame of the record inside it keeps its codec.
+
+Amendment (ZOE-627): `zoe serve` writes with `zstd:1` by default. The default of the store, of `zoe.Storage` and of `<zoe>` stays `none`.
+
+- **Why the server.** Many clients share its disk, and the disk is the limit of a commit of large records. A record goes into the log and then into the tables: raw, the server writes 1.4 MB for each MB of objects of 100 KB, and 0.9 MB with `zstd:1`. PostgreSQL compresses large values, so with raw records 16 clients committed at 0.65 to 0.9 times the rate of RelStorage. With `zstd:1`, the server through the native client is faster than RelStorage without history in 44 of 45 cells, with no verdict in the last one, and faster than ZEO in all 30 cells of the native gate.
+- **What a read pays.** A cold read of 100 KB through the native client takes 20 to 50 % longer, and stays 1.4 to 3.8 times as fast as one of ZEO. The reason for raw records in "Context" was the stock client, which ties with ZEO there.
+- **Why not in-process.** `FileStorage` reads from the page cache with no server between. There, zstd makes a read of 100 KB 2 to 4 times slower than one of `FileStorage`.
+- **Why level 1.** Level 3 writes 8 % fewer bytes and commits no faster.
 
 ### 7. Decompression is bounded
 
