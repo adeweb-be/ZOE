@@ -1,10 +1,10 @@
 """The storages under test, as ZConfig sections for zodbshootout.
 
 Every storage runs with its default settings, but `relstorage-hf` keeps no
-history. `zconfig` starts a server on a new store when the storage needs
-one. `reset_database` and `empty_database` prepare the database of
-`relstorage` and `relstorage-hf`, which keep their data outside the work
-directory.
+history, and a caller can give more settings to RelStorage. `zconfig` starts
+a server on a new store when the storage needs one. `reset_database` and
+`empty_database` prepare the database of `relstorage` and `relstorage-hf`,
+which keep their data outside the work directory.
 """
 
 import contextlib
@@ -51,8 +51,16 @@ COUNTS_COLD_LOADS = frozenset({"zoe-native"})
 
 
 @contextlib.contextmanager
-def zconfig(storage: Storage, workdir: Path, dsn: str | None) -> Iterator[str]:
-    """Start what the storage needs in workdir and yield its ZConfig text."""
+def zconfig(
+    storage: Storage,
+    workdir: Path,
+    dsn: str | None,
+    settings: dict[str, str] | None = None,
+) -> Iterator[str]:
+    """Start what the storage needs in workdir and yield its ZConfig text.
+
+    settings are more keys of the section of RelStorage, with their values.
+    """
     if storage.name == "filestorage":
         yield _section(
             storage.name,
@@ -66,7 +74,7 @@ def zconfig(storage: Storage, workdir: Path, dsn: str | None) -> Iterator[str]:
                 storage.name, "<zeoclient>", f"server 127.0.0.1:{port}", "</zeoclient>"
             )
     elif storage.name in RELSTORAGE:
-        lines = _relstorage(dsn, RELSTORAGE[storage.name])
+        lines = _relstorage(dsn, RELSTORAGE[storage.name], settings)
         yield "%import relstorage\n" + _section(storage.name, *lines)
     elif storage.name == "zoe":
         yield "%import zoe\n" + _section(
@@ -190,10 +198,15 @@ def server_versions(storage: Storage, dsn: str | None) -> dict[str, str]:
     return {"PostgreSQL": f"{major}.{minor}"}
 
 
-def _relstorage(dsn: str | None, keep_history: bool = True) -> tuple[str, ...]:
+def _relstorage(
+    dsn: str | None,
+    keep_history: bool = True,
+    settings: dict[str, str] | None = None,
+) -> tuple[str, ...]:
     """Return the lines of the RelStorage section on PostgreSQL.
 
-    The section sets only the DSN, and keep-history when it is false.
+    The section sets only the DSN, keep-history when it is false, and
+    settings.
     """
     if not dsn:
         raise ValueError("relstorage needs a PostgreSQL DSN")
@@ -202,6 +215,7 @@ def _relstorage(dsn: str | None, keep_history: bool = True) -> tuple[str, ...]:
     return (
         "<relstorage>",
         *(() if keep_history else ("keep-history false",)),
+        *(f"{key} {value}" for key, value in (settings or {}).items()),
         "<postgresql>",
         f"dsn {dsn}",
         "</postgresql>",

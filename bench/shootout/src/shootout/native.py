@@ -206,6 +206,7 @@ def measure(
     dsn: str | None = None,
     wall: bool = False,
     reader: bool = False,
+    settings: dict[str, str] | None = None,
 ) -> tuple[dict, list[dict]]:
     """Run cells and scenarios on a pair of storages, the baseline first.
 
@@ -213,7 +214,8 @@ def measure(
     per cell. RelStorage needs dsn, a database that this function empties.
     With wall, a batch gives its wall time, and with reader, the second
     storage, a storage of ZOE, runs with the reader of ZOE, as
-    `shootout.nativeworker` says.
+    `shootout.nativeworker` says. settings are for the baseline, when it is
+    RelStorage.
     The function prints the row of each scenario when it ends.
     """
     workdir = Path(workdir or tempfile.gettempdir())
@@ -232,6 +234,7 @@ def measure(
             dsn,
             wall,
             reader,
+            settings,
         )
         for cell in cells
     ]
@@ -263,6 +266,7 @@ def _cell(
     dsn: str | None = None,
     wall: bool = False,
     reader: bool = False,
+    settings: dict[str, str] | None = None,
 ) -> dict:
     """Run the scenarios of one cell, and return its entry."""
     options = {name: {"wall": True} if wall else {} for name in storages}
@@ -276,7 +280,8 @@ def _cell(
             store.mkdir(parents=True)
             records[name].mkdir()
             reset_database(STORAGES[name], dsn)
-            config = stack.enter_context(zconfig(STORAGES[name], store, dsn))
+            more = settings if name == storages[0] else None
+            config = stack.enter_context(zconfig(STORAGES[name], store, dsn, more))
             group = _Group(config, cell, records[name], **options[name])
             groups[name] = stack.enter_context(group)
         admin = None

@@ -22,6 +22,7 @@ from zoe.reader import Reader
 
 from shootout import KB, layout, native, nativeworker, versus
 from shootout.__main__ import main
+from shootout.storages import zconfig
 
 TESTS = pathlib.Path(__file__).parent
 GATE = TESTS / "data" / "publish" / "native.json"
@@ -56,7 +57,13 @@ def document(rival="filestorage", ratio=2.0, cells=None):
     ]
     head = json.loads(GATE.read_text())
     del head["cells"]
-    found = {"rival": rival, "storage": storages[1], "reader": "zoe", "cells": entries}
+    found = {
+        "rival": rival,
+        "rival_settings": {} if rival == "filestorage" else versus.CACHE,
+        "storage": storages[1],
+        "reader": "zoe",
+        "cells": entries,
+    }
     return head | {"versus": found}
 
 
@@ -185,11 +192,24 @@ def test_only_zoe_runs_with_its_reader(monkeypatch, tmp_path, reader):
 
     jsonschema.validate(result, SCHEMA)
     assert result["versus"]["reader"] == reader
+    assert result["versus"]["rival_settings"] == {}
     of_zoe = {"reader": True} if reader == "zoe" else {}
     assert given == [
         ("gil-filestorage", {"wall": True}),
         ("gil-zoe", {"wall": True} | of_zoe),
     ]
+
+
+@pytest.mark.parametrize("name", ("relstorage", "relstorage-hf"))
+def test_the_cache_of_relstorage_is_in_its_section(tmp_path, name):
+    storage = native.STORAGES[name]
+    with zconfig(storage, tmp_path, "dbname=bench", versus.CACHE) as text:
+        section = text[text.index("<relstorage>") : text.index("<postgresql>")]
+    with zconfig(storage, tmp_path, "dbname=bench") as text:
+        assert "cache-local" not in text
+
+    assert "cache-local-mb 500" in section
+    assert "cache-local-object-max 1MB" in section
 
 
 @pytest.mark.parametrize("reader", (True, False))

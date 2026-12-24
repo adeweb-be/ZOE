@@ -19,11 +19,15 @@ driver of RelStorage, turns the GIL on, and ZOE runs without it. So the
 threads of RelStorage would wait for the GIL before their clocks start, and
 that wait would not count.
 
-Each storage runs with its default settings, as in a Plone site. There
+ZOE and FileStorage run with their default settings, as in a Plone site. There
 `zoe.plone` gives the reader of ZOE to the database when its storage is one of
 ZOE, and a database on a rival keeps the reader of ZODB. The reader decodes a
 record in Rust. `reader="zodb"` runs ZOE as an application without `zoe.plone`
 does.
+
+RelStorage alone gets settings, in `CACHE`. Its cache holds 10 MB and no
+record above 16 KB by default, so many of its hot reads would go to
+PostgreSQL. A site on it raises both limits.
 
 The two storages take turns, so work of one storage in the background can
 slow a batch of the other.
@@ -46,6 +50,9 @@ RIVALS = {
     "relstorage": "zoe-native",
     "relstorage-hf": "zoe-native",
 }
+# The cache of RelStorage in each process: it holds every record of a cell, so
+# each hot read is a hit.
+CACHE = {"cache-local-mb": "500", "cache-local-object-max": "1MB"}
 # The reader of the records in ZOE: its own, or the one of ZODB.
 READERS = ("zoe", "zodb")
 
@@ -75,8 +82,10 @@ def run(
     """
     storage = RIVALS[rival]
     software = native.SOFTWARE
+    settings = {}
     if native.STORAGES[rival].needs_dsn:
         software += environment.RELSTORAGE_SOFTWARE
+        settings = CACHE
     head, entries = native.measure(
         (rival, storage),
         cells or cells_of(rival),
@@ -88,8 +97,15 @@ def run(
         dsn,
         wall=True,
         reader=reader == "zoe",
+        settings=settings,
     )
-    versus = {"rival": rival, "storage": storage, "reader": reader, "cells": entries}
+    versus = {
+        "rival": rival,
+        "rival_settings": settings,
+        "storage": storage,
+        "reader": reader,
+        "cells": entries,
+    }
     return head | {"versus": versus}
 
 
