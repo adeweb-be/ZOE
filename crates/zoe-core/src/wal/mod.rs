@@ -138,14 +138,14 @@ impl Core {
         self.counters.commits.load(Ordering::Acquire) == 0
     }
 
-    /// Tell if a batch of large records, of the size `estimate` in the
-    /// backlog, waits for an empty backlog: the backlog holds an earlier
-    /// batch of large records, whose fold already runs, and little more than
-    /// one slice.
-    fn follows_large(&self, estimate: u64) -> bool {
-        let last = Tid(self.logged_large.load(Ordering::Acquire));
-        self.backlog_bytes() <= self.settings.slice_bytes.saturating_add(estimate)
-            && self.read_table().front().is_some_and(|front| front <= last)
+    /// Tell if the batch of `plan`, a batch of large records, waits for an
+    /// empty backlog. It does when it is one commit, when the commit before
+    /// it is a batch of large records in the log, whose fold already runs,
+    /// and when the backlog holds little more than one slice.
+    fn follows_large(&self, plan: &BatchPlan) -> bool {
+        plan.alone
+            && self.logged_large.load(Ordering::Acquire) == self.published().0
+            && self.backlog_bytes() <= self.settings.slice_bytes.saturating_add(plan.estimate)
     }
 
     /// Return the bytes of the backlog.
@@ -802,8 +802,10 @@ impl Logged {
         let large = plan.large_bytes > 0 && plan.large_bytes.saturating_mul(2) >= plan.pickle_bytes;
         if large && !awaits {
             // Without this wait, each batch of a series finds the one before
-            // it in the backlog, and the store writes each record twice.
-            if core.follows_large(plan.estimate) {
+            // it in the backlog, and the store writes each record twice. The
+            // wait holds the sequencer, so it is only for a commit that
+            // delays no other one.
+            if core.follows_large(plan) {
                 let waited = core.wait_for(core.published(), Core::empty)?;
                 core.waited(waited);
             }

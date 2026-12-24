@@ -510,7 +510,7 @@ A finish appends its commit batch to a segment of `wal/` as one entry, and syncs
 
 **The fold**, one thread for each writable store, writes the commits of the log into the tables in slices of 4 MiB, each with a sync. It runs when the backlog reaches 16 MiB, when its oldest commit is 5 s old, and on a request, such as a pack or the close. The backlog is bounded by 256 MiB (N6): a finish that would pass it waits, and does not fail. A fold that fails halts the store. `Options::write_log` holds these values, and no skin exposes them.
 
-**A direct batch** goes into the tables without an entry, and is durable with their sync: mostly large records on an empty backlog or after another batch of large records, more than half of the bound, the first write of a namespace in a fork, or deferred restores, which wait for the next durable commit.
+**A direct batch** goes into the tables without an entry, and is durable with their sync: mostly large records on an empty backlog or in one commit directly after another such batch, more than half of the bound, the first write of a namespace in a fork, or deferred restores, which wait for the next durable commit.
 
 **A crash loses no acknowledged commit**: the open replays each commit that the tables do not hold. Until the fold, `wal/` alone holds a commit, so a copy of `zoe.redb` without `wal/` loses it. After a clean close, which folds the whole log, the open reads 32 bytes of each segment (N7).
 

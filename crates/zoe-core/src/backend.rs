@@ -235,6 +235,8 @@ pub struct BatchPlan {
     /// True when each member of the batch with a tid is a deferred
     /// restore.
     pub(crate) deferred: bool,
+    /// True when the batch is one commit.
+    pub(crate) alone: bool,
 }
 
 /// The work that a backend runs before a durable commit that makes deferred

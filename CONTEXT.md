@@ -109,7 +109,7 @@ The index in memory of the records and the namespace writes of the backlog; ever
 _Avoid_: memtable, cache
 
 **Direct batch**:
-A commit batch that the leader writes into the tables, not into the log: a batch of deferred restores, the batch after a deferred commit that no sync covered, a batch of mostly large records on an empty backlog or after another such batch, a batch larger than half of the bound of the backlog, and each batch when the log is off.
+A commit batch that the leader writes into the tables, not into the log: a batch of deferred restores, the batch after a deferred commit that no sync covered, a batch of mostly large records on an empty backlog or in one commit directly after another such batch, a batch larger than half of the bound of the backlog, and each batch when the log is off.
 _Avoid_: bypass, large commit
 
 ## Commit and conflicts
