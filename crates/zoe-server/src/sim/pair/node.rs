@@ -243,6 +243,8 @@ impl Host for Server {
         let gate = gate(Arc::clone(&self.shared), self.node, ports, opened);
         let mut state = self.shared.lock();
         state.trace(format!("{} leads in the term {term}", name(self.node)));
+        let now = state.now;
+        state.pair.seen.led.entry(term).or_insert(now);
         let owner = Owner::Server(self.generation);
         state.spawn(&self.shared.ready, owner, Box::pin(swept));
         state.spawn(&self.shared.ready, owner, Box::pin(gate));

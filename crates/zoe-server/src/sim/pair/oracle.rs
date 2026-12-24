@@ -30,6 +30,7 @@
 //! when it stops with a word. No other acknowledged commit may be missing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Oid, Standby, Store, Tid, ZoeError};
@@ -37,6 +38,7 @@ use zoe_core::{Flavour, Oid, Standby, Store, Tid, ZoeError};
 use super::super::read_blob;
 use super::client::{self, BLOBS, CONSUMER, DURABLE, EPHEMERAL, LARGE, SEQUENCE, TOPIC};
 use super::name;
+use crate::serve::DEFAULT_REPLICATION_TIMEOUT;
 use crate::sim::common::OIDS;
 
 /// What a try of a transaction writes.
@@ -67,6 +69,14 @@ pub(super) struct Acked {
     by: Leads,
 }
 
+/// The first subscribe of the consumer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Subscribed {
+    position: u64,
+    term: u64,
+    at: Duration,
+}
+
 /// What the clients of a run saw.
 #[derive(Debug, Default)]
 pub(super) struct Seen {
@@ -77,7 +87,7 @@ pub(super) struct Seen {
     /// The server that led in each term.
     pub(super) terms: BTreeMap<u64, usize>,
     /// The servers whose commits a person gave up, each with the first term
-    /// of the other server after them.
+    /// of the other server after them. Both can have led in that term.
     given_up: Vec<Leads>,
     /// The labels in the directories that a person moved away.
     kept: BTreeSet<String>,
@@ -93,9 +103,11 @@ pub(super) struct Seen {
     serials: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// The values that the sequence gave.
     values: BTreeSet<u64>,
-    /// The position of the consumer at its first subscribe, and the last
-    /// one that the server confirmed.
-    pub(super) subscribed: Option<u64>,
+    /// The time when a server first led in each term.
+    pub(super) led: BTreeMap<u64, Duration>,
+    /// The first subscribe of the consumer, and the last position that the
+    /// server confirmed.
+    pub(super) subscribed: Option<Subscribed>,
     pub(super) position: u64,
     /// The payload of each message that the consumer got, by its tid.
     pub(super) messages: BTreeMap<u64, Vec<u8>>,
@@ -183,9 +195,11 @@ impl Seen {
     }
 
     /// Tell if what the server of `by` gives in its term is not older than
-    /// the last commits that a person gave up.
+    /// the last commits that a person gave up. The server whose commits went
+    /// can have led in the same term.
     pub(super) fn counts(&self, by: Leads) -> bool {
-        self.given_up.last().is_none_or(|(_, term)| by.1 >= *term)
+        let last = self.given_up.last();
+        last.is_none_or(|(of, term)| by.1 > *term || (by.1 == *term && by.0 != *of))
     }
 
     /// Note the directory of a server that a person moved away. It holds
@@ -199,7 +213,33 @@ impl Seen {
     fn is_given_up(&self, acked: &Acked) -> bool {
         let (node, term) = acked.by;
         let mut given_up = self.given_up.iter();
-        given_up.any(|(of, before)| *of == node && term < *before)
+        given_up.any(|(of, before)| *of == node && term <= *before)
+    }
+
+    /// Note the position `position` that the leader of `term` gave to a
+    /// subscribe of the consumer at `now`. Return the position before it.
+    ///
+    /// The first subscribe needs no confirmation of the standby (ADR 0075,
+    /// section 3). So the leader of another term does not know the consumer
+    /// when it led before that subscribe, or less than
+    /// `DEFAULT_REPLICATION_TIMEOUT` after it. The consumer then starts again
+    /// there. A standby that is away for longer does not lead, and a consumer
+    /// that got a message is known.
+    pub(super) fn subscribes(&mut self, position: u64, term: u64, now: Duration) -> u64 {
+        let this = Subscribed {
+            position,
+            term,
+            at: now,
+        };
+        let first = *self.subscribed.get_or_insert(this);
+        let missed = term != first.term
+            && position > first.position
+            && self.led.get(&term).copied().unwrap_or(now) < first.at + DEFAULT_REPLICATION_TIMEOUT
+            && self.messages.range(first.position + 1..).next().is_none();
+        if missed {
+            self.subscribed = Some(this);
+        }
+        std::mem::replace(&mut self.position, position)
     }
 
     /// Note the value `value` that the sequence of the server of `by` gave.
@@ -234,7 +274,7 @@ impl Seen {
                 faults.push(format!("the store holds {label} at {tid:x}, which failed"));
             }
         }
-        if let Some(from) = self.subscribed {
+        if let Some(Subscribed { position: from, .. }) = self.subscribed {
             for (tid, label) in history {
                 let sent = self.written.get(label).and_then(|w| w.message.as_ref());
                 let passed = *tid > from && *tid <= self.position;
@@ -592,7 +632,8 @@ mod tests {
     #[test]
     fn a_lost_commit_and_a_lost_message_are_faults() {
         let (mut seen, mut history) = seen();
-        (seen.subscribed, seen.position) = (Some(10), 20);
+        seen.subscribes(10, 1, Duration::ZERO);
+        seen.position = 20;
         assert_eq!(seen.check(&history).len(), 1);
         seen.messages.insert(20, b"b".to_vec());
         assert_eq!(seen.check(&history), Vec::<String>::new());
@@ -603,6 +644,46 @@ mod tests {
         seen.value(7, (0, 1));
         seen.value(7, (0, 1));
         assert_eq!(seen.faults.len(), 1);
+    }
+
+    #[test]
+    fn a_word_gives_up_the_commits_of_a_server_in_the_term_of_both() {
+        let (mut seen, mut history) = seen();
+        let by = seen.acked["b"].by;
+        seen.give_up(by.0, by.1);
+        history.pop();
+        let lost = "a person gave it up, and no directory keeps it";
+        assert!(seen.check(&history)[0].contains(lost));
+        assert!(!seen.counts(by));
+        assert!(seen.counts((1 - by.0, by.1)));
+        // The commits of the other server in that term count.
+        seen.given_up = vec![(1 - by.0, by.1)];
+        assert!(!seen.check(&history)[0].contains(lost));
+    }
+
+    #[test]
+    fn a_consumer_starts_again_only_on_a_leader_that_missed_its_subscribe() {
+        let second = Duration::from_secs(1);
+        // The second term starts at `led`. The consumer subscribed at 10 in
+        // the first one after 20 seconds, got `message`, and is at 30 in the
+        // term `term`.
+        let from = |led: u32, message: Option<u64>, term: u64| {
+            let mut seen = Seen::default();
+            seen.led.extend([(1, second), (2, led * second)]);
+            assert_eq!(seen.subscribes(10, 1, 20 * second), 0);
+            seen.messages.extend(message.map(|tid| (tid, Vec::new())));
+            assert_eq!(seen.subscribes(30, term, 40 * second), 10);
+            seen.subscribed.unwrap().position
+        };
+        // The first leader was replaced before, or soon after.
+        assert_eq!(from(10, None, 2), 30);
+        assert_eq!(from(24, None, 2), 30);
+        // Its standby had the time to get the consumer.
+        assert_eq!(from(25, None, 2), 10);
+        // The consumer got a message.
+        assert_eq!(from(10, Some(20), 2), 10);
+        // The same leader knows it.
+        assert_eq!(from(10, None, 1), 10);
     }
 
     #[test]

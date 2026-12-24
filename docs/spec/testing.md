@@ -50,7 +50,7 @@ Each benchmark runs on demand, on the reference machine. `bench/README.md` gives
 | B1 | `zodbshootout` against `FileStorage`, ZEO 6 and RelStorage; the native gate (ADR 0039) | `just bench run`; `just bench native` |
 | B2 | `zoe-bench`: contention, and the loads per second at a p99 ceiling | `just bench load`, `just bench saturate` |
 | B3 | `criterion` microbenchmarks of the core: load, vote, finish, group commit, locks, merges, frame decode | not built, no phase |
-| B4 | what a standby costs: one write load on a server alone, on a leader whose standby is away and on a leader with its standby; the time until a standby is in sync again. A run on each kind of disk sizes the Kubernetes storage classes | `just bench pair`, `just bench catch-up`; no recorded run |
+| B4 | what a standby costs: one write load on a server alone, on a leader whose standby is away and on a leader with its standby; the time until a standby is in sync again. A run on each kind of disk sizes the Kubernetes storage classes | `just bench pair`, `just bench catch-up`; [recorded](../findings/a-pair-of-servers.md) on one disk |
 | B5 | what a Plone user gets: pages, saves, conflicts | `just bench plone` |
 | B6 | the conflicts of a replayed transaction log | `just bench replay` |
 | B7 | the native client against `ZEO.ClientStorage`, without ZODB | `just bench client` |
@@ -119,6 +119,6 @@ The thresholds of the first release. They are gates.
 | F28 client | each row against `zoe serve`: calls/s and client CPU per object of the native client versus `ZEO.ClientStorage` | higher rate and lower CPU in every row | B7 |
 | F7 conflicts | ConflictErrors on a hot `Length` with early locks on, 64 writers | 0 | `acceptance/test_hot_objects.py` |
 | gate of phase 4 | ConflictErrors reaching Zope in B5 versus ZEO: per 1,000 operations of `edit` and `create-spread` at 4 and 16 users, `zoe-native-qi` against `zeo`, in each scenario | ≤ 10% | B5 |
-| gate of phase 5 | each scenario of `just deploy kind`: the acknowledged commits that the leader misses, and the longest time that a client waits for a reply | 0; ≤ 10 s | `just deploy kind`; no recorded run |
+| gate of phase 5 | each scenario of `just deploy kind`: the acknowledged commits that the leader misses, and the longest time that a client waits for a reply | 0; ≤ 10 s | `just deploy kind`; [met](../findings/a-pair-of-servers.md) |
 | success criterion | ConflictErrors reaching Zope in B6 versus ZEO: per 1,000 transactions over the runs that count, at 1×, 4× and 16×; a measure, not a gate | ≤ 10% | B6, `just bench replay report` |
 | regression gate | p99 or ops/s change on B1 quick scenarios, per PR | within 5% | not built, no phase |

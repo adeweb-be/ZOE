@@ -75,7 +75,7 @@ So these rules hold:
 - **No client sees a commit that a failover can lose.** The gate is the hub, so no thread waits and no lock is held during the wait.
 - **An acknowledged commit is on two disks.** A confirmation never replaces a sync (N1).
 - A sequence gives no value of a new block before the block is confirmed.
-- Vectors, derivations and the positions of the consumers need no confirmation. A crash can lose them today, and their writers make them again.
+- Vectors, derivations and the positions of the consumers need no confirmation. A crash can lose them today, and their writers make them again. A first subscribe of a consumer has no writer that makes it again at the same tid: when a failover comes before the standby holds it, the consumer starts again at the last tid of the new leader, and misses the messages between. This is a known limit.
 
 A commit takes one more round trip and the sync of the standby. The batches overlap, so the throughput does not drop by the same factor. B4 measures both.
 

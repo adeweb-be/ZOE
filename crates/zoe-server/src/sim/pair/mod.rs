@@ -531,7 +531,9 @@ impl World {
 ///
 /// Without an election, two servers serve clients at no moment. A server that
 /// a person promoted without its leader can lack the commits that this leader
-/// acknowledged alone. So the clients forget what they saw then.
+/// acknowledged alone. So the clients forget what they saw then. Such a server
+/// can lead in the term of that leader, when it never heard of this term
+/// (ADR 0075, section 5).
 ///
 /// With an election, the old leader can serve clients for some more seconds
 /// (`World::is_old`), and it can open its port again just before it finds the
@@ -547,12 +549,14 @@ fn opens(state: &mut State, node: usize, ports: Ports) {
     let term = lead.term;
     lead.ports = Some(ports);
     let elects = pair.lease.is_some();
+    let leader = pair.leader;
     if term >= last || !elects {
         pair.leader = node;
     }
     let server = &mut pair.nodes[node];
     server.followed = server.followed.max(term);
-    let word = term > last && std::mem::take(&mut server.words) > 0;
+    let same_term = term == last && leader != node;
+    let word = (term > last || same_term) && std::mem::take(&mut server.words) > 0;
     let mut faults = Vec::new();
     if elects {
         if term > last && last > 0 {
@@ -574,6 +578,10 @@ fn opens(state: &mut State, node: usize, ports: Ports) {
             now.as_millis(),
             name(node)
         ));
+    }
+    if word && same_term {
+        pair.count("a term of two servers by the word of a person");
+        pair.seen.terms.insert(term, node);
     }
     pair.seen.leads((node, term));
     if word {

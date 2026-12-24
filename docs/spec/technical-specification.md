@@ -1326,7 +1326,7 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 
 ### Tier 2 mechanics
 
-[ADR 0075](../adr/0075-replication.md) gives the design, and "The roles of a pair" the rules. On Kubernetes, a Lease is the referee of the pair. Reads from the standby are not built.
+[ADR 0075](../adr/0075-replication.md) gives the design, and "The roles of a pair" the rules. On Kubernetes, a Lease is the referee of the pair. The standby serves reads on a port of its own ("The read port"). The [finding](../findings/a-pair-of-servers.md) gives the times of a failover and the cost of a confirmed commit.
 
 A pair of servers, a leader and a standby, each with its own store. The leader streams every write to the standby. A commit is acknowledged, and visible to the clients, only when it is durable in both stores. So a failover loses no commit that a client saw.
 

@@ -482,9 +482,8 @@ impl Consumer {
         let same = self.at.replace(by) == Some(by);
         let acknowledged = {
             let mut state = self.actor.shared.lock();
-            let seen = &mut state.pair.seen;
-            seen.subscribed.get_or_insert(position.0);
-            std::mem::replace(&mut seen.position, position.0)
+            let now = state.now;
+            state.pair.seen.subscribes(position.0, by.1, now)
         };
         if same && position.0 < acknowledged {
             self.actor.fault(format!(
