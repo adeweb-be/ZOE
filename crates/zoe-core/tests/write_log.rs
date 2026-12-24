@@ -613,6 +613,120 @@ fn a_batch_of_large_records_goes_into_the_tables_when_the_backlog_is_empty() {
 }
 
 #[test]
+fn a_series_of_large_batches_leaves_the_log_after_its_first_batch() {
+    const LARGE: usize = 100 << 10;
+    let metered = MeteredVfs::default();
+    let store = Store::open_full(metered.clone(), SystemClock, options(held())).unwrap();
+    let seen = Arc::new(Seen::default());
+    store.set_observer(seen.clone());
+    let oids: Vec<Oid> = (0..10).map(|_| new_oid(&store)).collect();
+    let small = commit_new(&store, 1, 10);
+
+    // The small commit sends the first large batch to the log.
+    metered.meter.reset();
+    let mut tid = Tid::ZERO;
+    for round in 0..20u8 {
+        let writes: Vec<_> = oids
+            .iter()
+            .map(|&oid| (oid, tid, vec![round; LARGE]))
+            .collect();
+        tid = commit_all(&store, &writes);
+        let logged = metered.meter.log_bytes();
+        assert!(logged >= 10 * LARGE as u64);
+        assert!(
+            logged < 11 * LARGE as u64,
+            "the batch {round} went to the log too: {logged} bytes"
+        );
+    }
+    assert!(seen.waits.load(Ordering::SeqCst) <= 1);
+    assert_eq!(store.backlog_bytes(), 0);
+    for &oid in &oids {
+        assert_eq!(store.load(oid).unwrap(), (vec![19; LARGE], tid));
+    }
+    assert_eq!(store.load(small[0].0).unwrap().1, small[0].1);
+}
+
+/// An observer that stops the fold after its first slice, until `go` or for
+/// 10 seconds.
+#[derive(Default)]
+struct Stopped {
+    slices: AtomicUsize,
+    go: AtomicBool,
+}
+
+impl Observer for Stopped {
+    fn slice_folded(&self, _: usize, _: u64, _: Duration) {
+        self.slices.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..10_000 {
+            if self.go.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn a_large_batch_after_a_small_one_does_not_wait_for_the_fold() {
+    const LARGE: usize = 100 << 10;
+    let metered = MeteredVfs::default();
+    let store = Store::open_full(metered.clone(), SystemClock, options(held())).unwrap();
+    let stopped = Arc::new(Stopped::default());
+    store.set_observer(stopped.clone());
+    let oid = new_oid(&store);
+    commit_new(&store, 1, 10);
+    thread::scope(|scope| {
+        scope.spawn(|| store.fold().unwrap());
+        while stopped.slices.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The fold stands still. The backlog gets a small batch, a large
+        // one and a small one.
+        commit_new(&store, 1, 10);
+        let t1 = commit_all(&store, &[(oid, Tid::ZERO, vec![1; LARGE])]);
+        commit_new(&store, 1, 10);
+
+        let before = metered.meter.log_bytes();
+        let t2 = commit_all(&store, &[(oid, t1, vec![2; LARGE])]);
+        assert!(!stopped.go.swap(true, Ordering::SeqCst));
+        assert_eq!(stopped.slices.load(Ordering::SeqCst), 1, "it waited");
+        assert!(metered.meter.log_bytes() >= before + LARGE as u64);
+        assert_eq!(store.load(oid).unwrap(), (vec![2; LARGE], t2));
+    });
+}
+
+#[test]
+fn a_large_batch_does_not_wait_for_a_long_backlog() {
+    const LARGE: usize = 100 << 10;
+    let metered = MeteredVfs::default();
+    let write_log = WriteLog {
+        slice_bytes: 64 << 10,
+        ..held()
+    };
+    let store = Store::open_full(metered.clone(), SystemClock, options(write_log)).unwrap();
+    let stopped = Arc::new(Stopped::default());
+    store.set_observer(stopped.clone());
+    let oid = new_oid(&store);
+    // The backlog is longer than one slice and the large batch.
+    for _ in 0..8 {
+        commit_new(&store, 60, 1 << 10);
+    }
+
+    let t1 = commit_all(&store, &[(oid, Tid::ZERO, vec![1; LARGE])]);
+    while stopped.slices.load(Ordering::SeqCst) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The fold stands still, so a batch that waited for it would not end.
+    let before = metered.meter.log_bytes();
+    let t2 = commit_all(&store, &[(oid, t1, vec![2; LARGE])]);
+    assert!(metered.meter.log_bytes() >= before + LARGE as u64);
+
+    stopped.go.store(true, Ordering::SeqCst);
+    store.fold().unwrap();
+    assert_eq!(store.load(oid).unwrap(), (vec![2; LARGE], t2));
+}
+
+#[test]
 fn a_batch_larger_than_half_of_the_backlog_waits_for_an_empty_backlog_and_skips_the_log() {
     let metered = MeteredVfs::default();
     let write_log = WriteLog {

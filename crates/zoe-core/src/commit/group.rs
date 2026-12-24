@@ -491,7 +491,9 @@ fn plan<'m>(
     // The header of the entry and the zeros of its alignment.
     let mut estimate: u64 = 56 + 7;
     let (mut pickle_bytes, mut large_bytes) = (0u64, 0u64);
+    let mut count = 0;
     for member in members {
+        count += 1;
         // The transaction row: its status, its count and three lengths.
         let fields = member.user.len() + member.description.len() + member.extension.len();
         estimate += OP_FIXED + 1 + 8 + 12 + fields as u64;
@@ -544,6 +546,7 @@ fn plan<'m>(
         large_bytes,
         estimate,
         deferred,
+        alone: count == 1,
     }
 }
 

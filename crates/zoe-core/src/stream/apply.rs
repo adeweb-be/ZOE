@@ -669,6 +669,7 @@ impl Store {
             large_bytes: 0,
             estimate: 0,
             deferred: false,
+            alone: commits.len() == 1,
         };
         for commit in commits {
             let Streamed::Commit(commit) = commit else {
