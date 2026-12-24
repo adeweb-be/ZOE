@@ -204,18 +204,15 @@ def measure(
     machine: str | None,
     out: TextIO,
     dsn: str | None = None,
-    wall: bool = False,
-    reader: bool = False,
+    options: dict[str, dict] | None = None,
     settings: dict[str, str] | None = None,
 ) -> tuple[dict, list[dict]]:
     """Run cells and scenarios on a pair of storages, the baseline first.
 
     Return the head of the result document with the rule, and one entry
     per cell. RelStorage needs dsn, a database that this function empties.
-    With wall, a batch gives its wall time, and with reader, the second
-    storage, a storage of ZOE, runs with the reader of ZOE, as
-    `shootout.nativeworker` says. settings are for the baseline, when it is
-    RelStorage.
+    options holds the options of the `_Group` of each storage, by its name.
+    settings are for the baseline, when it is RelStorage.
     The function prints the row of each scenario when it ends.
     """
     workdir = Path(workdir or tempfile.gettempdir())
@@ -232,8 +229,7 @@ def measure(
             out,
             storages,
             dsn,
-            wall,
-            reader,
+            options,
             settings,
         )
         for cell in cells
@@ -264,14 +260,11 @@ def _cell(
     out: TextIO,
     storages: tuple[str, str] = PAIR,
     dsn: str | None = None,
-    wall: bool = False,
-    reader: bool = False,
+    options: dict[str, dict] | None = None,
     settings: dict[str, str] | None = None,
 ) -> dict:
     """Run the scenarios of one cell, and return its entry."""
-    options = {name: {"wall": True} if wall else {} for name in storages}
-    if reader:
-        options[storages[1]]["reader"] = True
+    options = options or {}
     records = {name: directory / f"gil-{name}" for name in storages}
     with contextlib.ExitStack() as stack:
         groups = {}
@@ -282,7 +275,7 @@ def _cell(
             reset_database(STORAGES[name], dsn)
             more = settings if name == storages[0] else None
             config = stack.enter_context(zconfig(STORAGES[name], store, dsn, more))
-            group = _Group(config, cell, records[name], **options[name])
+            group = _Group(config, cell, records[name], **options.get(name, {}))
             groups[name] = stack.enter_context(group)
         admin = None
         if storages[1] in COUNTS_COLD_LOADS:
@@ -351,7 +344,12 @@ def _pairs(
 
 
 class _Group:
-    """The worker processes of one storage in one cell."""
+    """The worker processes of one storage in one cell.
+
+    With wall, a batch gives its wall time, and with reader, the DB of a
+    process gets the reader of ZOE, as `shootout.nativeworker` says. environ
+    holds more variables of the environment of the processes.
+    """
 
     def __init__(
         self,
@@ -360,12 +358,14 @@ class _Group:
         records: Path,
         wall: bool = False,
         reader: bool = False,
+        environ: dict[str, str] | None = None,
     ):
         self.config = config
         self.cell = cell
         self.records = records
         self.wall = wall
         self.reader = reader
+        self.environ = environ or {}
         self.processes = []
 
     def __enter__(self):
@@ -375,9 +375,9 @@ class _Group:
         )
         context = multiprocessing.get_context("spawn")
         # A spawned process starts with the environment of this one. The
-        # environment of the GIL record reaches the workers only.
+        # environment of the GIL record and environ reach the workers only.
         saved = dict(os.environ)
-        os.environ.update(gil.environ(self.records))
+        os.environ.update(gil.environ(self.records) | self.environ)
         try:
             for number, workers in enumerate(shares):
                 mine, theirs = context.Pipe()

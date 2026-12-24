@@ -100,12 +100,13 @@
       "description": "The two storages and their cells.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["rival", "rival_settings", "storage", "reader", "cells"],
+      "required": ["rival", "rival_settings", "storage", "reader", "worker_environment", "cells"],
       "properties": {
         "rival": { "description": "The storage that ZOE is compared with. relstorage keeps history, relstorage-hf does not.", "enum": ["filestorage", "relstorage", "relstorage-hf"] },
         "rival_settings": { "description": "The keys of the section of the rival that are not on their default, with their values: the cache of RelStorage, which holds each record of a cell. Empty for filestorage. ZOE runs with its default settings.", "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
         "storage": { "description": "The form of ZOE that takes the place of the rival: zoe in the process of the application, or zoe-native, the native client of zoe serve.", "enum": ["zoe", "zoe-native"] },
         "reader": { "description": "The reader that decodes the records in the storage of ZOE (ADR 0057): zoe, which zoe.plone gives to a Plone site, or zodb, the reader of ZODB, as in an application without zoe.plone. The rival always runs with the reader of ZODB.", "enum": ["zoe", "zodb"] },
+        "worker_environment": { "description": "The variables that the run adds to the environment of the worker processes of both storages: the settings of glibc that keep the free memory of its heap.", "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
         "cells": {
           "description": "One entry per cell that the run measured.",
           "type": "array",

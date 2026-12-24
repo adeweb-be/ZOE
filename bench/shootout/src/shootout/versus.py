@@ -29,6 +29,12 @@ RelStorage alone gets settings, in `CACHE`. Its cache holds 10 MB and no
 record above 16 KB by default, so many of its hot reads would go to
 PostgreSQL. A site on it raises both limits.
 
+The workers of both storages run with the settings of glibc in `ALLOCATOR`.
+By default, glibc gives the end of its heap back to the kernel when it is
+free, and the next allocation takes page faults to get it again. If a cell of
+100 KB meets this depends on the layout of its heap, and the time of a hot read
+is then two to three times as long.
+
 The two storages take turns, so work of one storage in the background can
 slow a batch of the other.
 
@@ -40,7 +46,7 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
-from shootout import environment, native, publish
+from shootout import KB, environment, native, publish
 
 SCHEMA_VERSION = native.SCHEMA_VERSION
 SCHEMA = publish.SCHEMAS / publish.SCHEMA_OF["versus"]
@@ -53,6 +59,12 @@ RIVALS = {
 # The cache of RelStorage in each process: it holds every record of a cell, so
 # each hot read is a hit.
 CACHE = {"cache-local-mb": "500", "cache-local-object-max": "1MB"}
+# The environment of the workers: the heap of glibc keeps its free memory.
+ALLOCATOR = {
+    "MALLOC_TRIM_THRESHOLD_": str(256 * 1024 * KB),
+    "MALLOC_TOP_PAD_": str(64 * 1024 * KB),
+    "MALLOC_MMAP_THRESHOLD_": str(32 * 1024 * KB),
+}
 # The reader of the records in ZOE: its own, or the one of ZODB.
 READERS = ("zoe", "zodb")
 
@@ -95,15 +107,18 @@ def run(
         machine,
         out,
         dsn,
-        wall=True,
-        reader=reader == "zoe",
-        settings=settings,
+        {
+            rival: {"wall": True, "environ": ALLOCATOR},
+            storage: {"wall": True, "environ": ALLOCATOR, "reader": reader == "zoe"},
+        },
+        settings,
     )
     versus = {
         "rival": rival,
         "rival_settings": settings,
         "storage": storage,
         "reader": reader,
+        "worker_environment": ALLOCATOR,
         "cells": entries,
     }
     return head | {"versus": versus}

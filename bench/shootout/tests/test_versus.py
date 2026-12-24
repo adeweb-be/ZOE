@@ -10,6 +10,7 @@ synthetic pairs. No test needs PostgreSQL.
 
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -62,6 +63,7 @@ def document(rival="filestorage", ratio=2.0, cells=None):
         "rival_settings": {} if rival == "filestorage" else versus.CACHE,
         "storage": storages[1],
         "reader": "zoe",
+        "worker_environment": versus.ALLOCATOR,
         "cells": entries,
     }
     return head | {"versus": found}
@@ -193,11 +195,38 @@ def test_only_zoe_runs_with_its_reader(monkeypatch, tmp_path, reader):
     jsonschema.validate(result, SCHEMA)
     assert result["versus"]["reader"] == reader
     assert result["versus"]["rival_settings"] == {}
-    of_zoe = {"reader": True} if reader == "zoe" else {}
+    both = {"wall": True, "environ": versus.ALLOCATOR}
     assert given == [
-        ("gil-filestorage", {"wall": True}),
-        ("gil-zoe", {"wall": True} | of_zoe),
+        ("gil-filestorage", both),
+        ("gil-zoe", both | {"reader": reader == "zoe"}),
     ]
+
+
+def test_the_workers_get_the_environment_of_their_group(monkeypatch, tmp_path):
+    seen = []
+
+    class Process:
+        def __init__(self, target, args, daemon):
+            self.args = args
+
+        def start(self):
+            seen.append(dict(os.environ))
+            self.args[0].send(("ok", None))
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+    context = native.multiprocessing.get_context("spawn")
+    monkeypatch.setattr(type(context), "Process", Process)
+    before = dict(os.environ)
+    cell = native.Cell("threads", 1, KB)
+    with native._Group("", cell, tmp_path, environ={"BENCH_KEY": "1"}):
+        assert dict(os.environ) == before
+
+    assert [environ["BENCH_KEY"] for environ in seen] == ["1"]
 
 
 @pytest.mark.parametrize("name", ("relstorage", "relstorage-hf"))
