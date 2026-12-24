@@ -9,7 +9,7 @@ from pathlib import Path
 import jsonschema
 from benchcommon import files
 
-from shootout import client, failover, native, publish, run
+from shootout import client, failover, native, publish, run, versus
 from shootout.layout import result_path, write_index
 from shootout.storages import STORAGES
 
@@ -17,7 +17,11 @@ from shootout.storages import STORAGES
 SCHEMA = publish.SCHEMAS / publish.SCHEMA_OF["shootout"]
 # The families that write one result file, with the name of each in a
 # message.
-FAMILIES = {"client": "the client benchmark", "native": "the native gate"}
+FAMILIES = {
+    "client": "the client benchmark",
+    "native": "the native gate",
+    "versus": "the comparison",
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,6 +180,48 @@ def main(argv: list[str] | None = None) -> int:
     )
     native_report.add_argument("result", type=Path)
 
+    versus_cmd = commands.add_parser(
+        "versus",
+        help="ZOE against FileStorage and RelStorage, with the method of the "
+        "native gate",
+    )
+    versus_cmds = versus_cmd.add_subparsers(dest="action", required=True)
+    versus_run = versus_cmds.add_parser(
+        "run",
+        parents=[family],
+        help="run ZOE against each rival, write one result for each and print "
+        "its report",
+    )
+    versus_run.add_argument(
+        "--rival",
+        nargs="+",
+        choices=versus.RIVALS,
+        help="the rivals (default: all; relstorage and relstorage-hf only with a DSN)",
+    )
+    versus_run.add_argument(
+        "--dsn",
+        default=os.environ.get("ZOE_BENCH_PG_DSN"),
+        help="the PostgreSQL DSN for relstorage and relstorage-hf, a database "
+        "that the run empties (default: $ZOE_BENCH_PG_DSN)",
+    )
+    versus_run.add_argument(
+        "--cell",
+        nargs="+",
+        type=_native_cell,
+        help="run only these cells, as MODE:CONCURRENCY:SIZE (default: each cell "
+        "of the native gate that the rival can run)",
+    )
+    versus_run.add_argument(
+        "--scenario",
+        nargs="+",
+        choices=native.SCENARIOS,
+        help="run only these scenarios (default: all 5)",
+    )
+    versus_report = versus_cmds.add_parser(
+        "report", help="print the rows of a result and their counts"
+    )
+    versus_report.add_argument("result", type=Path)
+
     failover_cmd = commands.add_parser(
         "failover",
         parents=[family],
@@ -206,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "failover":
         return _failover(args)
+    if args.command == "versus" and args.action == "run":
+        return _versus(args, parser)
     if args.command in FAMILIES:
         return _family(args, parser)
     if args.command == "index":
@@ -256,9 +304,9 @@ def _write(result: dict, root: Path, schema: dict) -> None:
 
 def _family(args, parser) -> int:
     """Run the client benchmark or the native gate, or report on a result
-    of it."""
+    of one of FAMILIES."""
     family = args.command
-    module = client if family == "client" else native
+    module = {"client": client, "native": native, "versus": versus}[family]
     schema = json.loads((publish.SCHEMAS / publish.SCHEMA_OF[family]).read_text())
     if args.action == "report":
         result = json.loads(args.result.read_text())
@@ -303,6 +351,41 @@ def _family(args, parser) -> int:
     return 0
 
 
+def _versus(args, parser) -> int:
+    """Run ZOE against each rival, write one result for each, and print its
+    report. Return 0 when ZOE is faster in each cell."""
+    rivals = args.rival or [
+        name for name in versus.RIVALS if args.dsn or not STORAGES[name].needs_dsn
+    ]
+    needs_dsn = [name for name in rivals if STORAGES[name].needs_dsn]
+    if needs_dsn and not args.dsn:
+        parser.error(f"{' and '.join(needs_dsn)}: give --dsn or ZOE_BENCH_PG_DSN")
+    if args.output and len(rivals) > 1:
+        parser.error("--output takes the result of one --rival")
+    for name in rivals:
+        if refused := [c for c in args.cell or () if c not in versus.cells_of(name)]:
+            parser.error(f"{name} cannot run the cell {refused[0]}")
+    if not args.rival and not args.dsn:
+        print("relstorage and relstorage-hf skipped: no DSN", file=sys.stderr)
+    schema = json.loads(versus.SCHEMA.read_text())
+    code = 0
+    for name in rivals:
+        result = versus.run(
+            name,
+            cells=args.cell,
+            scenarios=args.scenario or native.SCENARIOS,
+            workdir=args.workdir,
+            machine=args.machine,
+            dsn=args.dsn,
+        )
+        jsonschema.validate(result, schema)
+        output = args.output or _stamped("versus", result, f"-{name}")
+        files.write_json(output, result)
+        print(output, flush=True)
+        code |= versus.report(result, sys.stdout)
+    return code
+
+
 def _failover(args) -> int:
     """Run the benchmark of a failover, write its result and print its
     rows."""
@@ -324,10 +407,10 @@ def _failover(args) -> int:
     return code
 
 
-def _stamped(family: str, result: dict) -> Path:
+def _stamped(family: str, result: dict, suffix: str = "") -> Path:
     """Return the default file of a result of `family`."""
     stamp = result["run"]["started"].replace("-", "").replace(":", "")
-    return Path("target/bench") / family / f"{stamp}.json"
+    return Path("target/bench") / family / f"{stamp}{suffix}.json"
 
 
 def _native_cell(text: str) -> native.Cell:

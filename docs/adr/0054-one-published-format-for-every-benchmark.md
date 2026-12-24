@@ -1,6 +1,6 @@
 # 0054. One published format for every benchmark: one layout, the index of version 2, the B5 summary and `just bench publish`
 
-Status: accepted. It changes no on-disk format, no wire protocol and no public Python API. It changes the output of `just bench plone report --json` and the layout of the results repository. The amendments at the end, the families `catalog` and `vectors`, are accepted.
+Status: accepted. It changes no on-disk format, no wire protocol and no public Python API. It changes the output of `just bench plone report --json` and the layout of the results repository. The amendments at the end, the families `catalog`, `vectors` and `versus`, are accepted.
 
 ## Context
 
@@ -157,3 +157,18 @@ Status: accepted. Card ZOE-409, which asks that `just bench publish` know the re
 
 - **One document for each run, with all its scenarios.** `agree` and `quality` run on the fixture of the stand-in, `lag` and `asof` on a copy of a B5 fixture, and a document has one fixture. One document for each fixture would hold `agree` and `quality` together, so a run of `quality` alone would hide the last `agree`.
 - **A labelled set of a site is publishable under a name that it gives.** Nobody can check its numbers, and its texts stay on its runner. Rejected.
+
+## Amendment: the family `versus`
+
+Status: accepted. Card ZOE-593, which asks for a published comparison with FileStorage and RelStorage. It adds a seventh family. It changes no on-disk format, no wire protocol and no public Python API. The six families above do not change.
+
+1. **The family and its key** (section 1). The family `versus` has one document for each rival of each run of `just bench versus`, valid against `bench/schema/versus.schema.json`. Its key is `versus`, with `rival` (`filestorage`, `relstorage` or `relstorage-hf`), `storage` (`zoe` or `zoe-native`, the storage of ZOE that takes the place of the rival) and `cells`, which have the form of the cells of the native gate. `ratio`, `low`, `high` and `verdict` of a scenario are not optional.
+2. **The layout** (section 2). `results/versus/<machine>/<python>/<rival>/<started>-<commit>.json`. `versus` joins the family names that a machine cannot take.
+3. **The entry in `index.json`** (section 3). `family` is `versus`; `stacks` is the rival, then the storage of ZOE; `fixture` is null; `scenarios` holds the scenarios of the cells. `index_version` stays 2.
+4. **What is publishable** (section 4). Rules 1, 3, 4 and 6 apply as they are. A part of a run is publishable, as for the native gate (section 7, point 2).
+5. **The dashboard** (section 5). For each machine, Python build and rival, the dashboard shows the latest document with the columns of the native gate, and the earlier ones a selector away.
+
+### Alternatives of the amendment
+
+- **More storages in the native gate.** Its acceptance test fixes its pair, `zeo` and `zoe-native`, and its 30 cells.
+- **The runs of zodbshootout.** The family `shootout` holds each storage already. Its storages run one after the other, and the time of a sync on one disk changes between runs by more than most of the differences.

@@ -1,0 +1,97 @@
+"""The comparison with the other storages: `just bench versus`.
+
+Goal 2 of the specification names three rivals: `FileStorage`, ZEO and
+RelStorage. The native gate (`shootout.native`) compares ZOE with ZEO. This
+module compares ZOE with the other two, with the method, the scenarios and
+the rule of the gate.
+
+A rival meets the form of ZOE that takes its place:
+
+- `filestorage` meets `zoe`, in the process of the application. One process
+  opens each of them, so the cells in the processes mode do not run.
+- `relstorage` and `relstorage-hf` (RelStorage on PostgreSQL, with history
+  and without) meet `zoe-native`, the native client of `zoe serve`.
+
+Each storage runs with its default settings. The two storages take turns, so
+work of one storage in the background can slow a batch of the other.
+
+`run` returns one result document for one rival. The document validates
+against `bench/schema/versus.schema.json`. `report` prints its rows.
+"""
+
+import sys
+from pathlib import Path
+from typing import TextIO
+
+from shootout import environment, native, publish
+
+SCHEMA_VERSION = native.SCHEMA_VERSION
+SCHEMA = publish.SCHEMAS / publish.SCHEMA_OF["versus"]
+# The storage of ZOE that each rival meets.
+RIVALS = {
+    "filestorage": "zoe",
+    "relstorage": "zoe-native",
+    "relstorage-hf": "zoe-native",
+}
+
+
+def cells_of(rival: str) -> tuple[native.Cell, ...]:
+    """Return the cells that rival can run."""
+    storages = (rival, RIVALS[rival])
+    if all(native.STORAGES[name].multi_process for name in storages):
+        return native.CELLS
+    return tuple(cell for cell in native.CELLS if cell.mode == "threads")
+
+
+def run(
+    rival: str,
+    cells=None,
+    scenarios=native.SCENARIOS,
+    workdir: Path | None = None,
+    machine: str | None = None,
+    dsn: str | None = None,
+    out: TextIO = sys.stdout,
+) -> dict:
+    """Run rival against ZOE, and return the result document.
+
+    Without cells, run each cell that rival can run. RelStorage needs dsn, a
+    database that the run empties.
+    """
+    storage = RIVALS[rival]
+    software = native.SOFTWARE
+    if native.STORAGES[rival].needs_dsn:
+        software += environment.RELSTORAGE_SOFTWARE
+    head, entries = native.measure(
+        (rival, storage),
+        cells or cells_of(rival),
+        scenarios,
+        software,
+        workdir,
+        machine,
+        out,
+        dsn,
+    )
+    return head | {"versus": {"rival": rival, "storage": storage, "cells": entries}}
+
+
+def report(result: dict, out: TextIO) -> int:
+    """Print the rows of a result and their counts. Return 0 when ZOE is
+    faster in each cell that the rival can run."""
+    versus, run_ = result["versus"], result["run"]
+    rival, storage = versus["rival"], versus["storage"]
+    python = environment.python_tag(result["python"])
+    print(
+        f"{storage} against {rival} on {python}, {result['machine']['name']}, "
+        f"commit {run_['commit'] or 'unknown'}, {run_['seconds']:.0f} s",
+        file=out,
+    )
+    cells = cells_of(rival)
+    counts = native.rows(versus["cells"], result["rule"], cells, out, (rival, storage))
+    total = len(cells) * len(native.SCENARIOS)
+    print(
+        f"{storage} against {rival} on {python}: {counts['pass']} of {total} cells "
+        f"faster, {counts['FAIL']} slower, {counts['UNDECIDED']} undecided, "
+        f"{counts['missing']} missing",
+        file=out,
+    )
+    return 0 if counts["pass"] == total else 1

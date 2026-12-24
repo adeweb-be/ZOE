@@ -13,6 +13,7 @@ A checkout of the results repository holds every family (ADR 0054):
     results/plone/<machine>/<python>/<fixture>/<started>-<commit>.json
     results/catalog/<machine>/<fixture>/<started>-<commit>.json
     results/vectors/<machine>/<fixture>/<started>-<commit>.json
+    results/versus/<machine>/<python>/<rival>/<started>-<commit>.json
 
 A catalog run and a run of the retrieval benchmark have no Python on
 their measured path, so their path has no <python> part, and their entry
@@ -37,6 +38,7 @@ FAMILY_KEYS = {
     "fixture": "plone",
     "catalog": "catalog",
     "vectors": "vectors",
+    "versus": "versus",
 }
 FAMILIES = tuple(FAMILY_KEYS.values())
 # The families whose path and entry have no Python build, and whose key
@@ -95,6 +97,8 @@ def published_path(document: dict) -> str | None:
         parts.append(document["storage"])
     elif kind == "plone":
         parts.append(document["fixture"]["name"])
+    elif kind == "versus":
+        parts.append(document["versus"]["rival"])
     parts.append(f"{_stem(document['run'])}.json")
     if not all(SEGMENT.fullmatch(part) for part in parts):
         return None
@@ -122,6 +126,12 @@ def entry(path: str, document: dict) -> dict:
         cells = document["cells"]
         stacks = _once(name for cell in cells for name in cell["workers"])
         scenarios = _once(s["name"] for cell in cells for s in cell["scenarios"])
+    elif kind == "versus":
+        versus = document["versus"]
+        stacks = [versus["rival"], versus["storage"]]
+        scenarios = _once(
+            s["name"] for cell in versus["cells"] for s in cell["scenarios"]
+        )
     elif kind == "client":
         stacks = _once(row["client"] for row in document["rows"])
         scenarios = _once(row["workload"] for row in document["rows"])
