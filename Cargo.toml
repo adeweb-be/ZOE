@@ -88,6 +88,10 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
 # The bridge from the spans of `tracing` to OpenTelemetry. Only zoe-server uses it.
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
+# The checksum of long data in the core. It finds the instructions of the
+# processor at run time, and xxhash-rust takes those of the build. parquet
+# brings it into the binary and the wheel already.
+twox-hash = { version = "2.1", default-features = false, features = ["std", "xxhash3_64"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The zeros over the keys of an encrypted store that the core drops (ADR
 # 0065). rustls brings it into the binary and the wheel already.

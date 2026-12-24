@@ -44,8 +44,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::backend::{
     Back, Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
-    NewRecord, Record, RecordEncoding, RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite,
-    Walk, Windowed, WriteTxn,
+    NewRecord, Pickle, Record, RecordEncoding, RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords,
+    VectorWrite, Walk, Windowed, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -1043,12 +1043,16 @@ impl Backend for ForkBackend {
         Ok(out)
     }
 
-    fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)> {
+    fn load_before_next(
+        &self,
+        oid: Oid,
+        tid: Tid,
+    ) -> Result<(Option<Record<Pickle>>, Option<Tid>)> {
         if tid > self.bound() {
             let (record, next) = self.overlay.load_before_next(oid, tid)?;
             let record = match record {
                 Some(record) => Some(record),
-                None => self.base().load_before(oid, self.bound())?,
+                None => self.base().load_before(oid, self.bound())?.map(Into::into),
             };
             return Ok((record, next));
         }

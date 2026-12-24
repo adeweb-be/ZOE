@@ -4650,6 +4650,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+ "twox-hash",
  "xxhash-rust",
  "zeroize",
  "zoe-core",

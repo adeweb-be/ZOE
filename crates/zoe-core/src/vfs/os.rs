@@ -421,13 +421,12 @@ fn sync_with_parent(path: &Path) -> io::Result<()> {
     sync(&File::open(parent)?)
 }
 
-/// The largest growth of a file of an `OsVfs` that gets zeros. redb
-/// doubles its file until it reaches 4 GiB, so the growths of a store up to
-/// 128 MiB get them.
-const ZERO_FILL_MAX: u64 = 64 << 20;
-
 /// The size of one write of zeros.
 const ZERO_CHUNK: usize = 1 << 20;
+
+/// The length from which a database file makes a write at once. The merge
+/// of a long write with its neighbours saves less than its two copies cost.
+const LONG_WRITE: usize = 64 << 10;
 
 /// The most bytes of one write that `OsFile` makes of adjacent writes.
 const MERGED_WRITE_MAX: usize = 1 << 20;
@@ -472,8 +471,8 @@ pub struct OsFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// The database file, the file of `Vfs::open`. It holds its writes
-    /// until the next sync, read, change of the length or close, and fills
-    /// a growth of at most `ZERO_FILL_MAX` bytes with zeros.
+    /// until the next sync, read, change of the length or close, but it
+    /// makes a write of `LONG_WRITE` bytes or more at once. It grows sparse.
     Database,
     /// A segment of the write-ahead log, the file of `Vfs::open_log`. It
     /// makes each write at once, so it holds no copy of an entry, and fills
@@ -573,29 +572,22 @@ impl redb::StorageBackend for OsFile {
         self.backend.read(offset, out)
     }
 
-    /// Set the length of the file. A growth of a database file of at most
-    /// `ZERO_FILL_MAX` bytes gets zeros in its new bytes, and each growth of
-    /// a segment of the log.
+    /// Set the length of the file. A growth of a segment of the log gets
+    /// zeros.
     ///
     /// A write into a hole of a sparse file allocates the blocks of the
-    /// hole, and the next sync then writes that metadata too. redb grows
-    /// its file and then writes its pages into the new space, so each
-    /// commit of a young store pays this. Zeros written once give the new
-    /// space its blocks. A later commit into it syncs only its data. The
-    /// bound keeps the time of one growth short. A larger growth stays
-    /// sparse.
+    /// hole, and the next sync then writes that metadata too. Zeros written
+    /// once give the new space its blocks. The fold grows a segment ahead of
+    /// the commits, so no commit waits for these zeros. redb grows its file
+    /// inside a commit, and doubles it. There the zeros would cost more than
+    /// the metadata, so a database file stays sparse.
     fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
         // The mutex stays held, so no held write runs past the new end.
         let mut pending = self.lock();
         self.make(&mut pending)?;
         let old = self.backend.len()?;
         self.backend.set_len(len)?;
-        let zeros = match self.mode {
-            Mode::Database => len.saturating_sub(old) <= ZERO_FILL_MAX,
-            Mode::Log => true,
-            Mode::Spill => false,
-        };
-        if len > old && zeros {
+        if self.mode == Mode::Log {
             let zeros = vec![0; ZERO_CHUNK];
             let mut at = old;
             while at < len {
@@ -639,13 +631,17 @@ impl redb::StorageBackend for OsFile {
             .next_back()
             .map(|(&at, bytes)| (at, bytes.len()))
             .filter(|&(at, len)| at + len as u64 > offset);
+        let long = data.len() >= LONG_WRITE;
         match overlap {
             // The same place again: the later bytes take the place.
-            Some((at, len)) if at == offset && len == data.len() => {}
+            Some((at, len)) if at == offset && len == data.len() && !long => {}
             // Another overlap: the writes before it go first, so the later
             // bytes win.
             Some(_) => self.make(&mut pending)?,
             None => {}
+        }
+        if long {
+            return self.backend.write(offset, data);
         }
         if pending.bytes + data.len() > PENDING_MAX {
             self.make(&mut pending)?;
@@ -882,33 +878,56 @@ mod tests {
     }
 
     #[test]
-    fn an_os_file_writes_zeros_into_a_small_growth() {
+    fn a_growth_of_a_segment_gets_blocks_and_one_of_the_database_file_stays_sparse() {
         use std::os::unix::fs::MetadataExt;
 
         let root = std::env::temp_dir().join(format!("zoe-vfs-grow-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let vfs = OsVfs::new(&root).unwrap();
-        let file = vfs.open("f").unwrap();
-        file.write(0, b"data").unwrap();
         let len = 3 << 20;
-        file.set_len(len).unwrap();
-        assert_eq!(file.len().unwrap(), len);
-        let mut start = [0; 4];
-        file.read(0, &mut start).unwrap();
-        assert_eq!(&start, b"data");
-        let mut rest = vec![1; usize::try_from(len).unwrap() - 4];
-        file.read(4, &mut rest).unwrap();
-        assert!(rest.iter().all(|&b| b == 0));
-        // The new bytes have their blocks: the file has no hole.
-        let blocks = fs::metadata(vfs.path("f")).unwrap().blocks();
-        assert!(blocks * 512 >= len, "{blocks} blocks");
+        let log = vfs.open_log("log").unwrap();
+        let database = vfs.open("database").unwrap();
+        for file in [&log, &database] {
+            file.write(0, b"data").unwrap();
+            file.set_len(len).unwrap();
+            assert_eq!(file.len().unwrap(), len);
+            let mut read = vec![1; usize::try_from(len).unwrap()];
+            file.read(0, &mut read).unwrap();
+            assert_eq!(&read[..4], b"data");
+            assert!(read[4..].iter().all(|&b| b == 0));
+        }
+        let blocks = |name| fs::metadata(vfs.path(name)).unwrap().blocks() * 512;
+        assert!(blocks("log") >= len, "{} bytes", blocks("log"));
+        assert!(blocks("database") < len, "{} bytes", blocks("database"));
 
-        // A larger growth gets no zeros, and a shrink writes nothing.
-        let large = len + ZERO_FILL_MAX + 1;
-        file.set_len(large).unwrap();
-        assert_eq!(file.len().unwrap(), large);
-        file.set_len(4096).unwrap();
-        assert_eq!(file.len().unwrap(), 4096);
+        // A shrink writes nothing.
+        for file in [log, database] {
+            file.set_len(4096).unwrap();
+            assert_eq!(file.len().unwrap(), 4096);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_database_file_makes_a_long_write_at_once() {
+        let root = std::env::temp_dir().join(format!("zoe-vfs-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vfs = OsVfs::new(&root).unwrap();
+        let file = vfs.open("f").unwrap();
+        file.set_len(1 << 20).unwrap();
+        let on_disk = |at: usize| fs::read(vfs.path("f")).unwrap()[at];
+        file.write(0, &[1; 4096]).unwrap();
+        assert_eq!(on_disk(0), 0);
+        file.write(8192, &vec![2; LONG_WRITE]).unwrap();
+        assert_eq!((on_disk(0), on_disk(8192)), (0, 2));
+        // A long write over a held write comes after it.
+        file.write(0, &vec![3; LONG_WRITE]).unwrap();
+        file.sync_data().unwrap();
+        assert_eq!((on_disk(0), on_disk(LONG_WRITE - 1)), (3, 3));
+        // A held write over a long write too.
+        file.write(0, &[4; 4096]).unwrap();
+        file.sync_data().unwrap();
+        assert_eq!((on_disk(0), on_disk(4096)), (4, 3));
         drop(file);
         fs::remove_dir_all(&root).unwrap();
     }

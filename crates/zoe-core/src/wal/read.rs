@@ -18,8 +18,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
-    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding,
-    RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk, WriteTxn,
+    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Pickle, Record,
+    RecordEncoding, RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -27,7 +27,7 @@ use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
 use crate::format::pair::PairRows;
 use crate::format::wal::OpKind;
-use crate::format::{self, Frames, KeySpace};
+use crate::format::{self, Frame, Frames, KeySpace};
 use crate::kv::Flavour;
 use crate::redb::derivation::Backlog;
 use crate::stream::Commit;
@@ -39,18 +39,24 @@ use super::{Core, Logged};
 /// Decode the record frame `bytes` of `oid` at `tid`, and check it with
 /// the frames `frames` of the store.
 pub(super) fn record(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Record> {
+    let frame = record_frame(oid, tid, bytes, frames)?;
+    Ok(Record {
+        tid,
+        prev: frame.prev,
+        data: frame.data.into_owned(),
+    })
+}
+
+/// Decode the record frame `bytes` as `record` does, and copy no data that
+/// the frame holds as it is.
+fn record_frame<'a>(oid: Oid, tid: Tid, bytes: &'a [u8], frames: &Frames) -> Result<Frame<'a>> {
     let key = format::record_key(oid, tid);
-    let frame = frames.decode(KeySpace::Records, &key, bytes).map_err(|e| {
+    frames.decode(KeySpace::Records, &key, bytes).map_err(|e| {
         refused(
             e,
             &format!("record of oid {oid:?}, tid {tid:?}"),
             ZoeError::CorruptRecord { oid, tid },
         )
-    })?;
-    Ok(Record {
-        tid,
-        prev: frame.prev,
-        data: frame.data.into_owned(),
     })
 }
 
@@ -570,16 +576,26 @@ impl Backend for Logged {
         Ok(history)
     }
 
-    fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)> {
+    fn load_before_next(
+        &self,
+        oid: Oid,
+        tid: Tid,
+    ) -> Result<(Option<Record<Pickle>>, Option<Tid>)> {
         let core = &self.core;
         let mut next = None;
+        let mut newest = None;
         if let Some((p, table)) = core.confirmed_view() {
             next = table.first_from(oid, tid, p);
-            if let Some((serial, frame)) = table.newest_before(oid, tid, p) {
-                // The versions of the table are newer than each version that
-                // only the tables hold: no lookup in redb.
-                return Ok((Some(record(oid, serial, frame, self.frames())?), next));
-            }
+            newest = table.newest_held(oid, tid, p);
+        }
+        if let Some((serial, frame)) = newest {
+            // The versions of the table are newer than each version that
+            // only the tables hold: no lookup in redb. The decode holds no
+            // lock of the table.
+            let record = Record::held(serial, frame, |bytes| {
+                record_frame(oid, serial, bytes, self.frames())
+            })?;
+            return Ok((Some(record), next));
         }
         let (before, after) = core.redb.load_before_next(oid, tid)?;
         Ok((before, lower(next, after)))

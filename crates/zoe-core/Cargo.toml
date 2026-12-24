@@ -15,6 +15,7 @@ redb.workspace = true
 ring.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+twox-hash.workspace = true
 xxhash-rust.workspace = true
 zeroize.workspace = true
 zoe-pickle = { path = "../zoe-pickle" }
