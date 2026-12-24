@@ -8,6 +8,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
+use common::random::noise;
 use common::{Server, commit, fresh_dir, load, new_oids, open_store, s};
 use zoe_core::{Codec, Oid, Tid};
 
@@ -16,19 +17,6 @@ fn words(seed: u64) -> Vec<u8> {
     format!("record {seed} holds the same words again and again. ")
         .repeat(200)
         .into_bytes()
-}
-
-/// A pickle that zstd does not make smaller.
-fn noise() -> Vec<u8> {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    (0..10_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
 }
 
 /// Run `zoe serve` with `args` on `store`. Check that it gives each record
@@ -79,7 +67,7 @@ fn a_server_compresses_by_default_and_reads_the_raw_records_of_before() {
     let raw = serve(&store, &["--compression", "none"], &[], &[words(1)]);
     assert_eq!(codecs(&store, &raw), [Codec::None]);
 
-    let new = serve(&store, &[], &raw, &[words(2), noise()]);
+    let new = serve(&store, &[], &raw, &[words(2), noise(1, 10_000)]);
     assert_eq!(codecs(&store, &raw), [Codec::None]);
     assert_eq!(codecs(&store, &new), [Codec::Zstd, Codec::None]);
 }
