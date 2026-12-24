@@ -83,6 +83,8 @@ pub(super) struct Core {
     confirmed: AtomicU64,
     /// The fold waits for a confirmation. The next one wakes it.
     held: AtomicBool,
+    /// The last tid of the last batch of large records that went to the log.
+    logged_large: AtomicU64,
     segments: Segments,
     mark: SyncMark,
     /// The waiter of the fold thread.
@@ -134,6 +136,16 @@ impl Core {
     /// Tell if the backlog holds no commit.
     fn empty(&self) -> bool {
         self.counters.commits.load(Ordering::Acquire) == 0
+    }
+
+    /// Tell if a batch of large records, of the size `estimate` in the
+    /// backlog, waits for an empty backlog: the backlog holds an earlier
+    /// batch of large records, whose fold already runs, and little more than
+    /// one slice.
+    fn follows_large(&self, estimate: u64) -> bool {
+        let last = Tid(self.logged_large.load(Ordering::Acquire));
+        self.backlog_bytes() <= self.settings.slice_bytes.saturating_add(estimate)
+            && self.read_table().front().is_some_and(|front| front <= last)
     }
 
     /// Return the bytes of the backlog.
@@ -438,6 +450,7 @@ impl Logged {
             published: AtomicU64::new(replayed.last.0),
             confirmed: AtomicU64::new(if awaits { folded.0 } else { Tid::MAX.0 }),
             held: AtomicBool::new(false),
+            logged_large: AtomicU64::new(0),
             segments,
             mark: SyncMark::new(Arc::clone(&fold_waiter)),
             fold_waiter,
@@ -753,6 +766,7 @@ impl WriteTxn for LogWrite<'_> {
         // A fold that saw an empty backlog waits with no limit. The first
         // commit gives it an age to wait for, so the leader wakes it.
         if self.fold_after {
+            core.logged_large.store(last.0, Ordering::Release);
             core.request(last);
         } else if hints.housekeeping || before == 0 || (before < fold_bytes && after >= fold_bytes)
         {
@@ -786,8 +800,16 @@ impl Logged {
             return core.redb.begin_write();
         }
         let large = plan.large_bytes > 0 && plan.large_bytes.saturating_mul(2) >= plan.pickle_bytes;
-        if large && core.empty() && !awaits {
-            return core.redb.begin_write();
+        if large && !awaits {
+            // Without this wait, each batch of a series finds the one before
+            // it in the backlog, and the store writes each record twice.
+            if core.follows_large(plan.estimate) {
+                let waited = core.wait_for(core.published(), Core::empty)?;
+                core.waited(waited);
+            }
+            if core.empty() {
+                return core.redb.begin_write();
+            }
         }
         let estimate = plan.estimate;
         let waited = core.wait_for(core.published(), |core| core.has_room(estimate))?;
