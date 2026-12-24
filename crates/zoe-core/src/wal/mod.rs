@@ -416,9 +416,14 @@ impl Logged {
                 }
             })
             .collect();
+        let first_len = match redb.fork_tid() {
+            Some(_) => segments::FORK_SEGMENT,
+            None => segments::HEADROOM,
+        };
         let segments = Segments::new(
             dir,
             settings.segment_bytes,
+            first_len,
             next_number,
             replayed.max_epoch,
             found,

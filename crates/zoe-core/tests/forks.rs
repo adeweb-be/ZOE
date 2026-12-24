@@ -356,6 +356,32 @@ fn a_commit_on_the_fork_reads_back_and_the_base_does_not_show_it() {
     assert_eq!(store.last_transaction(), blob_tid);
 }
 
+/// The log of a fork starts short, so a new fork takes about 2 MB of disk.
+/// It grows with the commits of the fork.
+#[test]
+fn a_new_fork_with_a_commit_takes_about_2_mb_of_disk() {
+    let root = testing::fresh_dir("fork-size");
+    let (base_dir, fork_dir) = (root.join("base"), root.join("fork"));
+    write_base(&base_dir);
+    Store::create_fork(&base_dir, &fork_dir, None, None).unwrap();
+    let fork = Store::open_with(&fork_dir, held()).unwrap();
+    let size = || files(&fork_dir).values().map(Vec::len).sum::<usize>();
+    let oid = new_oid(&fork);
+    let mut serial = commit(&fork, oid, Tid::ZERO, &pickle(1));
+    assert!(size() < 2_200_000, "{} bytes", size());
+
+    // Three megabytes go into the log.
+    let large = |n: u8| [pickle(n), vec![n; 30_000]].concat();
+    for n in 0..100 {
+        serial = commit(&fork, oid, serial, &large(n));
+    }
+    assert!(size() > 3_000_000, "{} bytes", size());
+    assert_eq!(fork.load(oid).unwrap(), (large(99), serial));
+    drop(fork);
+    let fork = Store::open(&fork_dir).unwrap();
+    assert_eq!(fork.load(oid).unwrap(), (large(99), serial));
+}
+
 #[test]
 fn a_commit_on_the_base_after_the_fork_tid_does_not_show_through_the_fork() {
     // A fork of an open store reads the store as of the fork tid, while

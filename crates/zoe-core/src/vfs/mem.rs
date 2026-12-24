@@ -56,6 +56,45 @@ enum Op {
     },
 }
 
+/// The bytes of a file. The bytes from the end of `written` up to `len` are
+/// zeros, and take no memory. So a copy of a file costs what the program
+/// wrote, not its length.
+#[derive(Clone, Debug, Default)]
+struct Bytes {
+    written: Vec<u8>,
+    len: usize,
+}
+
+impl Bytes {
+    fn set_len(&mut self, len: u64) {
+        self.len = to_usize(len);
+        self.written.truncate(self.len);
+    }
+
+    /// Write `data` at `offset`. Like a real file, a write past the end
+    /// extends the file with zeros.
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        let start = to_usize(offset);
+        let end = start + data.len();
+        if self.written.len() < end {
+            self.written.resize(end, 0);
+        }
+        self.written[start..end].copy_from_slice(data);
+        self.len = self.len.max(end);
+    }
+
+    /// Fill `out` with the bytes from `offset`, up to the end of the file.
+    /// Return their number.
+    fn read(&self, offset: usize, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len.saturating_sub(offset));
+        let written = self.written.get(offset..).unwrap_or_default();
+        let (data, zeros) = out[..n].split_at_mut(written.len().min(n));
+        data.copy_from_slice(&written[..data.len()]);
+        zeros.fill(0);
+        n
+    }
+}
+
 /// The state of the process that uses a `MemVfs`.
 #[derive(Debug, Default)]
 enum Process {
@@ -70,11 +109,11 @@ enum Process {
 #[derive(Debug, Default)]
 struct State {
     /// The files when the record starts.
-    initial: BTreeMap<String, Vec<u8>>,
+    initial: BTreeMap<String, Bytes>,
     /// The directories when the record starts.
     initial_dirs: BTreeSet<String>,
     /// The files as the program sees them.
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Bytes>,
     /// The directories as the program sees them, without the store
     /// directory.
     dirs: BTreeSet<String>,
@@ -143,7 +182,7 @@ impl MemVfs {
         Self::default()
     }
 
-    fn with_tree(files: BTreeMap<String, Vec<u8>>, dirs: BTreeSet<String>) -> Self {
+    fn with_tree(files: BTreeMap<String, Bytes>, dirs: BTreeSet<String>) -> Self {
         let state = State {
             initial: files.clone(),
             initial_dirs: dirs.clone(),
@@ -168,7 +207,7 @@ impl MemVfs {
     pub fn file(&self, name: &str) -> MemFile {
         let mut state = self.lock();
         if !state.files.contains_key(name) {
-            state.files.insert(name.to_owned(), Vec::new());
+            state.files.insert(name.to_owned(), Bytes::default());
             state.log.push(Op::Create {
                 file: name.to_owned(),
             });
@@ -389,7 +428,7 @@ impl Vfs for MemVfs {
             ));
         }
         state.check_parent(name)?;
-        state.files.insert(name.to_owned(), Vec::new());
+        state.files.insert(name.to_owned(), Bytes::default());
         state.log.push(Op::Create {
             file: name.to_owned(),
         });
@@ -589,12 +628,12 @@ fn split_at_syncs(ops: &[Op]) -> (Vec<usize>, Vec<usize>) {
 /// Apply the operations `which` of `ops` to a copy of `files` and `dirs`,
 /// in order. Of the write `torn`, only the given half of its bytes lands.
 fn apply(
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, Bytes>,
     dirs: &BTreeSet<String>,
     ops: &[Op],
     which: &[usize],
     torn: Option<(usize, Half)>,
-) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+) -> (BTreeMap<String, Bytes>, BTreeSet<String>) {
     let mut files = files.clone();
     let mut dirs = dirs.clone();
     for &i in which {
@@ -621,12 +660,12 @@ fn apply(
                     _ => (*offset, &data[..]),
                 };
                 if let Some(bytes) = files.get_mut(file) {
-                    write_at(bytes, offset, data);
+                    bytes.write(offset, data);
                 }
             }
             Op::SetLen { file, len } => {
                 if let Some(bytes) = files.get_mut(file) {
-                    bytes.resize(to_usize(*len), 0);
+                    bytes.set_len(*len);
                 }
             }
             Op::Rename { from, to } => {
@@ -652,17 +691,6 @@ fn apply(
     (files, dirs)
 }
 
-/// Write `data` at `offset`. Like a real file, a write past the end
-/// extends the file with zeros.
-fn write_at(bytes: &mut Vec<u8>, offset: u64, data: &[u8]) {
-    let start = to_usize(offset);
-    let end = start + data.len();
-    if bytes.len() < end {
-        bytes.resize(end, 0);
-    }
-    bytes[start..end].copy_from_slice(data);
-}
-
 fn to_usize(n: u64) -> usize {
     usize::try_from(n).expect("the file fits in memory")
 }
@@ -678,24 +706,23 @@ impl redb::StorageBackend for MemFile {
     fn len(&self) -> Result<u64, redb::BackendError> {
         let state = self.vfs.lock();
         state.alive()?;
-        Ok(state.files.get(&self.name).map_or(0, |f| f.len() as u64))
+        Ok(state.files.get(&self.name).map_or(0, |f| f.len as u64))
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         let mut state = self.vfs.lock();
         state.alive()?;
-        let empty = Vec::new();
+        let empty = Bytes::default();
         let bytes = state.files.get(&self.name).unwrap_or(&empty);
         let start = to_usize(offset);
-        let end = start + out.len();
-        if end > bytes.len() {
+        if start + out.len() > bytes.len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("read past the end of {}", self.name),
             )
             .into());
         }
-        out.copy_from_slice(&bytes[start..end]);
+        bytes.read(start, out);
         state.bytes_read += out.len() as u64;
         Ok(())
     }
@@ -707,7 +734,7 @@ impl redb::StorageBackend for MemFile {
             .files
             .entry(self.name.clone())
             .or_default()
-            .resize(to_usize(len), 0);
+            .set_len(len);
         state.log.push(Op::SetLen {
             file: self.name.clone(),
             len,
@@ -727,11 +754,11 @@ impl redb::StorageBackend for MemFile {
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         let mut state = self.vfs.lock();
         state.alive()?;
-        write_at(
-            state.files.entry(self.name.clone()).or_default(),
-            offset,
-            data,
-        );
+        state
+            .files
+            .entry(self.name.clone())
+            .or_default()
+            .write(offset, data);
         state.log.push(Op::Write {
             file: self.name.clone(),
             offset,
@@ -758,7 +785,7 @@ impl Write for MemWriteFile {
             .files
             .get_mut(&self.name)
             .ok_or_else(|| not_found(&self.name))?;
-        write_at(bytes, self.offset, buf);
+        bytes.write(self.offset, buf);
         state.log.push(Op::Write {
             file: self.name.clone(),
             offset: self.offset,
@@ -812,9 +839,7 @@ impl Read for MemReadFile {
             .files
             .get(&self.name)
             .ok_or_else(|| not_found(&self.name))?;
-        let rest = bytes.get(self.offset..).unwrap_or_default();
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
+        let n = bytes.read(self.offset, buf);
         self.offset += n;
         state.bytes_read += n as u64;
         Ok(n)
@@ -854,7 +879,7 @@ impl fmt::Display for Variant {
 /// The files and directories when a record starts, and the record. The
 /// crash images of one call share it.
 struct Recording {
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Bytes>,
     dirs: BTreeSet<String>,
     log: Vec<Op>,
 }
@@ -885,7 +910,7 @@ impl CrashImage {
     }
 
     /// Build the files and the directories of this image.
-    fn tree(&self) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+    fn tree(&self) -> (BTreeMap<String, Bytes>, BTreeSet<String>) {
         let torn = match self.variant {
             Variant::Torn(i, half) => Some((i, half)),
             Variant::Pending(_) => None,
@@ -913,7 +938,10 @@ mod tests {
     use super::*;
 
     fn contents(image: &CrashImage, name: &str) -> Option<Vec<u8>> {
-        image.tree().0.get(name).cloned()
+        let bytes = image.tree().0.get(name).cloned()?;
+        let mut out = vec![0; bytes.len];
+        bytes.read(0, &mut out);
+        Some(out)
     }
 
     /// Return a filesystem with a durable, empty file `f`.
@@ -922,6 +950,27 @@ mod tests {
         let file = vfs.file("f");
         vfs.sync_dir();
         (vfs, file)
+    }
+
+    #[test]
+    fn a_growth_reads_as_zeros_and_takes_no_memory() {
+        let mut bytes = Bytes::default();
+        bytes.write(0, b"abcd");
+        bytes.set_len(1 << 30);
+        assert_eq!(bytes.written.len(), 4);
+        let mut out = [1; 4];
+        assert_eq!(bytes.read(2, &mut out), 4);
+        assert_eq!(&out, b"cd\0\0");
+        assert_eq!(bytes.read((1 << 30) - 1, &mut out), 1);
+        assert_eq!(bytes.read(1 << 30, &mut out), 0);
+
+        // The bytes that a shorter length cuts do not come back.
+        bytes.set_len(1);
+        bytes.set_len(3);
+        bytes.write(4, b"e");
+        let mut out = [1; 5];
+        assert_eq!(bytes.read(0, &mut out), 5);
+        assert_eq!(&out, b"a\0\0\0e");
     }
 
     #[test]

@@ -27,11 +27,20 @@ use crate::format::wal::{
 use crate::types::Tid;
 use crate::vfs::Dir;
 
-/// The least headroom that the fold keeps beyond the last entry.
-const MIN_HEADROOM: u64 = 1 << 20;
+/// The length of a new segment, and the headroom beyond the last entry
+/// after a growth of the fold.
+pub(super) const HEADROOM: u64 = 8 << 20;
 
-/// The most headroom that the fold keeps beyond the last entry.
-const MAX_HEADROOM: u64 = 8 << 20;
+/// The length of a new segment of a fork. Most forks take few commits, and a
+/// new fork takes about 2 MB of disk (ADR 0063).
+pub(super) const FORK_SEGMENT: u64 = 1 << 20;
+
+/// The headroom below which the fold grows the current segment, at most. The
+/// first growth of a short segment comes later. A commit
+/// that syncs during a growth waits for its zeros, so growths are rare. An
+/// entry that does not fit grows the file itself, and that costs a large
+/// entry little.
+const LOW_HEADROOM: u64 = 2 << 20;
 
 /// The most spares that stay.
 const SPARES: usize = 2;
@@ -234,6 +243,8 @@ pub(super) struct Hints {
 pub(super) struct Segments {
     dir: Arc<dyn Dir>,
     segment_bytes: u64,
+    /// The length of a new segment.
+    first_len: u64,
     state: Mutex<State>,
 }
 
@@ -244,6 +255,7 @@ impl Segments {
     pub(super) fn new(
         dir: Arc<dyn Dir>,
         segment_bytes: u64,
+        first_len: u64,
         next_number: u64,
         max_epoch: u64,
         found: Vec<Opened>,
@@ -279,6 +291,7 @@ impl Segments {
         Self {
             dir,
             segment_bytes,
+            first_len,
             state: Mutex::new(state),
         }
     }
@@ -372,7 +385,7 @@ impl Segments {
             state: SegmentState::Spare,
             epoch,
         };
-        let len = self.segment_bytes.clamp(SEGMENT_HEADER_LEN, MIN_HEADROOM);
+        let len = self.segment_bytes.clamp(SEGMENT_HEADER_LEN, self.first_len);
         {
             let file = self.dir.open_log(&new)?;
             file.write(0, &encode_segment_header(header))?;
@@ -468,8 +481,7 @@ impl Segments {
             let current = state.current.as_mut().expect("the current segment");
             current.end = need;
             current.last = entry.last();
-            let headroom = (current.end - SEGMENT_HEADER_LEN).clamp(MIN_HEADROOM, MAX_HEADROOM);
-            let low = seg.len() < (current.end + headroom / 2).min(self.segment_bytes);
+            let low = seg.len() < self.low(current.end);
             let spare = no_spare && current.end > self.segment_bytes / 2;
             return Ok(Hints {
                 housekeeping: low || spare,
@@ -510,10 +522,17 @@ impl Segments {
         Ok(())
     }
 
-    /// Grow the current segment so that its length stays at least a
-    /// headroom beyond its last entry, within the size of a segment. The
-    /// headroom is the bytes of the current use, at least 1 MiB and at most
-    /// 8 MiB. The fold calls this. Return true when it grew the file.
+    /// Return the length below which the fold grows a segment whose last
+    /// entry ends at `end`.
+    fn low(&self, end: u64) -> u64 {
+        let used = end - SEGMENT_HEADER_LEN;
+        let headroom = used.clamp(self.first_len / 4, LOW_HEADROOM);
+        (end + headroom).min(self.segment_bytes)
+    }
+
+    /// Grow the current segment to `HEADROOM` beyond its last entry when its
+    /// length is less than `low`, within the size of a segment. The fold
+    /// calls this. Return true when it grew the file.
     pub(super) fn grow(&self) -> Result<bool> {
         let (seg, target) = {
             let mut state = self.lock();
@@ -523,9 +542,8 @@ impl Segments {
             if state.growing.contains(&current.seg.number) {
                 return Ok(false);
             }
-            let headroom = (current.end - SEGMENT_HEADER_LEN).clamp(MIN_HEADROOM, MAX_HEADROOM);
-            let target = (current.end + headroom).min(self.segment_bytes);
-            let low = (current.end + headroom / 2).min(self.segment_bytes);
+            let target = (current.end + HEADROOM).min(self.segment_bytes);
+            let low = self.low(current.end);
             if current.seg.len() >= low {
                 return Ok(false);
             }
