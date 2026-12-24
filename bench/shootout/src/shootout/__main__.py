@@ -9,7 +9,7 @@ from pathlib import Path
 import jsonschema
 from benchcommon import files
 
-from shootout import client, failover, native, publish, run, versus
+from shootout import client, failover, native, publish, run, save, versus
 from shootout.layout import result_path, write_index
 from shootout.storages import STORAGES
 
@@ -229,6 +229,50 @@ def main(argv: list[str] | None = None) -> int:
     )
     versus_report.add_argument("result", type=Path)
 
+    save_cmd = commands.add_parser(
+        "save",
+        help="commits like those of a Plone site, in ZOE and in each rival",
+    )
+    save_cmds = save_cmd.add_subparsers(dest="action", required=True)
+    save_run = save_cmds.add_parser(
+        "run",
+        parents=[family],
+        help="run ZOE against each rival, write one result for each and print "
+        "its report",
+    )
+    save_run.add_argument(
+        "--rival",
+        nargs="+",
+        choices=save.RIVALS,
+        help="the rivals (default: all; relstorage and relstorage-hf only with a DSN)",
+    )
+    save_run.add_argument(
+        "--dsn",
+        default=os.environ.get("ZOE_BENCH_PG_DSN"),
+        help="the PostgreSQL DSN for relstorage and relstorage-hf, a database "
+        "that the run empties (default: $ZOE_BENCH_PG_DSN)",
+    )
+    save_run.add_argument(
+        "--cell",
+        nargs="+",
+        type=_save_cell,
+        help="run only these cells, as NAME:THREADS (default: all 4)",
+    )
+    save_run.add_argument(
+        "--pairs",
+        type=_positive,
+        default=save.Settings.pairs,
+        help="the pairs of each cell (default: %(default)s)",
+    )
+    save_run.add_argument(
+        "--keep-awake",
+        action="store_true",
+        help="keep the disk out of its power saving states with small reads "
+        "(Linux only)",
+    )
+    save_report = save_cmds.add_parser("report", help="print the cells of a result")
+    save_report.add_argument("result", type=Path)
+
     failover_cmd = commands.add_parser(
         "failover",
         parents=[family],
@@ -261,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
         return _failover(args)
     if args.command == "versus" and args.action == "run":
         return _versus(args, parser)
+    if args.command == "save":
+        return _save(args, parser)
     if args.command in FAMILIES:
         return _family(args, parser)
     if args.command == "index":
@@ -358,22 +404,65 @@ def _family(args, parser) -> int:
     return 0
 
 
-def _versus(args, parser) -> int:
-    """Run ZOE against each rival, write one result for each, and print its
-    report. Return 0 when ZOE is faster in each cell."""
+def _rivals(args, parser, known) -> list[str]:
+    """Return the rivals of a run: those of the options, else each one of
+    known that can run."""
     rivals = args.rival or [
-        name for name in versus.RIVALS if args.dsn or not STORAGES[name].needs_dsn
+        name for name in known if args.dsn or not STORAGES[name].needs_dsn
     ]
     needs_dsn = [name for name in rivals if STORAGES[name].needs_dsn]
     if needs_dsn and not args.dsn:
         parser.error(f"{' and '.join(needs_dsn)}: give --dsn or ZOE_BENCH_PG_DSN")
     if args.output and len(rivals) > 1:
         parser.error("--output takes the result of one --rival")
+    if not args.rival and not args.dsn:
+        print("relstorage and relstorage-hf skipped: no DSN", file=sys.stderr)
+    return rivals
+
+
+def _save(args, parser) -> int:
+    """Run the saves of ZOE against each rival, write one result for each, and
+    print its report, or report on a result. Return 0 when ZOE wins each
+    cell."""
+    schema = json.loads(save.SCHEMA.read_text())
+    if args.action == "report":
+        result = json.loads(args.result.read_text())
+        try:
+            jsonschema.validate(result, schema)
+        except jsonschema.ValidationError as error:
+            print(
+                f"{args.result} is not a result of the saves: {error.message}",
+                file=sys.stderr,
+            )
+            return 2
+        return save.report(result, sys.stdout)
+    if args.keep_awake and not hasattr(os, "O_DIRECT"):
+        parser.error("--keep-awake needs Linux")
+    code = 0
+    for name in _rivals(args, parser, save.RIVALS):
+        result = save.run(
+            name,
+            cells=args.cell or save.CELLS,
+            settings=save.Settings(pairs=args.pairs, keep_awake=args.keep_awake),
+            workdir=args.workdir,
+            machine=args.machine,
+            dsn=args.dsn,
+        )
+        jsonschema.validate(result, schema)
+        output = args.output or _stamped("save", result, f"-{name}")
+        files.write_json(output, result)
+        print(output, flush=True)
+        code |= save.report(result, sys.stdout)
+    return code
+
+
+def _versus(args, parser) -> int:
+    """Run ZOE against each rival, write one result for each, and print its
+    report. Return 0 when ZOE is faster in each cell."""
+    rivals = _rivals(args, parser, versus.RIVALS)
     for name in rivals:
         if refused := [c for c in args.cell or () if c not in versus.cells_of(name)]:
             parser.error(f"{name} cannot run the cell {refused[0]}")
-    if not args.rival and not args.dsn:
-        print("relstorage and relstorage-hf skipped: no DSN", file=sys.stderr)
     schema = json.loads(versus.SCHEMA.read_text())
     code = 0
     for name in rivals:
@@ -433,6 +522,14 @@ def _native_cell(text: str) -> native.Cell:
     if cell not in native.CELLS:
         raise argparse.ArgumentTypeError(f"not a cell of the native gate: {text}")
     return cell
+
+
+def _save_cell(text: str) -> save.Cell:
+    """Parse NAME:THREADS, a cell of the saves."""
+    for cell in save.CELLS:
+        if str(cell) == text:
+            return cell
+    raise argparse.ArgumentTypeError(f"not a cell of the saves: {text}")
 
 
 def _positive(text: str) -> int:

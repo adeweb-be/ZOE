@@ -101,8 +101,18 @@ def header(
     }
 
 
-def _disk(path: Path) -> dict | None:
-    """Describe the physical block device that holds path, if Linux shows it."""
+def disk_writes(path: Path) -> tuple[int, int] | None:
+    """Return the bytes written to the disk that holds path and its flushes,
+    since the start of the system. None when the system does not show them."""
+    device = _device(path)
+    fields = (_read(device / "stat") or "").split() if device else []
+    # The seventh field counts sectors of 512 bytes, the sixteenth flushes.
+    return (int(fields[6]) * 512, int(fields[15])) if len(fields) > 15 else None
+
+
+def _device(path: Path) -> Path | None:
+    """Return the physical block device that holds path in /sys, if Linux
+    shows it."""
     dev = os.stat(path).st_dev
     block = Path(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
     if not block.exists():
@@ -113,6 +123,14 @@ def _disk(path: Path) -> dict | None:
         device = slaves[0].resolve()
     if (device / "partition").exists():
         device = device.parent
+    return device
+
+
+def _disk(path: Path) -> dict | None:
+    """Describe the physical block device that holds path, if Linux shows it."""
+    device = _device(path)
+    if device is None:
+        return None
     model = _read(device / "device" / "model")
     rotational = _read(device / "queue" / "rotational")
     if model is None and rotational is None:

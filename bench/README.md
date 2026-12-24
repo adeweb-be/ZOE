@@ -18,6 +18,9 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench versus --rival filestorage --cell threads:1:1024` | a part of the comparison |
 | `just bench versus --reader zodb` | the comparison without the reader of ZOE, as in an application without `zoe.plone` |
 | `just bench versus report FILE` | the rows of a result of the comparison and their counts |
+| `just bench save` | commits like those of a Plone site, in ZOE and in `FileStorage`, ZEO and RelStorage; writes `target/bench/save/<started>-<rival>.json` for each rival |
+| `just bench save --rival filestorage --cell save:1` | a part of it |
+| `just bench save report FILE` | the cells of a result |
 | `just bench test` | the tests of the harness (the acceptance test of the baseline) and of `bench/common` |
 | `just bench test FILE...` | the tests of those files only |
 | `just bench client` | the client benchmark: `ZEO.ClientStorage` against the native client (see [The client benchmark](#the-client-benchmark)) |
@@ -157,6 +160,25 @@ Three facts limit what a ratio says:
 - The two storages take turns with no pause. Work that a storage does after its commits, such as the fold of the write-ahead log of ZOE or the autovacuum of PostgreSQL, can slow the next batch of the other storage.
 - PostgreSQL runs where the DSN says, with the settings that it has. Run it on the disk of the work directory, else the commits compare two disks. In a container, give it the network of the host (`--network host`): the published port of a container adds about 16 µs to each request, and `zoe serve` has no such port.
 - The time of a sync changes with the state of the disk. Compare the ratio and its interval, not the times of two runs.
+
+## The saves of a Plone site
+
+The commits of `just bench versus` change the same 100 neighbouring objects of a small store, or 10 objects of 100 KB, back to back. A save of a Plone site changes small objects at many places of a large store, and there is time before the next one. `just bench save` measures such commits against each rival of goal 2: `filestorage` meets `zoe`, and `zeo`, `relstorage` and `relstorage-hf` meet `zoe-native`. `shootout/save.py` and `shootout/saveworker.py` are the benchmark.
+
+| Cell | Objects of 1 KB that a commit changes |
+| --- | --- |
+| `save:1`, `save:16`: a save that updates the catalog itself | 135 |
+| `save-queued:1`, `save-queued:16`: a save that leaves the catalog to a queue | 30 |
+
+- **The commits.** The store holds 100,000 objects. Each of the 1 or 16 threads makes 120 commits in a run, each on objects at random places, and waits 50 to 150 ms after each one. A thread has a share of the objects of its own, so no commit has a conflict. An object is a record of about 1 KB of text; those of zodbshootout hold about 2.8 KB in the cells of 1 KB. The thread loads its objects before its first commit, and the time of a commit is that of `commit()` alone.
+- **The pauses are random**, and both storages of a pair get the same ones. ZOE folds a commit out of its log 5 s after it. With equal pauses, a slice of the fold starts at the same point between two commits for the whole run: on one machine, the 99th percentile of equal runs was then 7 ms in eight of ten runs, and 49 and 88 ms in the other two.
+- **One storage at a time.** A run is one storage alone, with its server when it has one. It ends when the storage is closed, so work after the commits, such as the fold of the write-ahead log of ZOE, never slows the other storage. PostgreSQL keeps running, so its own work after a run can fall into the next one.
+- **The pairs.** A pair is one run of each storage on the same objects, and the first storage changes from one pair to the next. `--pairs` gives their number, 10 by default. It is fixed before the run, so no early result stops it.
+- **The verdict.** The ratio of a pair is the time of the rival divided by the time of ZOE. ZOE wins a cell when the 95 % interval of the geometric mean of the ratios is above 1 for the median of the commits and for their mean. The mean counts the few commits that take long. The 95th and the 99th percentile and the longest commit are in the document and do not decide.
+- **The disk.** For each commit, the document holds the bytes and the flushes that the whole disk of the work directory got, from the start of a run until its storage is closed. Linux gives them; on another system they are null. The writes of another program count too, so run nothing beside it.
+- **The power saving of the disk.** The SSD of a laptop goes into a power saving state in the pauses between the commits, at some times and not at others, and then each commit also waits until it wakes up. On one machine, a write of 150 KB with a sync took 25 to 32 ms in that state, and 9 to 10 ms when small reads kept the disk awake. This time is the same for each storage, so it brings the ratios nearer to 1. `--keep-awake` reads 4 KB from the disk each millisecond, past the cache of the system, during the runs of both storages, as on a busy server. It needs Linux, and `keep_awake` in the document says if it ran.
+
+The settings of RelStorage, of the allocator and of the DSN are those of [the comparison](#the-comparison-with-the-other-storages). The document validates against [`schema/save.schema.json`](schema/save.schema.json). `just bench publish` does not take it.
 
 ## The client benchmark
 
