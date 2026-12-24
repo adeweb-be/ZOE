@@ -4616,6 +4616,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "twox-hash",
  "xxhash-rust",
  "zoe-core",
  "zoe-pickle",

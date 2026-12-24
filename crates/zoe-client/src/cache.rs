@@ -30,10 +30,12 @@ mod file;
 mod mapping;
 
 use std::fs::File;
+use std::hash::Hasher;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
+use twox_hash::XxHash3_64;
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 use zoe_core::{Oid, Tid};
 
@@ -87,6 +89,9 @@ const CODEC_RAW: u64 = 0;
 
 /// The words of the data that a hit copies at a time: 4 KiB.
 const BLOCK_WORDS: usize = 512;
+
+/// The length from which `DataHash` uses twox-hash.
+const LONG_HASH: usize = 4096;
 
 /// The fewest index slots.
 const MIN_SLOTS: u64 = 1024;
@@ -239,6 +244,40 @@ fn words_sum(words: &[u64]) -> u64 {
 
 fn align8(n: u64) -> u64 {
     n.div_ceil(8) * 8
+}
+
+/// The xxh3-64 hash of the data of an entry, block after block.
+///
+/// Two libraries give the same hash. twox-hash uses AVX2 when the processor
+/// has it, so it is faster for long data. xxhash-rust starts faster.
+enum DataHash {
+    Short(Xxh3Default),
+    Long(XxHash3_64),
+}
+
+impl DataHash {
+    /// Start the hash of `len` bytes.
+    fn new(len: usize) -> Self {
+        if len < LONG_HASH {
+            Self::Short(Xxh3Default::new())
+        } else {
+            Self::Long(XxHash3_64::new())
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Short(hasher) => hasher.update(data),
+            Self::Long(hasher) => hasher.write(data),
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        match self {
+            Self::Short(hasher) => hasher.digest(),
+            Self::Long(hasher) => hasher.finish(),
+        }
+    }
 }
 
 /// The checksum of the head of an entry: its first 8 words.
@@ -411,7 +450,7 @@ impl Cache {
         let Some(words) = self.map.words().get(at..at + len.div_ceil(8)) else {
             return false;
         };
-        let mut hasher = Xxh3Default::new();
+        let mut hasher = DataHash::new(len);
         let mut block = [0u8; BLOCK_WORDS * 8];
         let mut left = len;
         for chunk in words.chunks(BLOCK_WORDS) {
@@ -423,7 +462,7 @@ impl Cache {
             sink(data);
             left -= data.len();
         }
-        hasher.digest() == entry.data_sum && self.intact(entry.pos)
+        hasher.finish() == entry.data_sum && self.intact(entry.pos)
     }
 
     fn hash(&self, oid: u64) -> u64 {
@@ -964,7 +1003,7 @@ impl Cache {
     /// `append` checked that the ring holds the words.
     fn write_data(&self, at: usize, data: &[u8]) -> u64 {
         let words = &self.map.words()[at..at + data.len().div_ceil(8)];
-        let mut hasher = Xxh3Default::new();
+        let mut hasher = DataHash::new(data.len());
         for (block, words) in data.chunks(BLOCK_WORDS * 8).zip(words.chunks(BLOCK_WORDS)) {
             hasher.update(block);
             let (full, tail) = block.as_chunks::<8>();
@@ -977,7 +1016,7 @@ impl Cache {
                 words[full.len()].store(u64::from_le_bytes(bytes), Ordering::Relaxed);
             }
         }
-        hasher.digest()
+        hasher.finish()
     }
 
     /// Point the index at `pos` for `oid`. Take the slot of `oid`, else the
