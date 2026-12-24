@@ -464,6 +464,12 @@ impl Table {
         self.backlog.front().map(|commit| commit.published)
     }
 
+    /// Return the monotonic time of the publication of the newest commit
+    /// of the backlog.
+    pub(super) fn newest(&self) -> Option<Duration> {
+        self.backlog.back().map(|commit| commit.published)
+    }
+
     /// Return the newest version of `oid` before `tid` and at or before
     /// `p`, with its frame.
     pub(super) fn newest_before(&self, oid: Oid, tid: Tid, p: Tid) -> Option<(Tid, &[u8])> {

@@ -85,7 +85,7 @@ The record of one commit batch in a segment: a header with the epoch of its use,
 _Avoid_: log record, block
 
 **Fold**:
-The thread that writes the commits of the log into the tables, in slices, when the backlog reaches `fold_bytes`, when its oldest commit reaches `fold_age`, or on a request.
+The thread that writes the commits of the log into the tables, in slices, when the backlog reaches `fold_bytes` and the commits pause, when it reaches half of its bound, when its oldest commit reaches `fold_age`, or on a request.
 _Avoid_: checkpoint (that is a snapshot), flush, compaction
 
 **Slice**:

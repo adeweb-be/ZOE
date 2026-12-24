@@ -1,15 +1,19 @@
 //! The fold (ADR 0056, section 9): the thread that writes the commits of
 //! the backlog into the tables, in slices.
 //!
-//! The fold starts when the backlog reaches `fold_bytes`, when its oldest
-//! commit reaches `fold_age`, or on a request. A slice takes the oldest
-//! commits at or before the published tid, whole commits, up to
-//! `slice_bytes`. It takes no commit that waits for the confirmation of a
-//! standby (ADR 0075, section 3). It checks each frame, writes the frames
-//! as they are in one backend write, waits for the end of a log sync that
-//! runs, and commits with a sync. Then its commits leave the table, the
-//! segments whose entries are all folded retire, and the waiters wake. The
-//! fold also prepares the spares and grows the current segment.
+//! The fold starts when the oldest commit of the backlog reaches
+//! `fold_age`, on a request, or when the backlog reaches `fold_bytes`. For
+//! the size alone, it waits for a pause of the commits while the backlog is
+//! below half of its bound, because a commit takes longer during the sync of
+//! a slice.
+//!
+//! A slice takes the oldest commits at or before the published tid, whole
+//! commits, up to `slice_bytes`. It takes no commit that waits for the
+//! confirmation of a standby (ADR 0075, section 3). It checks each frame,
+//! writes the frames as they are in one backend write, waits for the end of
+//! a log sync that runs, and commits with a sync. Then its commits leave the
+//! table, the segments whose entries are all folded retire, and the waiters
+//! wake. The fold also prepares the spares and grows the current segment.
 //!
 //! The fold never takes the commit sequencer, and holds no lock across a
 //! write, a sync or a wait. A failed slice, a failed growth, or a panic of
@@ -38,6 +42,11 @@ use super::{Core, Ended};
 /// The wait of the fold when the backlog holds only commits that the
 /// leader did not publish yet.
 const UNPUBLISHED: Duration = Duration::from_millis(1);
+
+/// The time without a commit after which the fold of a backlog of
+/// `fold_bytes` starts. It is longer than the time between two commits of a
+/// series.
+const QUIET: Duration = Duration::from_millis(20);
 
 /// The pause after the first preparation of a spare that failed.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -198,35 +207,48 @@ fn remove_doomed(core: &Core) {
     }
 }
 
-/// Return `None` when a slice is due now, else the time until the oldest
-/// commit of the backlog reaches `fold_age`. When that commit waits for the
-/// confirmation of a standby, the confirmation wakes the fold.
+/// Return `None` when a slice is due now, else the time until the next look
+/// at the backlog: until its oldest commit reaches `fold_age`, or until a
+/// pause of the commits is `QUIET` long. A pause ends when the sync of a
+/// commit starts. When the oldest commit waits for the confirmation of a
+/// standby, the confirmation wakes the fold.
 fn due(core: &Core) -> Option<Duration> {
     if core.empty() {
         return Some(Duration::MAX);
     }
     let settings = &core.settings;
-    let (front, oldest) = {
+    let (front, oldest, newest) = {
         let table = core.read_table();
-        (table.front(), table.oldest())
+        (table.front(), table.oldest(), table.newest())
     };
-    let (Some(front), Some(oldest)) = (front, oldest) else {
+    let (Some(front), Some(oldest), Some(newest)) = (front, oldest, newest) else {
         return Some(Duration::MAX);
     };
     if core.holds(front) {
         return Some(Duration::MAX);
     }
-    if core.backlog_bytes() >= settings.fold_bytes {
-        return None;
-    }
     if front <= core.requests().target {
         return None;
     }
-    let age = core.clock.monotonic().saturating_sub(oldest);
-    settings
-        .fold_age
-        .checked_sub(age)
-        .filter(|left| !left.is_zero())
+    let now = core.clock.monotonic();
+    let left = |time: Duration, since: Duration| {
+        let left = time.saturating_sub(now.saturating_sub(since));
+        (!left.is_zero()).then_some(left)
+    };
+    let aged = left(settings.fold_age, oldest)?;
+    let backlog = core.backlog_bytes();
+    if backlog < settings.fold_bytes {
+        return Some(aged);
+    }
+    if backlog >= settings.backlog_bytes / 2 {
+        return None;
+    }
+    let quiet = if core.mark.runs() {
+        Some(QUIET)
+    } else {
+        left(QUIET, newest)
+    };
+    quiet.map(|quiet| quiet.min(aged))
 }
 
 /// Fold one slice: the oldest commits of the backlog at or before the

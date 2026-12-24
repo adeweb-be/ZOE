@@ -1847,6 +1847,81 @@ fn an_ephemeral_row_in_the_log_alone_reads_absent_after_its_expiry() {
     assert!(store.backlog_bytes() > 0, "the row left the log");
 }
 
+/// Settings under which the size of the backlog alone starts the fold: at
+/// 64 KiB in a pause of the commits, and at 512 KiB without one.
+fn by_size() -> WriteLog {
+    WriteLog {
+        fold_bytes: 64 << 10,
+        slice_bytes: 32 << 10,
+        backlog_bytes: 1 << 20,
+        fold_age: HOUR,
+        ..WriteLog::default()
+    }
+}
+
+/// The pause of the commits that the fold waits for.
+const QUIET: Duration = Duration::from_millis(20);
+
+/// Give the fold thread the time to run, and check that no commit left the
+/// backlog, which holds `bytes`.
+fn assert_no_fold(store: &Store, bytes: u64) {
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(store.backlog_bytes(), bytes, "the fold ran");
+}
+
+#[test]
+fn a_fold_by_size_waits_for_a_pause_of_the_commits() {
+    let metered = MeteredVfs::default();
+    let clock = HeldClock::default();
+    let store = Store::open_full(metered.clone(), clock.clone(), options(by_size())).unwrap();
+    commit_new(&store, 50, 2 << 10);
+    let bytes = store.backlog_bytes();
+    assert!(bytes >= 64 << 10);
+    assert_no_fold(&store, bytes);
+
+    // A commit whose sync runs is not a pause, whatever its length.
+    clock.advance(QUIET - Duration::from_millis(1));
+    thread::scope(|scope| {
+        let held = metered.meter.hold_log();
+        let writer = scope.spawn(|| commit_new(&store, 1, 2 << 10));
+        testing::wait_until(|| metered.meter.log_gate.waiting() > 0);
+        clock.advance(10 * QUIET);
+        assert_no_fold(&store, bytes);
+        drop(held);
+        writer.join().unwrap();
+    });
+    let bytes = store.backlog_bytes();
+    assert_no_fold(&store, bytes);
+
+    // The fold goes on until the size is below the setting.
+    clock.advance(QUIET);
+    testing::wait_until(|| store.backlog_bytes() < 64 << 10);
+}
+
+#[test]
+fn a_fold_by_size_does_not_wait_when_the_backlog_is_half_full() {
+    let vfs = MemVfs::new();
+    let clock = HeldClock::default();
+    let store = Store::open_full(vfs, clock, options(by_size())).unwrap();
+    // The time stands still, so the commits come without a pause.
+    commit_new(&store, 300, 2 << 10);
+    testing::wait_until(|| store.backlog_bytes() < 512 << 10);
+    let bytes = store.backlog_bytes();
+    assert!(bytes >= (512 - 32 - 4) << 10, "{bytes} bytes");
+    assert_no_fold(&store, bytes);
+}
+
+#[test]
+fn a_fold_by_age_does_not_wait_for_a_pause() {
+    let clock = HeldClock::default();
+    let store = Store::open_full(MemVfs::new(), clock.clone(), options(by_size())).unwrap();
+    commit_new(&store, 50, 2 << 10);
+    clock.advance(HOUR);
+    commit_new(&store, 1, 2 << 10);
+    // The slices take the old commits. The last commit can go with them.
+    testing::wait_until(|| store.backlog_bytes() < 4 << 10);
+}
+
 #[test]
 fn an_idle_store_folds_by_age() {
     let vfs = MemVfs::new();
