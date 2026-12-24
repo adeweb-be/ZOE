@@ -23,7 +23,10 @@ zodbshootout does. That work is not timed.
 
 A batch runs a number of transactions in a row in each worker, as the
 inner loops of zodbshootout do, and gives the time of each worker for all
-of them.
+of them. A worker starts its clock when its thread runs, so its time does not
+hold its wait for the GIL before that. With `wall`, the time of each worker
+is the wall time of the process: from the start of its workers to the end of
+the last one.
 
 The driver sends one command at a time. The process answers each one with
 `("ok", value)`, or with `("error", traceback)`, and then it stops.
@@ -67,12 +70,15 @@ def main(pipe, config: str, workers: list[int], concurrency: int, objects: int, 
                 threads = [_Worker(db, data, worker) for worker in workers]
                 pipe.send(("ok", None))
             elif command == "batch":
-                scenario, transactions = args
+                scenario, transactions, wall = args
                 totals = [0.0] * len(threads)
                 for _ in range(transactions):
                     if scenario in ("read_cold", "read_warm"):
                         _clear_caches(db)
+                    begin = time.perf_counter()
                     times = _batch(threads, scenario)
+                    if wall:
+                        times = [time.perf_counter() - begin] * len(times)
                     totals = [a + b for a, b in zip(totals, times, strict=True)]
                 pipe.send(("ok", totals))
             else:
