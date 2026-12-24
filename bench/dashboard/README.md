@@ -17,12 +17,14 @@ results/client/<machine>/<python>/<started>-<commit>.json
 results/plone/<machine>/<python>/<fixture>/<started>-<commit>.json
 results/catalog/<machine>/<fixture>/<started>-<commit>.json
 results/vectors/<machine>/<fixture>/<started>-<commit>.json
+results/versus/<machine>/<python>/<rival>/<started>-<commit>.json
 ```
 
 | Family | What it measures | Command | Schema |
 | --- | --- | --- | --- |
 | `shootout` | zodbshootout against each storage (B1) | `just bench` | [`results.schema.json`](https://github.com/adeweb-be/ZOE/blob/main/bench/schema/results.schema.json) |
 | `native` | the native gate: `zoe serve` through the native client against ZEO 6 | `just bench native` | [`native.schema.json`](https://github.com/adeweb-be/ZOE/blob/main/bench/schema/native.schema.json) |
+| `versus` | ZOE against one rival, `FileStorage` or RelStorage on PostgreSQL, with the method of the native gate | `just bench versus` | [`versus.schema.json`](https://github.com/adeweb-be/ZOE/blob/main/bench/schema/versus.schema.json) |
 | `client` | the client benchmark: `ZEO.ClientStorage` against the native client (B7) | `just bench client` | [`client.schema.json`](https://github.com/adeweb-be/ZOE/blob/main/bench/schema/client.schema.json) |
 | `plone` | the Plone end-to-end benchmark, one summary per campaign and fixture (B5) | `just bench plone report --json` | [`plone.schema.json`](https://github.com/adeweb-be/ZOE/blob/main/bench/schema/plone.schema.json) |
 | `catalog` | the catalog mirror and the text index of `zoe serve` on a catalog fixture, through the protocol (`zoe-bench catalog`) | `just bench catalog` | [`catalog.schema.json`](https://github.com/adeweb-be/ZOE/blob/main/bench/schema/catalog.schema.json) |
@@ -40,11 +42,11 @@ results/vectors/<machine>/<fixture>/<started>-<commit>.json
 
 | Key | Holds |
 | --- | --- |
-| `family` | `shootout`, `native`, `client`, `plone`, `catalog` or `vectors` |
+| `family` | `shootout`, `native`, `client`, `plone`, `catalog`, `vectors` or `versus` |
 | `path` | the path of the document under the root of this repository |
 | `machine` | the name of the machine |
 | `python` | the short name of the Python build; null for `catalog` and `vectors` |
-| `stacks` | what the document compares: the storage (`shootout`), the storages of its cells (`native`), the clients of its rows (`client`), its stacks (`plone`), `zoe` (`catalog` and `vectors`) |
+| `stacks` | what the document compares: the storage (`shootout`), the storages of its cells (`native`), the rival and the storage of ZOE (`versus`), the clients of its rows (`client`), its stacks (`plone`), `zoe` (`catalog` and `vectors`) |
 | `fixture` | the name of the fixture for `plone`, `catalog` and `vectors`, else null |
 | `scenarios` | its scenarios, or the workloads of the client benchmark |
 | `started` | the start of the run, ISO 8601 in UTC |
@@ -61,6 +63,8 @@ just bench showcase --plan                                  # the set and its es
 just bench showcase                                         # B5, the native gate, the client benchmark
 just bench publish target/bench/showcase/<started> CHECKOUT
 just bench publish target/bench/results/results/<machine>/<python>/<storage> CHECKOUT
+just bench versus                                           # writes target/bench/versus/<started>-<rival>.json
+just bench publish target/bench/versus CHECKOUT
 just bench catalog                                          # writes target/bench/catalog/<started>.json
 just bench publish target/bench/catalog/<started>.json CHECKOUT
 just bench vectors                                          # writes target/bench/vectors/results/<started>-<scenario>.json
@@ -77,6 +81,7 @@ just bench publish target/bench/vectors/results CHECKOUT
 - For each family of tables, the page shows the latest document (for B5 and the catalog, the latest of each fixture; for the retrieval benchmark, the latest of each fixture and scenario), and a selector gives the earlier ones. zodbshootout shows every run.
 - **Plone end-to-end (B5).** Each stack with what it turns on: the server, the client, the backends of `zoe.plone`, the switches and the merge policy. One table per scenario, with one group of rows per step and one row per stack: the ok operations per second, p50, p95 and p99, the `ConflictError`s per 1,000 operations, the first-attempt successes, the exhausted retries, the CPU per operation of Zope and of the server, the store KB written per operation, the objects loaded and stored per second, and the verdict of the verification. Below each number of a stack other than `zeo`: its ratio, the number of the stack divided by the number of `zeo` in the same step. For `edit` and `create-spread`, a chart of the users against the operations per second and against the `ConflictError`s per 1,000 operations.
 - **Native gate.** Each cell and scenario with its ratio `t(zeo) / t(zoe-native)` (above 1, zoe-native is faster), its interval and its verdict, as the document holds them. A dash marks a result that the document does not hold.
+- **FileStorage and RelStorage.** One table for each rival, with the columns of the native gate. The latest document of each rival.
 - **Client benchmark.** Each row of the document.
 - **Catalog.** Each scenario of the run with its numbers, and one table for each set of cells: the connections, the queries, the answered queries, p50, p99 and the longest latency of the answered queries, the answered queries per second, and the replies `f` (refusals) and `e` (errors) by reason. Below each scenario, the memory of `zoe serve` and the gauges of the mirror after it.
 - **Retrieval.** For each fixture and scenario of `just bench vectors`, the numbers of the latest document: for `agree`, the measures of each prefilter; for `quality`, the nDCG at 10, the recall at 100 and the errors of each mode, the difference of `hybrid` and `bm25` with its interval and its verdict, the counts and the hit rate of the answer cache, and the nearest questions; for `lag` and `asof`, their numbers and their B5 load.

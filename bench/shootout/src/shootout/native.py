@@ -45,8 +45,10 @@ from typing import TextIO
 from shootout import KB, check_cold_loads, environment, gil, publish
 from shootout.nativeworker import main as worker_main
 from shootout.storages import (
+    COUNTS_COLD_LOADS,
     STORAGES,
     admin_address,
+    reset_database,
     server_loads,
     server_versions,
     zconfig,
@@ -148,22 +150,24 @@ def transactions_for(seconds: float) -> int:
     return max(1, min(MAX_TRANSACTIONS, math.ceil(BATCH_SECONDS / seconds)))
 
 
-def order(number: int) -> tuple[str, str]:
+def order(number: int, storages: tuple[str, str] = PAIR) -> tuple[str, str]:
     """Return the storages of pair number, in the order that they run."""
-    return PAIR if number % 2 == 0 else PAIR[::-1]
+    return storages if number % 2 == 0 else storages[::-1]
 
 
-def ratios(pairs: list[dict]) -> list[float]:
-    """Return the ratio `t_zeo / t_zoe` of each pair."""
-    return [p["seconds"][BASELINE] / p["seconds"][STORAGE] for p in pairs]
+def ratios(pairs: list[dict], storages: tuple[str, str] = PAIR) -> list[float]:
+    """Return the ratio `t_zeo / t_zoe` of each pair: the time of the first
+    of storages divided by the time of the second."""
+    baseline, storage = storages
+    return [p["seconds"][baseline] / p["seconds"][storage] for p in pairs]
 
 
-def outcome(pairs: list[dict]) -> dict:
+def outcome(pairs: list[dict], storages: tuple[str, str] = PAIR) -> dict:
     """Return the verdict of the pairs of a scenario for its entry in the
     result: the ratio and its interval as `decide` gives them, None for a
     value that is not finite, and the verdict. So a reader of the result
     does not apply the rule again."""
-    v = decide(ratios(pairs), LEVEL, MIN_PAIRS)
+    v = decide(ratios(pairs, storages), LEVEL, MIN_PAIRS)
 
     def finite(value: float) -> float | None:
         return value if math.isfinite(value) else None
@@ -187,47 +191,77 @@ def run(
 
     The function prints the row of each scenario when it ends.
     """
+    head, entries = measure(PAIR, cells, scenarios, SOFTWARE, workdir, machine, out)
+    return head | {"cells": entries}
+
+
+def measure(
+    storages: tuple[str, str],
+    cells,
+    scenarios,
+    software: tuple[str, ...],
+    workdir: Path | None,
+    machine: str | None,
+    out: TextIO,
+    dsn: str | None = None,
+) -> tuple[dict, list[dict]]:
+    """Run cells and scenarios on a pair of storages, the baseline first.
+
+    Return the head of the result document with the rule, and one entry
+    per cell. RelStorage needs dsn, a database that this function empties.
+    The function prints the row of each scenario when it ends.
+    """
     workdir = Path(workdir or tempfile.gettempdir())
     workdir.mkdir(parents=True, exist_ok=True)
     started = datetime.datetime.now(datetime.UTC)
     clock = time.monotonic()
     root = Path(tempfile.mkdtemp(prefix="native-", dir=workdir))
-    _header(out)
+    _header(out, storages)
     entries = [
-        _cell(cell, scenarios, root / str(cell).replace(":", "-"), out)
+        _cell(cell, scenarios, root / str(cell).replace(":", "-"), out, storages, dsn)
         for cell in cells
     ]
     shutil.rmtree(root)
-    versions = environment.software(SOFTWARE) | server_versions(STORAGES[STORAGE], None)
+    versions = environment.software(software)
+    for name in storages:
+        versions |= server_versions(STORAGES[name], dsn)
     seconds = round(time.monotonic() - clock, 3)
     head = environment.header(
         SCHEMA_VERSION, workdir, machine, versions, started, seconds=seconds
     )
-    return head | {
-        "rule": {
-            "min_pairs": MIN_PAIRS,
-            "max_pairs": MAX_PAIRS,
-            "max_seconds": MAX_SECONDS,
-            "level": LEVEL,
-            "batch_seconds": BATCH_SECONDS,
-            "max_transactions": MAX_TRANSACTIONS,
-        },
-        "cells": entries,
+    rule = {
+        "min_pairs": MIN_PAIRS,
+        "max_pairs": MAX_PAIRS,
+        "max_seconds": MAX_SECONDS,
+        "level": LEVEL,
+        "batch_seconds": BATCH_SECONDS,
+        "max_transactions": MAX_TRANSACTIONS,
     }
+    return head | {"rule": rule}, entries
 
 
-def _cell(cell: Cell, scenarios, directory: Path, out: TextIO) -> dict:
+def _cell(
+    cell: Cell,
+    scenarios,
+    directory: Path,
+    out: TextIO,
+    storages: tuple[str, str] = PAIR,
+    dsn: str | None = None,
+) -> dict:
     """Run the scenarios of one cell, and return its entry."""
-    records = {name: directory / f"gil-{name}" for name in PAIR}
+    records = {name: directory / f"gil-{name}" for name in storages}
     with contextlib.ExitStack() as stack:
         groups = {}
-        for name in PAIR:
+        for name in storages:
             store = directory / name
             store.mkdir(parents=True)
             records[name].mkdir()
-            config = stack.enter_context(zconfig(STORAGES[name], store, None))
+            reset_database(STORAGES[name], dsn)
+            config = stack.enter_context(zconfig(STORAGES[name], store, dsn))
             groups[name] = stack.enter_context(_Group(config, cell, records[name]))
-        admin = admin_address(directory / STORAGE)
+        admin = None
+        if storages[1] in COUNTS_COLD_LOADS:
+            admin = admin_address(directory / storages[1])
         for group in groups.values():
             group.populate()
         entries = []
@@ -235,14 +269,13 @@ def _cell(cell: Cell, scenarios, directory: Path, out: TextIO) -> dict:
             transactions, pairs = _pairs(groups, cell, scenario, admin)
             entries.append(
                 {"name": scenario, "transactions": transactions, "pairs": pairs}
-                | outcome(pairs)
+                | outcome(pairs, storages)
             )
-            print(
-                _row(cell, cell.objects, scenario, pairs, MIN_PAIRS, LEVEL)[0],
-                file=out,
-                flush=True,
+            row, _ = _row(
+                cell, cell.objects, scenario, pairs, MIN_PAIRS, LEVEL, storages
             )
-    workers = {name: gil.read(records[name]) for name in PAIR}
+            print(row, file=out, flush=True)
+    workers = {name: gil.read(records[name]) for name in storages}
     for name, found in workers.items():
         if not found:
             raise RuntimeError(f"no process of {name} in {cell} wrote its GIL record")
@@ -256,27 +289,31 @@ def _cell(cell: Cell, scenarios, directory: Path, out: TextIO) -> dict:
     }
 
 
-def _pairs(groups, cell: Cell, scenario: str, admin: str) -> tuple[int, list[dict]]:
+def _pairs(
+    groups, cell: Cell, scenario: str, admin: str | None
+) -> tuple[int, list[dict]]:
     """Run the pairs of one scenario until the rule stops them.
 
-    Return the transactions of each batch and the pairs.
+    Return the transactions of each batch and the pairs. With admin, the
+    address of a server that counts its loads, check the loads of read_cold.
     """
-    cold = scenario == "read_cold"
+    storages = tuple(groups)
+    cold = scenario == "read_cold" and admin is not None
     if cold:
         before = server_loads(admin)
     # The warmup pair primes the caches of read_hot and the first commit.
     # Its slower storage sets the transactions of a batch, the same for
     # both storages.
-    slowest = max(groups[name].batch(scenario, 1) for name in PAIR)
+    slowest = max(groups[name].batch(scenario, 1) for name in storages)
     transactions = transactions_for(slowest)
     pairs = []
     start = time.monotonic()
     while True:
-        names = order(len(pairs))
+        names = order(len(pairs), storages)
         seconds = {name: groups[name].batch(scenario, transactions) for name in names}
         pairs.append({"first": names[0], "seconds": seconds})
         if (
-            decide(ratios(pairs), LEVEL, MIN_PAIRS).verdict
+            decide(ratios(pairs, storages), LEVEL, MIN_PAIRS).verdict
             or len(pairs) >= MAX_PAIRS
             or time.monotonic() - start >= MAX_SECONDS
         ):
@@ -284,7 +321,7 @@ def _pairs(groups, cell: Cell, scenario: str, admin: str) -> tuple[int, list[dic
     if cold:
         reads = 1 + len(pairs) * transactions
         read = reads * cell.concurrency * cell.objects
-        check_cold_loads(STORAGE, read, server_loads(admin) - before)
+        check_cold_loads(storages[1], read, server_loads(admin) - before)
     return transactions, pairs
 
 
@@ -380,17 +417,25 @@ class _Group:
 
 
 ROW = "{:<10} {:<9} {:>3} {:>7} {:>10} {:>10} {:>6} {:>13} {:>5}  {}"
+# The heads of the columns of times whose storages have a long name.
+SHORT = {
+    "zoe-native": "zoe",
+    "filestorage": "fs",
+    "relstorage": "rs",
+    "relstorage-hf": "rs-hf",
+}
 
 
-def _header(out: TextIO) -> None:
+def _header(out: TextIO, storages: tuple[str, str] = PAIR) -> None:
+    baseline, storage = (SHORT.get(name, name) for name in storages)
     print(
         ROW.format(
             "scenario",
             "mode",
             "c",
             "size",
-            "zeo us",
-            "zoe us",
+            f"{baseline} us",
+            f"{storage} us",
             "ratio",
             f"{LEVEL:.0%} interval",
             "pairs",
@@ -401,12 +446,20 @@ def _header(out: TextIO) -> None:
     )
 
 
-def _row(cell, objects: int, scenario: str, pairs, least: int, level: float):
+def _row(
+    cell,
+    objects: int,
+    scenario: str,
+    pairs,
+    least: int,
+    level: float,
+    storages: tuple[str, str] = PAIR,
+):
     """Return the row of a scenario and its verdict: pass, FAIL or UNDECIDED.
 
     The times are the medians per object of the slowest worker, in µs.
     """
-    v = decide(ratios(pairs), level, least)
+    v = decide(ratios(pairs, storages), level, least)
     verdict = {"pass": "pass", "fail": "FAIL"}.get(v.verdict, "UNDECIDED")
 
     def median(name):
@@ -417,8 +470,8 @@ def _row(cell, objects: int, scenario: str, pairs, least: int, level: float):
         cell.mode,
         cell.concurrency,
         cell.object_size,
-        f"{median(BASELINE):.1f}",
-        f"{median(STORAGE):.1f}",
+        f"{median(storages[0]):.1f}",
+        f"{median(storages[1]):.1f}",
         f"{v.ratio:.2f}",
         f"{v.low:.2f}-{v.high:.2f}",
         len(pairs),
@@ -433,7 +486,6 @@ def report(result: dict, out: TextIO) -> int:
     Every scenario of every cell of the gate set counts. A scenario that the
     result does not hold is missing, and fails the gate.
     """
-    rule = result["rule"]
     python = environment.python_tag(result["python"])
     run = result["run"]
     print(
@@ -441,14 +493,35 @@ def report(result: dict, out: TextIO) -> int:
         f"commit {run['commit'] or 'unknown'}, {run['seconds']:.0f} s",
         file=out,
     )
+    counts = rows(result["cells"], result["rule"], CELLS, out)
+    passed = counts["pass"] == len(CELLS) * len(SCENARIOS)
+    print(
+        f"gate {'passed' if passed else 'failed'}: {STORAGE} faster than "
+        f"{BASELINE} on {python} in each cell; {len(CELLS) * len(SCENARIOS)} "
+        f"cells, {counts['FAIL']} slower, {counts['UNDECIDED']} undecided, "
+        f"{counts['missing']} missing",
+        file=out,
+    )
+    return 0 if passed else 1
+
+
+def rows(
+    entries: list[dict],
+    rule: dict,
+    cells,
+    out: TextIO,
+    storages: tuple[str, str] = PAIR,
+) -> dict[str, int]:
+    """Print the row of each scenario of cells that entries hold. Return
+    the count of each verdict, and of the scenarios that are missing."""
     found = {}
-    for entry in result["cells"]:
+    for entry in entries:
         cell = Cell(entry["mode"], entry["concurrency"], entry["object_size"])
         for scenario in entry["scenarios"]:
             found[cell, scenario["name"]] = (entry["objects_per_transaction"], scenario)
-    _header(out)
+    _header(out, storages)
     counts = {"pass": 0, "FAIL": 0, "UNDECIDED": 0, "missing": 0}
-    for cell in CELLS:
+    for cell in cells:
         for scenario in SCENARIOS:
             if (cell, scenario) not in found:
                 # The summary counts a missing scenario. A run of some cells
@@ -463,15 +536,8 @@ def report(result: dict, out: TextIO) -> int:
                 entry["pairs"],
                 rule["min_pairs"],
                 rule["level"],
+                storages,
             )
             counts[verdict] += 1
             print(row, file=out)
-    passed = counts["pass"] == len(CELLS) * len(SCENARIOS)
-    print(
-        f"gate {'passed' if passed else 'failed'}: {STORAGE} faster than "
-        f"{BASELINE} on {python} in each cell; {len(CELLS) * len(SCENARIOS)} "
-        f"cells, {counts['FAIL']} slower, {counts['UNDECIDED']} undecided, "
-        f"{counts['missing']} missing",
-        file=out,
-    )
-    return 0 if passed else 1
+    return counts

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ZOE benchmarks</title>
-<meta name="description" content="The published benchmark results of ZOE against ZEO 6: the Plone end-to-end benchmark, the native gate, the client benchmark, the catalog benchmark, the retrieval benchmark and zodbshootout.">
+<meta name="description" content="The published benchmark results of ZOE against ZEO 6, FileStorage and RelStorage: the Plone end-to-end benchmark, the native gate, the comparison with the other storages, the client benchmark, the catalog benchmark, the retrieval benchmark and zodbshootout.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232a78d6'/%3E%3Cpath d='M3 12l3-4 3 2 4-6' stroke='%23fff' stroke-width='1.6' fill='none'/%3E%3C/svg%3E">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" integrity="sha512-CQBWl4fJHWbryGE+Pc7UAxWMUMNMWzWxF4SQo9CgkJIN1kx6djDQZjh3Y8SZ1d+6I+1zze6Z7kHXO7q3UyZAWw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
@@ -203,10 +203,11 @@
 <main>
   <header>
     <h1>ZOE benchmarks</h1>
-    <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
+    <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6, FileStorage and RelStorage. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
     <nav class="toc" aria-label="Sections">
       <a href="#plone">Plone end-to-end</a>
       <a href="#native">Native gate</a>
+      <a href="#versus">FileStorage and RelStorage</a>
       <a href="#client">Client benchmark</a>
       <a href="#catalog">Catalog</a>
       <a href="#vectors">Retrieval</a>
@@ -233,6 +234,12 @@
     <h2>Native gate</h2>
     <p class="note">zoe serve through the native client (zoe-native) against ZEO 6 through ZEO.ClientStorage (zeo), in alternating batches of the same work.</p>
     <div id="native-body"></div>
+  </section>
+
+  <section class="family" id="versus" hidden>
+    <h2>FileStorage and RelStorage</h2>
+    <p class="note">ZOE against the other storages, in alternating batches of the same work, with the method of the native gate. In the process of the application, zoe meets FileStorage. zoe serve through the native client (zoe-native) meets RelStorage on PostgreSQL, with history (relstorage) and without (relstorage-hf). One result per rival.</p>
+    <div id="versus-body"></div>
   </section>
 
   <section class="family" id="client" hidden>
@@ -273,7 +280,7 @@
       <p>In a checkout of the ZOE repository, inside <code>devenv shell</code>, one command runs the published set on one machine: B5 on the fixtures <code>small</code> and <code>medium</code> with the stacks <code>zeo</code> and <code>zoe-native-qi-kv</code>, the native gate and the client benchmark. It resumes after a stop.</p>
       <pre><code>just bench showcase --plan    # each run of the set and its estimate; runs nothing
 just bench showcase           # writes target/bench/showcase/&lt;started&gt;/</code></pre>
-      <p>zodbshootout runs on its own: <code>just bench</code> writes <code>target/bench/results</code>. The catalog benchmark too: <code>just bench catalog</code> runs its default set on <code>catalog-1m</code> and writes <code>target/bench/catalog/&lt;started&gt;.json</code>. And the retrieval benchmark: <code>just bench vectors</code> writes one document for each scenario to <code>target/bench/vectors/results</code>. Then <code>just bench publish</code> checks each document and copies it into a checkout of the results repository, with this page:</p>
+      <p>zodbshootout runs on its own: <code>just bench</code> writes <code>target/bench/results</code>. The comparison with FileStorage and RelStorage too: <code>just bench versus</code> writes one document for each rival to <code>target/bench/versus</code>. The catalog benchmark too: <code>just bench catalog</code> runs its default set on <code>catalog-1m</code> and writes <code>target/bench/catalog/&lt;started&gt;.json</code>. And the retrieval benchmark: <code>just bench vectors</code> writes one document for each scenario to <code>target/bench/vectors/results</code>. Then <code>just bench publish</code> checks each document and copies it into a checkout of the results repository, with this page:</p>
       <pre><code>just bench publish target/bench/showcase/&lt;started&gt; CHECKOUT</code></pre>
       <p>It takes only a full run of a clean tree at a commit of <code>main</code>, and for B5 only verified runs. It never commits and never pushes. The harness and what it measures: <a href="https://github.com/adeweb-be/ZOE/blob/main/bench/README.md">bench/README.md</a>.</p>
     </div>
@@ -290,7 +297,7 @@ import { load, BASELINE, COLUMNS, CURVES } from "./data.js";
 
 const COMMIT_URL = "https://github.com/adeweb-be/ZOE/commit/";
 const DASH = "–";
-const FAMILIES = ["plone", "native", "client", "catalog", "vectors", "shootout"];
+const FAMILIES = ["plone", "native", "versus", "client", "catalog", "vectors", "shootout"];
 // The colour slot of each stack and storage. A colour follows its name.
 const SLOT = {
   "zoe-native": 1,
@@ -562,7 +569,7 @@ function methodBlock(document) {
 // One block per group of documents: the latest document, and a selector of
 // the earlier ones.
 function groupBlock(group, title, render) {
-  const key = JSON.stringify([group.family, group.machine, group.python, group.fixture, group.scenario ?? null]);
+  const key = JSON.stringify([group.family, group.machine, group.python, group.fixture, group.scenario ?? group.rival ?? null]);
   const paths = [group.latest, ...group.earlier];
   const select = h("select", { "aria-label": `Run of ${title}` });
   paths.forEach((path, at) => {
@@ -703,11 +710,14 @@ function renderPlone(machine, python) {
     : [empty("plone")]));
 }
 
-function nativeDocument(document) {
+// The table of a pair of storages: the native gate, or a comparison. The
+// stacks of the document are the baseline and the storage of ZOE.
+function pairDocument(document) {
+  const [baseline, storage] = document.stacks;
   const rule = document.method.rule ?? {};
   const head = h("thead", {}, h("tr", {},
     h("th", { scope: "col" }, "scenario"),
-    h("th", { scope: "col" }, "ratio t(zeo) / t(zoe-native)"),
+    h("th", { scope: "col" }, `ratio t(${baseline}) / t(${storage})`),
     h("th", { scope: "col" }, "low"),
     h("th", { scope: "col" }, "high"),
     h("th", { scope: "col" }, "verdict")));
@@ -732,7 +742,7 @@ function nativeDocument(document) {
   return h("div", {},
     runLine(document),
     h("p", { class: "note" },
-      "The ratio is the time of zeo divided by the time of zoe-native for the same work, as the geometric mean over the pairs of a scenario: above 1, zoe-native is faster; below 1, zeo is faster. ",
+      `The ratio is the time of ${baseline} divided by the time of ${storage} for the same work, as the geometric mean over the pairs of a scenario: above 1, ${storage} is faster; below 1, ${baseline} is faster. `,
       `low and high bound its interval at the level of the rule (${num(rule.level, 100)} %). `,
       `With at least ${num(rule.min_pairs)} pairs, a scenario passes when low is above 1 and fails when high is below 1; else it is undecided. `,
       "These are the numbers of the document. A dash marks a number that the document does not hold."),
@@ -742,8 +752,14 @@ function nativeDocument(document) {
 function renderNative(machine, python) {
   const groups = groupsOf("native", machine, python);
   $("native-body").replaceChildren(...(groups.length
-    ? groups.map((group) => groupBlock(group, `${group.machine} · ${group.python}`, nativeDocument))
+    ? groups.map((group) => groupBlock(group, `${group.machine} · ${group.python}`, pairDocument))
     : [empty("native")]));
+}
+function renderVersus(machine, python) {
+  const groups = groupsOf("versus", machine, python);
+  $("versus-body").replaceChildren(...(groups.length
+    ? groups.map((group) => groupBlock(group, `Against ${group.rival}`, pairDocument))
+    : [empty("versus")]));
 }
 
 const text = (value) => value ?? DASH;
@@ -1142,6 +1158,7 @@ function render() {
   writeStored("zoe-bench-python", python);
   renderPlone(machine, python);
   renderNative(machine, python);
+  renderVersus(machine, python);
   renderClient(machine, python);
   renderCatalog(machine);
   renderVectors(machine);

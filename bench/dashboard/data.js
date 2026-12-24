@@ -33,7 +33,7 @@ export const CURVES = ["edit", "create-spread"];
 
 // The families of the tables. The page shows the latest document of each
 // group, and a selector gives the earlier ones.
-export const SELECTED = ["native", "client", "plone", "catalog", "vectors"];
+export const SELECTED = ["native", "versus", "client", "plone", "catalog", "vectors"];
 
 // The families whose groups have a fixture.
 const FIXTURED = ["plone", "catalog", "vectors"];
@@ -46,6 +46,7 @@ const SCENARIOED = ["vectors"];
 const METHOD = {
   shootout: ["machine", "python", "software", "run"],
   native: ["machine", "python", "software", "run", "rule"],
+  versus: ["machine", "python", "software", "run", "rule"],
   client: ["machine", "python", "software", "run"],
   plone: [
     "machine",
@@ -93,7 +94,9 @@ function describe(entry, source) {
     document.tables = ploneTables(source);
     document.series = ploneSeries(source);
   } else if (entry.family === "native") {
-    document.cells = nativeCells(source);
+    document.cells = pairCells(source.cells);
+  } else if (entry.family === "versus") {
+    document.cells = pairCells(source.versus.cells);
   } else if (entry.family === "client") {
     document.rows = source.rows;
   } else if (entry.family === "catalog") {
@@ -184,11 +187,12 @@ function ploneSeries(source) {
   return series;
 }
 
-// One entry per cell and scenario. The result of a scenario comes from the
-// document: the page applies no rule of the gate.
-function nativeCells(source) {
+// One entry per cell and scenario of the native gate or of a comparison. The
+// result of a scenario comes from the document: the page applies no rule of
+// the gate.
+function pairCells(measured) {
   const cells = [];
-  for (const cell of source.cells) {
+  for (const cell of measured) {
     for (const scenario of cell.scenarios) {
       let verdict = null;
       if ("verdict" in scenario) verdict = scenario.verdict ?? "undecided";
@@ -284,9 +288,10 @@ function shootoutCharts(entries, sources) {
 }
 
 // One group per family of SELECTED, machine, Python build and, for plone,
-// catalog and vectors, fixture, and for vectors the scenarios: the newest
-// document and the others, newest first. A catalog document and a vectors
-// document have no Python build: their python is null.
+// catalog and vectors, fixture, for vectors the scenarios, and for versus the
+// rival, the first of its stacks: the newest document and the others, newest
+// first. A catalog document and a vectors document have no Python build:
+// their python is null.
 function selection(entries) {
   const groups = new Map();
   for (const entry of entries) {
@@ -296,10 +301,13 @@ function selection(entries) {
     const scenarios = SCENARIOED.includes(entry.family) ? (entry.scenarios ?? []).join(" ") : null;
     const parts = [entry.family, entry.machine, python, fixture];
     if (scenarios !== null) parts.push(scenarios);
+    const rival = entry.family === "versus" ? entry.stacks[0] : null;
+    if (rival !== null) parts.push(rival);
     const key = JSON.stringify(parts);
     if (!groups.has(key)) {
       const group = { family: entry.family, machine: entry.machine, python, fixture };
       if (scenarios !== null) group.scenario = scenarios;
+      if (rival !== null) group.rival = rival;
       groups.set(key, { ...group, members: [] });
     }
     groups.get(key).members.push(entry);

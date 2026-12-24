@@ -860,6 +860,12 @@ plone scenario="zoe" command="start" *args:
 # result documents of every family into a checkout of the results
 # repository (ADR 0054). It refuses what is not publishable, never commits
 # and never pushes. Neither builds anything.
+# `just bench versus` runs ZOE against FileStorage and against RelStorage on
+# PostgreSQL, with the method of the native gate. It writes
+# target/bench/versus/<started>-<rival>.json for each rival, prints its
+# rows, and fails when ZOE is not faster in each cell. RelStorage needs
+# ZOE_BENCH_PG_DSN, a database that the run empties.
+# `just bench versus report FILE` prints the report of a result.
 # `just bench client` runs the client benchmark: ZEO.ClientStorage against
 # the native client, through the storage API, against zoe serve and a ZEO
 # server. It writes target/bench/client/<started>.json and prints the
@@ -971,7 +977,7 @@ plone scenario="zoe" command="start" *args:
 # Each benchmark holds the bench lock, an exclusive flock(2) on
 # ZOE_BENCH_LOCK (target/bench/bench.lock by default), from before its
 # build to its end, so one benchmark runs at a time: `run`, `native`,
-# `client`, `failover`, `load`, `saturate`, `pack`, `pair`, `catch-up`,
+# `versus`, `client`, `failover`, `load`, `saturate`, `pack`, `pair`, `catch-up`,
 # `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`,
 # `catalog plans`, `catalog` with its scenarios, `replay RUN`, and `vectors`
 # with its commands. The showcase takes it for each of its runs. A child
@@ -986,12 +992,13 @@ bench *args="run":
     # unchanged, such as `--zope-cpus "1;3"` or a path with a space.
     # `just bench showcase OPTIONS` stands for `just bench plone showcase
     # OPTIONS`, `just bench client OPTIONS` for `just bench client run
-    # OPTIONS`, and `just bench native OPTIONS` for `just bench native run
+    # OPTIONS`, `just bench native OPTIONS` for `just bench native run
+    # OPTIONS`, and `just bench versus OPTIONS` for `just bench versus run
     # OPTIONS`.
     if [ "${1:-}" = showcase ]; then
         set -- plone "$@"
     fi
-    if { [ "${1:-}" = client ] || [ "${1:-}" = native ]; } && [ "${2:-}" != run ] && [ "${2:-}" != report ]; then
+    if { [ "${1:-}" = client ] || [ "${1:-}" = native ] || [ "${1:-}" = versus ]; } && [ "${2:-}" != run ] && [ "${2:-}" != report ]; then
         command="$1"
         shift
         set -- "$command" run "$@"
@@ -1010,7 +1017,7 @@ bench *args="run":
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
-        "shootout run "* | "shootout client run" | "shootout native run" | "shootout failover "* | zoe-bench\ *) lock=true ;;
+        "shootout run "* | "shootout client run" | "shootout native run" | "shootout versus run" | "shootout failover "* | zoe-bench\ *) lock=true ;;
         "plone prepare "* | "plone run "* | "plone campaign "*) lock=true ;;
         "plone catalog prepare" | "plone catalog replay" | "plone catalog plans") lock=true ;;
         "plone catalog " | "plone catalog run" | "plone catalog -"*) lock=true ;;
@@ -1192,8 +1199,8 @@ _bench-shootout *args:
     fi
     shootout=(uv run --locked --project bench/shootout)
     case "${1:-} ${2:-}" in
-        "client report" | "native report") ;;
-        run\ * | test\ * | client\ * | native\ * | failover\ *)
+        "client report" | "native report" | "versus report") ;;
+        run\ * | test\ * | client\ * | native\ * | versus\ * | failover\ *)
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;

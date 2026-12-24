@@ -48,6 +48,7 @@ SCHEMA_OF = {
     "plone": "plone.schema.json",
     "catalog": "catalog.schema.json",
     "vectors": "vectors.schema.json",
+    "versus": "versus.schema.json",
 }
 MAIN = "origin/main"
 # A full catalog run: the preset of G2, G3 and G4, and each scenario of the
