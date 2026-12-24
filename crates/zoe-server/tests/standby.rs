@@ -23,7 +23,7 @@
 //!   conversion or an export.
 
 use std::io::Write as _;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +41,7 @@ use catalog::{
 };
 use common::admin::{get, get_status, metrics, request, sample};
 use common::files::files;
+use common::ports::free_address;
 use common::records::{BLOB_RECORD, references};
 use common::streams::stderr;
 use common::{
@@ -131,12 +132,10 @@ struct Pair {
 impl Pair {
     /// Make a leader whose store holds each kind of row.
     fn new(dir: &Path) -> Self {
-        // The port of a listener that closed is free for the next one.
-        let port = TcpListener::bind(LOCAL).unwrap().local_addr().unwrap();
         let pair = Self {
             leader: dir.join("leader"),
             standby: dir.join("standby"),
-            port: port.to_string(),
+            port: free_address().to_string(),
         };
         write_everything(&open_store(&pair.leader), 0);
         pair
@@ -346,7 +345,7 @@ fn a_standby_takes_no_client_and_says_so_on_its_admin_port() {
     let dir = fresh_dir("standby-admin");
     let pair = Pair::new(&dir);
     let leader = pair.lead();
-    let zeo = TcpListener::bind(LOCAL).unwrap().local_addr().unwrap();
+    let zeo = free_address();
     let listen = zeo.to_string();
     let args = [&pair.follower()[..], &["--listen", &listen]].concat();
     let standby = Server::start(&args, &[]);
