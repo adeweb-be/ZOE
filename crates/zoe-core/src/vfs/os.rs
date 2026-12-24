@@ -428,6 +428,11 @@ const ZERO_CHUNK: usize = 1 << 20;
 /// of a long write with its neighbours saves less than its two copies cost.
 const LONG_WRITE: usize = 64 << 10;
 
+/// The unit of the zeros that a long write leaves out: a page of redb and a
+/// block of the usual filesystems.
+#[cfg(target_os = "linux")]
+const BLOCK: usize = 4 << 10;
+
 /// The most bytes of one write that `OsFile` makes of adjacent writes.
 const MERGED_WRITE_MAX: usize = 1 << 20;
 
@@ -445,6 +450,10 @@ const PENDING_MAX: usize = 64 << 20;
 /// close make them first too, so every call sees every write before it.
 /// The sync makes them durable as before: the writes before a sync are
 /// durable after it, and the writes after it are not.
+///
+/// redb gives a large record a page whose size is a power of two, and fills
+/// the end of a new page with zeros. A long write of a database file leaves
+/// these zeros out where the file has a hole: a hole reads as zeros.
 #[derive(Debug)]
 pub struct OsFile {
     backend: redb::backends::FileBackend,
@@ -527,6 +536,31 @@ impl OsFile {
             self.make(&mut self.lock())?;
         }
         Ok(())
+    }
+
+    /// Return `data`, a write at `offset`, without the zeros at its end that
+    /// the file gives already: whole blocks of zeros over a hole. An error
+    /// of the look at the file gives all of `data`.
+    #[cfg(target_os = "linux")]
+    fn without_zeros<'a>(&self, offset: u64, data: &'a [u8]) -> &'a [u8] {
+        const ZEROS: [u8; BLOCK] = [0; BLOCK];
+        // A shorter block at the start is not equal to `ZEROS`.
+        let zeros = data
+            .rchunks(BLOCK)
+            .take_while(|&block| *block == ZEROS)
+            .count();
+        let kept = data.len() - zeros * BLOCK;
+        let start = offset + kept as u64;
+        if zeros > 0 && is_hole(&self.file, start, offset + data.len() as u64) {
+            &data[..kept]
+        } else {
+            data
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn without_zeros<'a>(&self, _offset: u64, data: &'a [u8]) -> &'a [u8] {
+        data
     }
 
     /// Make the writes of `pending` in the order of their offsets, each run
@@ -641,7 +675,7 @@ impl redb::StorageBackend for OsFile {
             None => {}
         }
         if long {
-            return self.backend.write(offset, data);
+            return self.backend.write(offset, self.without_zeros(offset, data));
         }
         if pending.bytes + data.len() > PENDING_MAX {
             self.make(&mut pending)?;
@@ -680,6 +714,31 @@ fn sync_data(file: &File) -> io::Result<()> {
     return fsync(file);
     #[cfg(not(target_vendor = "apple"))]
     file.sync_data()
+}
+
+/// Tell if the bytes of `file` from `start` to `end` are all inside the file
+/// and in a hole, so they read as zeros. Bytes that no sync covered yet are
+/// data. A filesystem that knows no holes gives false.
+#[cfg(target_os = "linux")]
+fn is_hole(file: &File, start: u64, end: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    let inside = file.metadata().is_ok_and(|metadata| end <= metadata.len());
+    let Ok(from) = libc::off_t::try_from(start) else {
+        return false;
+    };
+    if !inside {
+        return false;
+    }
+    // SAFETY: the descriptor belongs to `file`, which stays open for the
+    // call. lseek(2) uses no memory of the process. It moves the position of
+    // the file, which no read or write of an `OsFile` uses.
+    #[allow(unsafe_code)]
+    let data = unsafe { libc::lseek(file.as_raw_fd(), from, libc::SEEK_DATA) };
+    match u64::try_from(data) {
+        Ok(data) => data >= end,
+        // No data from `start` to the end of the file.
+        Err(_) => io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO),
+    }
 }
 
 /// The `f_type` of a FUSE filesystem in `statfs(2)`. virtiofs has it too.
@@ -928,6 +987,58 @@ mod tests {
         file.write(0, &[4; 4096]).unwrap();
         file.sync_data().unwrap();
         assert_eq!((on_disk(0), on_disk(4096)), (4, 3));
+        drop(file);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_write_leaves_out_its_last_zeros_only_over_a_hole() {
+        use std::os::unix::fs::MetadataExt;
+
+        const PAGE: usize = 2 * LONG_WRITE;
+        let root = std::env::temp_dir().join(format!("zoe-vfs-zeros-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vfs = OsVfs::new(&root).unwrap();
+        let file = vfs.open("f").unwrap();
+        file.set_len(4 * PAGE as u64).unwrap();
+        let blocks = || fs::metadata(vfs.path("f")).unwrap().blocks() * 512;
+        let page = |byte: u8, len: usize| {
+            let mut page = vec![0; PAGE];
+            page[..len].fill(byte);
+            page
+        };
+        let on_disk = |at: usize| fs::read(vfs.path("f")).unwrap()[at..at + PAGE].to_vec();
+        // The last block that holds a byte is written whole.
+        let short = page(1, LONG_WRITE + 1);
+        file.write(0, &short).unwrap();
+        file.sync_data().unwrap();
+        let used = blocks();
+        assert!(on_disk(0) == short);
+        // A filesystem without holes gives the file all its blocks.
+        if used < 4 * PAGE as u64 {
+            assert!(used < PAGE as u64, "{used} bytes for a page of {PAGE}");
+        }
+        // Over old data the zeros are written, also when no sync made that
+        // data durable.
+        file.write(PAGE as u64, &page(2, PAGE)).unwrap();
+        file.write(PAGE as u64, &short).unwrap();
+        assert!(on_disk(PAGE) == short);
+        file.sync_data().unwrap();
+        file.write(PAGE as u64, &page(3, LONG_WRITE)).unwrap();
+        assert!(on_disk(PAGE) == page(3, LONG_WRITE));
+        // Data after a hole keeps the zeros before it.
+        let last = 3 * PAGE as u64;
+        file.write(last + PAGE as u64 - 4096, &[4; 4096]).unwrap();
+        file.sync_data().unwrap();
+        file.write(last, &short).unwrap();
+        assert!(on_disk(3 * PAGE) == short);
+        // A page of zeros alone, and a write that makes the file longer.
+        file.write(2 * PAGE as u64, &page(0, 0)).unwrap();
+        assert!(on_disk(2 * PAGE) == page(0, 0));
+        file.write(4 * PAGE as u64, &short).unwrap();
+        assert_eq!(file.len().unwrap(), 5 * PAGE as u64);
+        assert!(on_disk(4 * PAGE) == short);
         drop(file);
         fs::remove_dir_all(&root).unwrap();
     }
