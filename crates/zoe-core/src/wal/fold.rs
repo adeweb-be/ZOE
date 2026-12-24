@@ -8,12 +8,13 @@
 //! a slice.
 //!
 //! A slice takes the oldest commits at or before the published tid, whole
-//! commits, up to `slice_bytes`. It takes no commit that waits for the
-//! confirmation of a standby (ADR 0075, section 3). It checks each frame,
-//! writes the frames as they are in one backend write, waits for the end of
-//! a log sync that runs, and commits with a sync. Then its commits leave the
-//! table, the segments whose entries are all folded retire, and the waiters
-//! wake. The fold also prepares the spares and grows the current segment.
+//! commits, until their cost reaches `slice_bytes`. It takes no commit that
+//! waits for the confirmation of a standby (ADR 0075, section 3). It checks
+//! each frame, writes the frames as they are in one backend write, waits for
+//! the end of a log sync that runs, and commits with a sync. Then its commits
+//! leave the table, the segments whose entries are all folded retire, and the
+//! waiters wake. The fold also prepares the spares and grows the current
+//! segment.
 //!
 //! The fold never takes the commit sequencer, and holds no lock across a
 //! write, a sync or a wait. A failed slice, a failed growth, or a panic of
@@ -252,9 +253,9 @@ fn due(core: &Core) -> Option<Duration> {
 }
 
 /// Fold one slice: the oldest commits of the backlog at or before the
-/// published tid and the confirmed tid, up to `slice_bytes`. Return `None`
-/// when there is no such commit. `waiter` is the waiter of the fold, for the
-/// wait for the end of a log sync that runs.
+/// published tid and the confirmed tid, until their cost reaches
+/// `slice_bytes`. Return `None` when there is no such commit. `waiter` is
+/// the waiter of the fold, for the wait for the end of a log sync that runs.
 ///
 /// The observer gets the slice before the slice ends and the waiters wake.
 /// So a caller of `Store::fold` sees the slice in the observer.

@@ -89,7 +89,7 @@ The thread that writes the commits of the log into the tables, in slices, when t
 _Avoid_: checkpoint (that is a snapshot), flush, compaction
 
 **Slice**:
-One backend write of the fold: the oldest commits of the backlog, whole commits, up to `slice_bytes`, committed with a sync.
+One backend write of the fold: the oldest commits of the backlog, whole commits, until their cost reaches `slice_bytes`, committed with a sync. The cost is their bytes, and a page for each object that they change.
 _Avoid_: batch (that is a commit batch or a pack batch)
 
 **Folded tid**:
