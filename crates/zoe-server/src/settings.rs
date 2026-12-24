@@ -10,6 +10,8 @@ use std::time::Duration;
 use clap::builder::{BoolishValueParser, TypedValueParser};
 use zoe_core::{Compression, MAX_PACK_PAUSE, Options};
 
+use crate::defaults;
+
 /// The keys that a `[storages.NAME]` table takes too, each with the values
 /// that it takes there.
 pub const TABLE_KEYS: [(&str, &str); 6] = [
@@ -87,7 +89,8 @@ impl StoreSettings {
     /// The options of a store with the settings `own`, in a server with the
     /// settings `self`. A value of `own` wins, but a pack collects garbage
     /// only when neither says false, and only `own` gives a quota. A key
-    /// that is not given takes the default of the core.
+    /// that is not given takes the default of the core, but `compression`
+    /// takes the one of the server.
     pub fn options(&self, own: &Self) -> Options {
         fn pick<T>(own: Option<T>, server: Option<T>, core: T) -> T {
             own.or(server).unwrap_or(core)
@@ -97,7 +100,7 @@ impl StoreSettings {
         Options {
             lock_timeout: self.lock_timeout.unwrap_or(core.lock_timeout),
             cache_size: self.cache_size,
-            compression: self.compression.unwrap_or(core.compression),
+            compression: self.compression.unwrap_or(defaults::COMPRESSION),
             max_record_size: self.max_record_size,
             max_transaction_size: self.max_transaction_size,
             max_blob_size: self.max_blob_size,
@@ -177,7 +180,6 @@ pub(crate) fn byte_size(value: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::defaults;
 
     #[test]
     fn each_key_takes_its_default_back_and_names_itself_in_an_error() {
@@ -186,7 +188,7 @@ mod tests {
         let keys = [
             ("lock-timeout", Some("10"), "1m", "-1"),
             ("cache-size", None, "16MB", "-1"),
-            ("compression", Some("none"), "zstd:7", "lz4"),
+            ("compression", Some("zstd:1"), "zstd:7", "lz4"),
             ("max-record-size", None, "1", "0"),
             ("max-transaction-size", None, "1KB", "0"),
             ("max-blob-size", None, "1GB", "0"),
@@ -202,12 +204,19 @@ mod tests {
         ];
         let none = StoreSettings::default();
         let mut all = StoreSettings::default();
+        // The defaults of a server are those of the core, but for the
+        // compression.
+        let server = Options {
+            compression: Compression::Zstd { level: 1 },
+            ..Options::default()
+        };
+        assert_eq!(none.options(&none), server);
         for (key, default, value, refused) in keys {
             if let Some(text) = default {
                 let mut settings = StoreSettings::default();
                 settings.set(key, text).unwrap();
                 for options in [settings.options(&none), none.options(&settings)] {
-                    assert_eq!(options, Options::default(), "{key}");
+                    assert_eq!(options, server, "{key}");
                 }
             }
             all.set(key, value).unwrap();

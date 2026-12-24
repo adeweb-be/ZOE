@@ -66,7 +66,7 @@ STACKS = {
             "zoedb[plone] installed: the intended production combination"
         ),
         differs=(
-            "server: zoe serve (redb store, raw records unless --zoe-compression, "
+            "server: zoe serve (redb store, zstd:1 unless --zoe-compression, "
             "per-oid locks, group commit)",
             "client: native Rust client (msgpack M5), extensions sequences and "
             "trace_context declared",
@@ -85,7 +85,7 @@ STACKS = {
             "plone.locking in the ephemeral namespace of the store (ADR 0043)"
         ),
         differs=(
-            "server: zoe serve (redb store, raw records unless --zoe-compression, "
+            "server: zoe serve (redb store, zstd:1 unless --zoe-compression, "
             "per-oid locks, group commit)",
             "client: native Rust client (msgpack M5), extensions sequences, kv "
             "and trace_context declared",
@@ -108,7 +108,7 @@ STACKS = {
             "indexer for each site applies them (ADR 0047)"
         ),
         differs=(
-            "server: zoe serve (redb store, raw records unless --zoe-compression, "
+            "server: zoe serve (redb store, zstd:1 unless --zoe-compression, "
             "per-oid locks, group commit)",
             "client: native Rust client (msgpack M5), extensions sequences, kv "
             "and trace_context declared",
@@ -132,7 +132,7 @@ STACKS = {
             "zoe.plone, which merge a login at the vote (ADR 0046)"
         ),
         differs=(
-            "server: zoe serve (redb store, raw records unless --zoe-compression, "
+            "server: zoe serve (redb store, zstd:1 unless --zoe-compression, "
             "per-oid locks, group commit)",
             "client: native Rust client (msgpack M5), extensions sequences, kv "
             "and trace_context declared",
@@ -223,7 +223,7 @@ class Settings:
     zoe_cache_size: str | None = None
     # The compression of the records that `zoe serve` writes
     # (`--compression`): `none`, `zstd` or `zstd:LEVEL`. None gives no
-    # option, so the server keeps the default of the store: raw records.
+    # option, so the server keeps its default: `zstd:1`.
     zoe_compression: str | None = None
     # The switch `split_merges` of the merge policy (ADR 0048): `on`,
     # `shadow` or `off`. The run writes it into the merge policy of the

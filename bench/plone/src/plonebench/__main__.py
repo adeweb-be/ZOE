@@ -91,7 +91,7 @@ def add_settings(parser: argparse.ArgumentParser) -> None:
         "--zoe-compression",
         default=defaults.zoe_compression,
         help="the --compression of zoe serve: none, zstd or zstd:LEVEL; by "
-        "default the server keeps the default of the store (raw records)",
+        "default the server keeps its default, zstd:1",
     )
 
 

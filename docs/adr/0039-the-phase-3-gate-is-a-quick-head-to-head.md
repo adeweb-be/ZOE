@@ -22,7 +22,7 @@ The gate as built: `bench/README.md`, "The gate", and the native gate row of the
 
 **A driver of the harness, not zodbshootout.** `shootout/native.py` runs the gate with zodbshootout's `SpeedTestData`: the same objects, data and cache clears. Each storage gets one server, one fresh store, one populate and one set of workers for the whole cell. zodbshootout stays the driver of the quick and full sets and of the phase 2 gate.
 
-**ZOE stores raw.** The gate runs `zoe serve` with its defaults, which store records raw (ADR 0020), as FileStorage does.
+**ZOE stores raw.** The gate runs `zoe serve` with its defaults, which store records raw (ADR 0020), as FileStorage does. Amendment (ZOE-627): the defaults of `zoe serve` compress with `zstd:1`, so the gate measures that.
 
 **Pairs of batches.** A batch runs about 20 ms of transactions, at most 20, in each worker of one storage. Its time is the time of the slowest worker for one transaction. A pair is one batch of each storage, and the first storage swaps from pair to pair, so a drift of the machine falls on both. One warmup pair sets the batch size and does not count.
 
