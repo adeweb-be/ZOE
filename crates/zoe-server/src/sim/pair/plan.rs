@@ -136,7 +136,8 @@ impl Settings {
 
     /// Return the options of the store that the driver fills. Its log folds
     /// only at the close: the fold is a thread of the system here, so a fold
-    /// beside the commits gives a disk that depends on the real time.
+    /// beside the commits gives a disk that depends on the real time. No
+    /// record counts as large, because a large one can ask for a fold.
     pub(super) fn filled(&self) -> Options {
         let options = Self {
             small_log: false,
@@ -146,6 +147,7 @@ impl Settings {
         Options {
             write_log: WriteLog {
                 fold_age: Duration::MAX,
+                large_record: u64::MAX,
                 ..options.write_log
             },
             ..options
