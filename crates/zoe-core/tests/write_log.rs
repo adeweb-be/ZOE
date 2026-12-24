@@ -535,6 +535,60 @@ fn a_finish_waits_for_the_fold_when_the_backlog_is_full() {
     assert_eq!(seen.folded.load(Ordering::SeqCst), oids.len());
 }
 
+/// Commit 40 times 5 records of 100 bytes, then fold them in slices of
+/// 256 KiB. The commits change `objects` objects in turn. With 0, each
+/// record is a new object. Return the commits of a slice, on average.
+fn commits_of_a_slice(objects: usize) -> usize {
+    const COMMITS: usize = 40;
+    let write_log = WriteLog {
+        slice_bytes: 256 << 10,
+        ..held()
+    };
+    let store = open(&MemVfs::new(), write_log);
+    let mut last = commit_new(&store, objects, 100);
+    store.fold().unwrap();
+    let seen = Arc::new(Seen::default());
+    assert!(store.set_observer(seen.clone()));
+    for number in 0..COMMITS {
+        let picks: Vec<usize> = (0..5).map(|n| (number * 5 + n) % objects.max(1)).collect();
+        let writes: Vec<_> = picks
+            .iter()
+            .map(|&at| match last.get(at) {
+                Some(&(oid, tid)) => (oid, tid, vec![1; 100]),
+                None => (new_oid(&store), Tid::ZERO, vec![1; 100]),
+            })
+            .collect();
+        let tid = commit_all(&store, &writes);
+        if objects > 0 {
+            picks.iter().for_each(|&at| last[at].1 = tid);
+        }
+    }
+    store.fold().unwrap();
+    assert_eq!(seen.folded.load(Ordering::SeqCst), COMMITS);
+    COMMITS / seen.slices.load(Ordering::SeqCst)
+}
+
+#[test]
+fn a_slice_counts_a_page_for_each_object_that_it_changes() {
+    // Each commit has 1 KB of records and changes 5 pages of 4 KiB.
+    let commits = commits_of_a_slice(200);
+    assert!(
+        (8..=14).contains(&commits),
+        "a slice took {commits} commits that change other objects"
+    );
+}
+
+#[test]
+fn a_slice_counts_the_page_of_an_object_once() {
+    assert_eq!(commits_of_a_slice(5), 40);
+}
+
+#[test]
+fn a_slice_counts_no_page_for_a_new_object() {
+    // The new objects go to the end of the table, many in one page.
+    assert_eq!(commits_of_a_slice(0), 40);
+}
+
 #[test]
 fn a_failed_fold_halts_the_store_and_the_next_open_replays_the_log() {
     let metered = MeteredVfs::default();

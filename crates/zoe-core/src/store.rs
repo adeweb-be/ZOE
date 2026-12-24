@@ -441,8 +441,10 @@ pub struct WriteLog {
     /// starts, on the monotonic time of the store clock. It bounds the time
     /// that a commit stays in the log alone. The default is 5 s.
     pub fold_age: Duration,
-    /// The most bytes of log entries that one backend write of the fold
-    /// takes. A slice takes at least one commit. The default is 4 MiB.
+    /// The cost at which one backend write of the fold ends: the bytes of
+    /// its log entries, and 4 KiB for each object that it changes. A new
+    /// object counts its bytes only. A slice takes at least one commit. The
+    /// default is 4 MiB.
     pub slice_bytes: u64,
     /// The bound of the backlog. A finish that would go past it waits for
     /// the fold. At least `fold_bytes`. The default is 256 MiB.

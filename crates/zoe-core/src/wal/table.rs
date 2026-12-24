@@ -9,19 +9,23 @@
 //! share these bytes, and the table keeps the places of the frames. An
 //! entry leaves memory when its last commit leaves the table.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::format::Frames;
 use crate::format::wal::{Commit as EntryCommit, Op, OpKind};
+use crate::format::{self, Frames};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
 
 /// The bytes that the indexes of one op count in the backlog.
 pub(super) const OP_INDEX_BYTES: u64 = 64;
+
+/// The bytes that a slice counts for the page of an object that it changes:
+/// the smallest page of redb.
+const PAGE_BYTES: u64 = 4 << 10;
 
 /// The last op of the backlog on each row of a range: the key of the row,
 /// and the frame of a write or `None` for a removal.
@@ -341,16 +345,31 @@ impl Table {
     }
 
     /// Return the oldest commits of the backlog at or before `p`, whole
-    /// commits, until their bytes reach `slice_bytes`, and at least one.
+    /// commits, until their cost reaches `slice_bytes`, and at least one.
+    ///
+    /// The cost is the bytes of the commits, and a page for each object
+    /// that they change. The slice writes such a page whole, so the sync of
+    /// a slice of spread objects writes many times the bytes of its commits.
+    /// A new object counts no page: it goes to the end of the table, where
+    /// many share one.
     pub(super) fn pick(&self, p: Tid, slice_bytes: u64) -> Vec<Picked> {
         let mut picked: Vec<Picked> = Vec::new();
-        let mut bytes = 0;
+        let mut changed = HashSet::new();
+        let mut cost = 0;
         for commit in &self.backlog {
-            if commit.tid > p || (!picked.is_empty() && bytes >= slice_bytes) {
+            if commit.tid > p || (!picked.is_empty() && cost >= slice_bytes) {
                 break;
             }
-            bytes += commit.bytes;
+            cost += commit.bytes;
             let held = &self.entries[(commit.entry - self.base) as usize];
+            for op in &held.entry.ops[commit.ops.clone()] {
+                if op.kind == OpKind::Record
+                    && format::frame_prev(held.entry.frame(op)) != Tid::ZERO
+                    && changed.insert(op.oid)
+                {
+                    cost += PAGE_BYTES;
+                }
+            }
             picked.push(Picked {
                 tid: commit.tid,
                 entry: Arc::clone(&held.entry),
