@@ -368,6 +368,9 @@ fn body_passes<F: LogFile>(
 /// The bytes that one read of a scan takes.
 const SCAN_CHUNK: usize = 1 << 20;
 
+/// A block of zeros. No entry starts in it.
+const ZEROS: [u8; 4096] = [0; 4096];
+
 /// Scan `file` from `from` to its end, at each multiple of 8, for an entry
 /// whose header and body pass, of `epoch` when it is given, with a commit
 /// after `folded`. Return the header of the first one.
@@ -391,6 +394,12 @@ fn scan<F: LogFile>(
         file.read(at, &mut chunk)?;
         let mut i = 0;
         while i + ENTRY_HEADER_LEN <= n && i < SCAN_CHUNK {
+            // The blocks after the last entry of a use are zeros. One
+            // comparison skips such a block.
+            if i.is_multiple_of(ZEROS.len()) && chunk[i..].starts_with(&ZEROS) {
+                i += ZEROS.len();
+                continue;
+            }
             if chunk[i..i + 4] == ENTRY_MAGIC
                 && let Some(header) = EntryHeader::decode(&chunk[i..])
             {
@@ -497,6 +506,37 @@ mod tests {
             run(middle, 0),
             Err(ZoeError::CorruptTxn { tid: Tid(20) })
         ));
+    }
+
+    #[test]
+    fn a_scan_finds_an_entry_after_zeros_of_any_length() {
+        let entry = entry(3, Tid(10), Tid(20));
+        let blocks = [
+            0,
+            1,
+            2,
+            SCAN_CHUNK / ZEROS.len(),
+            3 * SCAN_CHUNK / ZEROS.len(),
+        ];
+        for block in blocks.map(|block| block * ZEROS.len()) {
+            for gap in (block.saturating_sub(72)..=block + 72).step_by(ALIGN as usize) {
+                for tail in [0, 2 * ZEROS.len()] {
+                    let mut bytes = vec![0; gap];
+                    bytes.extend(&entry);
+                    bytes.resize(bytes.len() + tail, 0);
+                    let file = Bytes(bytes);
+                    let len = file.len().unwrap();
+                    let mut max_epoch = 0;
+                    let mut find = |from| {
+                        let found = scan(&file, len, from, Some(3), Tid(10), &mut max_epoch);
+                        found.unwrap().map(|header| header.last)
+                    };
+                    assert_eq!(find(0), Some(Tid(20)), "gap {gap}, tail {tail}");
+                    assert_eq!(find(gap as u64), Some(Tid(20)), "gap {gap}, tail {tail}");
+                    assert_eq!(find(gap as u64 + 8), None, "gap {gap}, tail {tail}");
+                }
+            }
+        }
     }
 
     #[test]

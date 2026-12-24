@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime};
 
 use common::pickles::{item, length};
 use common::stores::{HOUR, held, open, options};
+use redb::StorageBackend;
 use support::{CountingClock, MeteredVfs, Rng, wal};
 use zoe_core::testing::{self, ManualClock, commit, commit_all, commit_as, new_oid, try_commit};
 use zoe_core::vfs::{MemVfs, Vfs};
@@ -879,6 +880,26 @@ fn segments_rotate_and_their_number_stays_bounded() {
     for (n, &(oid, tid)) in commits.iter().enumerate() {
         assert_eq!(reopened.load(oid).unwrap(), (vec![n as u8; 2 << 10], tid));
     }
+}
+
+#[test]
+fn the_first_commits_of_a_new_store_do_not_grow_the_log() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs, WriteLog::default());
+    commit_new(&store, 1, 100);
+    let lengths = || -> Vec<(String, u64)> {
+        let files = wal::files(&vfs).into_iter();
+        files
+            .map(|name| (name.clone(), StorageBackend::len(&vfs.file(&name)).unwrap()))
+            .collect()
+    };
+    let before = lengths();
+    // More than 5 MB. No record is large, so each commit goes into the log.
+    let commits = commit_new(&store, 170, 32 << 10);
+    let (name, last) = wal::find(&vfs, commits[169].1).expect("the entry of the last commit");
+    assert!(last.end() > 5 << 20, "the log holds {} bytes", last.end());
+    assert!(before.iter().any(|(file, _)| *file == name));
+    assert_eq!(lengths(), before);
 }
 
 #[test]
