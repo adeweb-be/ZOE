@@ -1,8 +1,8 @@
-# Finding: ZOE is faster than ZEO and RelStorage, and than FileStorage except for large commits of one thread
+# Finding: ZOE is faster than ZEO and RelStorage, and than FileStorage except for some commits of one thread
 
 Card ZOE-593. Goal 2 of the [specification](../spec/technical-specification.md).
 
-**Verdict.** Goal 2 asks for a storage that is faster than `FileStorage`, ZEO and RelStorage in `zodbshootout`, cold, warm and hot. When the storages take turns, it holds against ZEO and against RelStorage, with history and without. When each one runs alone, some commits are a tie with RelStorage. Against `FileStorage` it holds in 17 of the 20 cells. The other three are the scenarios that commit records of 100 KB with one thread: there ZOE takes 1.04 to 1.14 times as long when the storages take turns, and 1.2 to 2.1 times as long when each one runs alone. So goal 2 is not met yet. The cause is known, and the fix waits for a decision.
+**Verdict.** Goal 2 asks for a storage that is faster than `FileStorage`, ZEO and RelStorage in `zodbshootout`, cold, warm and hot. When the storages take turns, it holds against ZEO and against RelStorage, with history and without. When each one runs alone, some commits are a tie with RelStorage. Against `FileStorage` it holds in 17 of the 20 cells. The other three are the scenarios that commit records of 100 KB with one thread: there ZOE takes 1.04 to 1.14 times as long when the storages take turns. [Changes after these runs](#after-the-runs) make these commits faster after a pause and a tie without one. Goal 2 is not met yet: with one thread, the commits of 1 MB back to back are a tie with `FileStorage`, and the mean time of small commits is not proven better.
 
 | Rival | Cells in all the rounds | Won | Undecided | Lost |
 | --- | ---: | ---: | ---: | ---: |
@@ -37,7 +37,7 @@ ZOE in the process of the application, as `FileStorage` is.
 
 - **The reads win everywhere**, by 1.3 to 3.6 times.
 - **The commits of 1 KB records win**, by 1.5 to 3.2 times, and those of 100 KB win with 16 threads, by 1.3 to 1.7 times. Two of these cells have one undecided round of three.
-- **The commits of 100 KB records with one thread lose.** See [what ZOE still loses](#what-zoe-still-loses).
+- **The commits of 100 KB records with one thread lose.** See [after the runs](#after-the-runs).
 
 ## Against RelStorage
 
@@ -78,15 +78,30 @@ The native client against `ZEO.ClientStorage`, each with its own server: the gat
 | `read_warm` | 3.23 / 3.14 | 3.21 / 4.90 | 4.96 / 4.66 | 1.20 / 1.29 | 2.45 / 2.41 | 2.26 / 2.13 |
 | `read_hot` | 1.87 / 2.27 | 21.88 / 20.05 | 1.74 / 2.57 | 2.48 / 1.69 | 22.74 / 9.10 | 2.02 / 1.78 |
 
-## What ZOE still loses
+## After the runs
 
-**Commits of 100 KB records with one thread, against `FileStorage`.** Each storage alone, the commits also lose by more than the table above shows: 0.47 to 0.83 of the speed of `FileStorage` by the median time.
+Three changes came after the runs of the tables above: a large record takes no disk space for the unused end of its page, a large commit after a pause goes through the log, and the fold waits for a pause of the commits ([ADR 0056](../adr/0056-the-write-ahead-log.md)). These measures have the three changes and compare the commits of one thread with `FileStorage`. A ratio above 1 means that ZOE is faster, and the brackets hold the 95 % interval of a bootstrap.
 
-- **The cause is the bytes and the flushes.** For each commit of 1 MB, `zoe` writes 1.4 to 1.5 MB with 1.1 to 1.4 flushes of the disk, and `FileStorage` 1.0 to 1.1 MB with 1.0 to 1.1. A record of 100 KB takes a page of 128 KiB in the tables, and the tables also write their own pages.
-- **What helped already.** A series of large commits wrote each record twice, into the log and into the tables. This is fixed, and took the bytes down from 2.0 to 2.5 MB.
-- **What is open.** A single large commit after a pause is faster through the log, which needs one flush of space that exists already. This changes a rule of [ADR 0056](../adr/0056-the-write-ahead-log.md), so it waits for a decision ([#1345](https://github.com/adeweb-be/ZOE/issues/1345)). Commits back to back stay behind with it ([#1341](https://github.com/adeweb-be/ZOE/issues/1341)).
+With a pause of 50 ms between the commits, in turns:
 
-**The mean time of small commits, against `FileStorage`.** The cells of 1 KB are won by the typical commit. A long series with one thread also has rare commits that take more than five times as long. They hold 13 to 49 % of the time, and the mean over 10 seconds goes from 0.69 to 1.92 times the speed of `FileStorage`, 1.17 in the median of 8 pairs of runs. ZOE writes 335 to 399 KB for a commit of 100 KB of records, first into the log and then into the tables, and `FileStorage` 143 to 145 KB. In a traced run, a long commit waits for the sync of its own log entry. In three such runs, 42 to 46 % of the long commits came during a sync of the tables, and 6 to 7 % of the others. What slows the rest is not known. A rule that compares short batches does not show this ([#1355](https://github.com/adeweb-be/ZOE/issues/1355)).
+| Commit | 3.13 | 3.14t |
+| --- | ---: | ---: |
+| 10 records of 100 KB | 1.31 [1.27 1.34] | 1.34 [1.31 1.37] |
+| 1 record of 100 KB | 1.49 [1.46 1.58] | 1.52 [1.45 1.61] |
+
+Without a pause, each storage alone in its process, in pairs of runs that follow each other. The runs of small commits start after the log has its full size:
+
+| Commit | Time | 3.13 | 3.14t |
+| --- | --- | ---: | ---: |
+| 100 records of 1 KB | median | 1.40 [1.02 1.88] | 1.73 [1.29 2.50] |
+| | mean | 1.04 [0.76 1.81] | 1.22 [0.97 2.44] |
+| 10 records of 100 KB | median | 1.05 [0.92 1.19] | 0.93 [0.79 1.09] |
+| | mean | 1.30 [0.86 1.87] | 0.89 [0.71 1.22] |
+
+- **The commits of 1 MB back to back are a tie.** The page of 128 KiB of a record of 100 KB is not the cause of what they lost: a replay of the writes of 598 commits takes the same time in each layout, 0.97 to 1.02 of one append. The best layout can gain 1.03 to 1.10 times, so no change of the format is proposed ([#1341](https://github.com/adeweb-be/ZOE/issues/1341)). ZOE itself takes 1.3 to 1.5 ms for such a commit, mostly for the memory of new pages.
+- **A large commit after a pause writes more**: 2.3 to 3.0 MB for 1 MB of records, first into the log and later into the tables, against 1.2 MB without a pause.
+- **A typical small commit is faster, and the mean is not proven faster.** The interval of the mean holds 1 on both interpreters, and on 3.13 the ratio itself is close to 1. Some commits take more than five times as long as the others, mostly because they meet the sync of a slice of the fold. In a burst that the log can hold, the wait of the fold for a pause removes most of them: 5 in each 400 commits in the place of 32, measured on 3.13 only. Under a load that never pauses, they come back.
+- **ZOE writes each small record twice**, into the log and into the tables: 386 to 408 KB for a commit of 100 KB of records, against 143 to 144 KB. With the time that the fold needs after a series counted too, ZOE and `FileStorage` take the same time (0.96). Only a store that keeps its records in the log for good would change this, and that is another format.
 
 ## Each storage alone
 
@@ -113,7 +128,8 @@ RelStorage without history divided by `zoe-native`:
 | `read_hot` | 2.20 / 2.09 | 1.99 / 14.37 | 1.10 / 1.21 | 1.12 / 14.26 |
 
 - **The reads agree**: ZOE wins each `read_cold` and `read_hot` in both ways to measure.
-- **The large commits of one thread lose more** against `FileStorage` than in the pairs. In the pairs, work that ZOE does after its commits can fall into the time of the other storage.
+- **The large commits of one thread do not lose as much as this table says.** The runs of the two storages did not follow each other, so they often met the disk in its two states. In runs that follow each other, with the changes above, these commits are a tie.
+- **In the pairs, work that ZOE does after its commits can fall into the time of the other storage.** So `just bench versus` is kind to ZOE in the commits, more so since the fold waits for a pause.
 - **Some commits that win in the pairs are close to a tie here**: against `FileStorage`, 100 KB with 16 threads on 3.13 (`add` 0.70, `update` 0.99); against RelStorage, 1 KB with one thread on 3.13 (1.07 and 1.02) and 100 KB with 16 threads (0.92 to 1.17). Single runs of these cells differ by a factor of 2 and more, so neither way gives a firm number.
 
 ## What the comparison got wrong at first
