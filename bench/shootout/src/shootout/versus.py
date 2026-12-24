@@ -12,6 +12,13 @@ A rival meets the form of ZOE that takes its place:
 - `relstorage` and `relstorage-hf` (RelStorage on PostgreSQL, with history
   and without) meet `zoe-native`, the native client of `zoe serve`.
 
+The time of a transaction is its wall time: from the start of the workers to
+the end of the last one. The gate takes the time of the slowest worker, whose
+clock starts when its thread runs. On a free-threaded build, `psycopg2`, the
+driver of RelStorage, turns the GIL on, and ZOE runs without it. So the
+threads of RelStorage would wait for the GIL before their clocks start, and
+that wait would not count.
+
 Each storage runs with its default settings. The two storages take turns, so
 work of one storage in the background can slow a batch of the other.
 
@@ -70,6 +77,7 @@ def run(
         machine,
         out,
         dsn,
+        wall=True,
     )
     return head | {"versus": {"rival": rival, "storage": storage, "cells": entries}}
 

@@ -30,6 +30,7 @@ verdict then is undecided, and it fails the gate.
 
 import contextlib
 import datetime
+import functools
 import math
 import multiprocessing
 import os
@@ -204,11 +205,13 @@ def measure(
     machine: str | None,
     out: TextIO,
     dsn: str | None = None,
+    wall: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Run cells and scenarios on a pair of storages, the baseline first.
 
     Return the head of the result document with the rule, and one entry
     per cell. RelStorage needs dsn, a database that this function empties.
+    With wall, a batch gives its wall time, as `shootout.nativeworker` says.
     The function prints the row of each scenario when it ends.
     """
     workdir = Path(workdir or tempfile.gettempdir())
@@ -218,7 +221,15 @@ def measure(
     root = Path(tempfile.mkdtemp(prefix="native-", dir=workdir))
     _header(out, storages)
     entries = [
-        _cell(cell, scenarios, root / str(cell).replace(":", "-"), out, storages, dsn)
+        _cell(
+            cell,
+            scenarios,
+            root / str(cell).replace(":", "-"),
+            out,
+            storages,
+            dsn,
+            wall,
+        )
         for cell in cells
     ]
     shutil.rmtree(root)
@@ -247,8 +258,10 @@ def _cell(
     out: TextIO,
     storages: tuple[str, str] = PAIR,
     dsn: str | None = None,
+    wall: bool = False,
 ) -> dict:
     """Run the scenarios of one cell, and return its entry."""
+    new_group = functools.partial(_Group, wall=True) if wall else _Group
     records = {name: directory / f"gil-{name}" for name in storages}
     with contextlib.ExitStack() as stack:
         groups = {}
@@ -258,7 +271,7 @@ def _cell(
             records[name].mkdir()
             reset_database(STORAGES[name], dsn)
             config = stack.enter_context(zconfig(STORAGES[name], store, dsn))
-            groups[name] = stack.enter_context(_Group(config, cell, records[name]))
+            groups[name] = stack.enter_context(new_group(config, cell, records[name]))
         admin = None
         if storages[1] in COUNTS_COLD_LOADS:
             admin = admin_address(directory / storages[1])
@@ -328,10 +341,11 @@ def _pairs(
 class _Group:
     """The worker processes of one storage in one cell."""
 
-    def __init__(self, config: str, cell: Cell, records: Path):
+    def __init__(self, config: str, cell: Cell, records: Path, wall: bool = False):
         self.config = config
         self.cell = cell
         self.records = records
+        self.wall = wall
         self.processes = []
 
     def __enter__(self):
@@ -399,10 +413,11 @@ class _Group:
         """Run one batch of scenario, `transactions` in a row in each worker.
 
         Return the time of the slowest worker for one transaction: its time
-        for the batch divided by `transactions`.
+        for the batch divided by `transactions`. With wall, the time of a
+        worker is the wall time of its process.
         """
         for _, pipe in self.processes:
-            pipe.send(("batch", scenario, transactions))
+            pipe.send(("batch", scenario, transactions, self.wall))
         times = [t for _, pipe in self.processes for t in self._answer(pipe)]
         return max(times) / transactions
 

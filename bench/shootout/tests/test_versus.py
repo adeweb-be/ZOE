@@ -14,11 +14,12 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 
 import jsonschema
 import pytest
 
-from shootout import KB, layout, native, versus
+from shootout import KB, layout, native, nativeworker, versus
 from shootout.__main__ import main
 
 TESTS = pathlib.Path(__file__).parent
@@ -55,6 +56,28 @@ def document(rival="filestorage", ratio=2.0, cells=None):
     head = json.loads(GATE.read_text())
     del head["cells"]
     return head | {"versus": {"rival": rival, "storage": storages[1], "cells": entries}}
+
+
+class Stopped:
+    def stop(self):
+        pass
+
+
+class Pipe:
+    """The end of a worker process: it gives commands and keeps answers."""
+
+    def __init__(self, commands):
+        self.commands = list(commands)
+        self.sent = []
+
+    def recv(self):
+        return self.commands.pop(0)
+
+    def send(self, answer):
+        self.sent.append(answer)
+
+    def close(self):
+        pass
 
 
 def reported(result):
@@ -116,6 +139,27 @@ def test_a_small_run_of_filestorage_against_zoe(tmp_path):
     assert "fs us" in out.getvalue().splitlines()[0]
     # The run leaves nothing in the work directory.
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_batch_counts_the_wait_of_a_thread_before_it_runs(monkeypatch):
+    # Each thread gives a short time of its own, and the second thread ends
+    # late, as a thread that waits for the GIL does.
+    def batch(threads, scenario):
+        time.sleep(0.05)
+        return [0.001, 0.001]
+
+    monkeypatch.setattr(nativeworker, "_batch", batch)
+    monkeypatch.setattr(nativeworker, "_Worker", lambda *args: Stopped())
+    config = "<zodb>\n  <mappingstorage>\n  </mappingstorage>\n</zodb>\n"
+    times = {}
+    for wall in (False, True):
+        pipe = Pipe([("open",), ("batch", "read_hot", 2, wall), ("stop",)])
+        nativeworker.main(pipe, config, [0, 1], 2, 1, KB)
+        assert {status for status, _ in pipe.sent} == {"ok"}
+        times[wall] = pipe.sent[-1][1]
+
+    assert times[False] == [0.002, 0.002]
+    assert min(times[True]) >= 0.1
 
 
 def test_a_rival_without_its_database_is_a_usage_error(monkeypatch, capsys):

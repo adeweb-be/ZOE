@@ -25,7 +25,7 @@
         }
       }
     },
-    "seconds": { "description": "The time of the slowest worker for one transaction.", "type": "number", "exclusiveMinimum": 0 }
+    "seconds": { "description": "The wall time of one transaction of each worker: from the start of the workers to the end of the last one. It holds the wait for the GIL.", "type": "number", "exclusiveMinimum": 0 }
   },
   "properties": {
     "schema_version": { "description": "The version of this schema. A change that a reader of the previous version cannot read increments it.", "const": 1 },
@@ -127,7 +127,7 @@
                   "required": ["name", "transactions", "pairs", "ratio", "low", "high", "verdict"],
                   "properties": {
                     "name": { "enum": ["add", "update", "read_cold", "read_warm", "read_hot"] },
-                    "transactions": { "description": "The transactions that each worker runs in a row in one batch. A time of a pair is the time of the slowest worker for one of them.", "type": "integer", "minimum": 1 },
+                    "transactions": { "description": "The transactions that each worker runs in a row in one batch. A time of a pair is the wall time of one of them.", "type": "integer", "minimum": 1 },
                     "pairs": {
                       "description": "The pairs in the order that they ran. The warmup pair is not in the list.",
                       "type": "array",

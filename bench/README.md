@@ -140,7 +140,9 @@ just bench native report target/bench/native/<started>.json
 | `relstorage`, with history | `zoe-native`, the native client of `zoe serve` | the 6 cells of the gate |
 | `relstorage-hf`, without history | `zoe-native` | the 6 cells of the gate |
 
-The ratio is the time of the rival divided by the time of ZOE: above 1, ZOE is faster. Each storage runs with its default settings. RelStorage needs `ZOE_BENCH_PG_DSN` or `--dsn`, a PostgreSQL database that the run empties before each cell; without it, the run skips the two rivals and says so. The run prints one report for each rival and exits with 1 when ZOE is not faster in each cell. It is a measure, not a gate of a phase.
+The ratio is the time of the rival divided by the time of ZOE: above 1, ZOE is faster. Each storage runs with its default settings. RelStorage needs `ZOE_BENCH_PG_DSN` or `--dsn`, a PostgreSQL database that the run empties before each cell; without it, the run skips the two rivals and says so. On CPython 3.14t, `psycopg2-binary` has no wheel: its build needs `pg_config`, and `LD_LIBRARY_PATH` must hold the directory of `libpq.so.5` for the run. The run prints one report for each rival and exits with 1 when ZOE is not faster in each cell. It is a measure, not a gate of a phase.
+
+The time of a transaction is its wall time: from the start of the workers to the end of the last one. The gate takes the time of the slowest worker, whose clock starts when its thread runs, so it does not count the wait for the GIL before that. ZEO and ZOE both run with the GIL or both without it, so the clock leaves out the same wait for both. RelStorage does not: `psycopg2`, its driver, turns the GIL on in a free-threaded build. With 16 threads and hot reads of 1 KB, the clock of the gate gives 0.8 for a pair whose wall times give 7.5. `workers` in the document says for each process if it ran with the GIL.
 
 Three facts limit what a ratio says:
 
