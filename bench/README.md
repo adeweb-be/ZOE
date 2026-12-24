@@ -155,7 +155,7 @@ The time of a transaction is its wall time: from the start of the workers to the
 Three facts limit what a ratio says:
 
 - The two storages take turns with no pause. Work that a storage does after its commits, such as the fold of the write-ahead log of ZOE or the autovacuum of PostgreSQL, can slow the next batch of the other storage.
-- PostgreSQL runs where the DSN says, with the settings that it has. Run it on the disk of the work directory, else the commits compare two disks.
+- PostgreSQL runs where the DSN says, with the settings that it has. Run it on the disk of the work directory, else the commits compare two disks. In a container, give it the network of the host (`--network host`): the published port of a container adds about 16 µs to each request, and `zoe serve` has no such port.
 - The time of a sync changes with the state of the disk. Compare the ratio and its interval, not the times of two runs.
 
 ## The client benchmark

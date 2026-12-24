@@ -15,7 +15,7 @@ ZOE (Zope Object Engine) is a ZODB storage written in Rust that Plone can use un
 ### Goals
 
 1. **Drop-in for Plone 6.1 and later.** Only the storage section of `zope.conf` changes, no code: `<zoe>`, or a `<zeoclient>` with `msgpack` on `zoe serve` (F2).
-2. **The fastest storage for Plone**: faster than `FileStorage`, ZEO and RelStorage on Postgres in `zodbshootout`, cold, warm and hot. The published runs compare it with ZEO only.
+2. **The fastest storage for Plone**: faster than `FileStorage`, ZEO and RelStorage on Postgres in `zodbshootout`, cold, warm and hot. It holds against ZEO and RelStorage, and not yet against `FileStorage` for commits of 100 KB records with one thread ([the finding](../findings/faster-than-the-other-storages.md)). The published runs compare it with ZEO only.
 3. **Asynchronous where it pays**: the server answers the requests of a connection side by side, and `zoe-client` is asynchronous. ZODB objects load synchronously. The awaitables for Python are not built.
 4. **ACID** (N1, N2): a commit is atomic, and durable when `tpc_finish` returns, except a deferred restore (see "Tids"). Each connection reads a snapshot. After a crash, the last durable commit is the state. With a standby in sync, both servers hold a commit with a sync before `tpc_finish` returns (ADR 0075).
 5. **Fewer `ConflictError`s**: a lock for each object, optional early locks, and merges in Rust. Python resolves only the rest, never in the server.
