@@ -2415,7 +2415,9 @@ pub(crate) mod tests {
     }
 
     use super::*;
-    use crate::backend::{BlobRecord, Bytes, Record, RecordMeta, TxnIter, TxnRecords, WriteTxn};
+    use crate::backend::{
+        BlobRecord, Bytes, Pickle, Record, RecordMeta, TxnIter, TxnRecords, WriteTxn,
+    };
     use crate::format;
     use crate::format::Codec;
     use crate::kv::{Flavour, Swept};
@@ -2615,7 +2617,11 @@ pub(crate) mod tests {
             self.inner.history(oid, limit)
         }
 
-        fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)> {
+        fn load_before_next(
+            &self,
+            oid: Oid,
+            tid: Tid,
+        ) -> Result<(Option<Record<Pickle>>, Option<Tid>)> {
             self.inner.load_before_next(oid, tid)
         }
 

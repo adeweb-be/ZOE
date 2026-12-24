@@ -1223,16 +1223,30 @@ impl Storage {
     ) -> PyResult<Option<LoadedRow<'py>>> {
         let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
         let store = self.opened(py)?;
-        let record = py
-            .detach(move || store.load_before(oid, tid))
+        let (record, store) = py
+            .detach(move || {
+                let record = store.load_before_held(oid, tid)?;
+                // A held pickle keeps the database open, and the close of the
+                // database writes to its file. So the share of the store,
+                // which holds the lock of the directory, drops after it.
+                let held = record.as_ref().is_some_and(|record| record.data.is_held());
+                Ok((record, held.then_some(store)))
+            })
             .map_err(|e| core(py, e))?;
-        Ok(record.map(|record| {
+        let row = record.as_ref().map(|record| {
             (
                 PyBytes::new(py, &record.data),
                 p64(py, record.serial.0),
                 record.next.map(|next| p64(py, next.0)),
             )
-        }))
+        });
+        if let Some(store) = store {
+            py.detach(move || {
+                drop(record);
+                drop(store);
+            });
+        }
+        Ok(row)
     }
 
     /// Return the pickle that the transaction `serial` wrote for `oid`.

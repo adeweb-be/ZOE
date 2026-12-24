@@ -41,7 +41,7 @@ pub mod vfs;
 mod wal;
 pub mod worker;
 
-pub use backend::{BlobRecord, Bytes, Record, RecordEncoding, TxnMeta, TxnStatus};
+pub use backend::{BlobRecord, Bytes, Pickle, Record, RecordEncoding, TxnMeta, TxnStatus};
 pub use blob::{BlobFile, BlobReader, CheckedBlob, fill};
 pub use clock::{
     Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, days_from_civil, tid_seconds,

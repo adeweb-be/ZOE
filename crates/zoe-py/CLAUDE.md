@@ -51,6 +51,7 @@ The package, in `python/zoedb/src/zoe/`:
 - Lock order: the mutex of a transaction (`Entry::txn`), then the mutex of its notes (`Entry::notes`). Never the other way.
 - The per-OID locks of a vote are not mutexes. They stay held while `_p_resolveConflict` runs. The call holds no mutex of the entry then, so `close` and a `tpc_abort` of another thread can end the transaction.
 - The last share of a store closes the database. Drop each `StoreRef` without the GIL: move it into the detached closure, also on an error path.
+- `loadBefore` keeps its `StoreRef` as long as a held pickle, and drops the pickle first. Else the database closes, with a write to its file, after the release of the lock of the store.
 
 ## The storage
 

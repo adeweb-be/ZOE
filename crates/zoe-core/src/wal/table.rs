@@ -53,6 +53,18 @@ struct Place {
     frame: Range<usize>,
 }
 
+/// A frame of an entry, with its share of the entry.
+pub(super) struct LogFrame {
+    entry: Arc<LogEntry>,
+    frame: Range<usize>,
+}
+
+impl AsRef<[u8]> for LogFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.entry.bytes[self.frame.clone()]
+    }
+}
+
 /// An op of the backlog on a namespace row: a write with its frame, or a
 /// removal.
 #[derive(Clone, Debug)]
@@ -197,7 +209,11 @@ pub(super) struct Table {
 impl Table {
     /// Return the entry `number`.
     fn entry(&self, number: u64) -> &LogEntry {
-        &self.entries[(number - self.base) as usize].entry
+        &self.held(number).entry
+    }
+
+    fn held(&self, number: u64) -> &Held {
+        &self.entries[(number - self.base) as usize]
     }
 
     /// Return the bytes at `place`.
@@ -451,11 +467,25 @@ impl Table {
     /// Return the newest version of `oid` before `tid` and at or before
     /// `p`, with its frame.
     pub(super) fn newest_before(&self, oid: Oid, tid: Tid, p: Tid) -> Option<(Tid, &[u8])> {
+        let (tid, place) = self.newest_place(oid, tid, p)?;
+        Some((tid, self.bytes(place)))
+    }
+
+    /// Return what `newest_before` returns, with a frame that does not
+    /// borrow the table.
+    pub(super) fn newest_held(&self, oid: Oid, tid: Tid, p: Tid) -> Option<(Tid, LogFrame)> {
+        let (tid, place) = self.newest_place(oid, tid, p)?;
+        let entry = Arc::clone(&self.held(place.entry).entry);
+        let frame = place.frame.clone();
+        Some((tid, LogFrame { entry, frame }))
+    }
+
+    fn newest_place(&self, oid: Oid, tid: Tid, p: Tid) -> Option<(Tid, &Place)> {
         let end = tid.min(after(p));
         self.records
             .range((oid, Tid::ZERO)..(oid, end))
             .next_back()
-            .map(|(&(_, tid), place)| (tid, self.bytes(place)))
+            .map(|(&(_, tid), place)| (tid, place))
     }
 
     /// Return the serial of the oldest version of `oid` at or after `tid`

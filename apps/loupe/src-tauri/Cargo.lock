@@ -4827,6 +4827,7 @@ dependencies = [
  "ring",
  "thiserror 2.0.21",
  "tracing",
+ "twox-hash",
  "xxhash-rust",
  "zeroize",
  "zoe-pickle",

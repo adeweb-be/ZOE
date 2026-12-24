@@ -155,8 +155,10 @@ pub(crate) mod wal;
 pub mod window;
 
 use std::borrow::Cow;
+use std::hash::Hasher;
 use std::sync::Arc;
 
+use twox_hash::XxHash3_64;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::backend::{TxnMeta, TxnStatus};
@@ -819,13 +821,29 @@ pub fn decode_frame_in<'a>(
 /// Return the checksum of a frame: the xxh3-64 hash of the tag of
 /// `space`, `key`, `header`, `slots` and `payload`, in this order.
 fn checksum(space: KeySpace, key: &[u8], header: &[u8], slots: &[u8], payload: &[u8]) -> u64 {
-    let mut hasher = Xxh3::new();
-    hasher.update(&[space.tag()]);
-    hasher.update(key);
-    hasher.update(header);
-    hasher.update(slots);
-    hasher.update(payload);
-    hasher.digest()
+    hash(&[&[space.tag()], key, header, slots, payload])
+}
+
+/// The length from which `hash` uses twox-hash.
+const LONG_HASH: usize = 4096;
+
+/// Return the xxh3-64 hash, with the seed 0, of `parts` in this order.
+///
+/// Two libraries give the same hash. twox-hash uses AVX2 when the processor
+/// has it, so it is faster for long data. xxhash-rust starts faster.
+fn hash(parts: &[&[u8]]) -> u64 {
+    if parts.iter().map(|part| part.len()).sum::<usize>() < LONG_HASH {
+        let mut hasher = Xxh3::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        return hasher.digest();
+    }
+    let mut hasher = XxHash3_64::new();
+    for part in parts {
+        hasher.write(part);
+    }
+    hasher.finish()
 }
 
 /// Return the key of a record: the oid, then the tid, both big-endian.
@@ -1038,6 +1056,22 @@ mod tests {
     /// The key of the record of oid 1 at tid 9.
     fn key() -> [u8; 16] {
         record_key(Oid(1), Tid(9))
+    }
+
+    /// The two libraries of `hash` give the hash of the reference, for each
+    /// split of the data.
+    #[test]
+    fn a_hash_of_parts_is_the_hash_of_the_whole() {
+        let data: Vec<u8> = (0..70_000_usize).map(|i| (i * 31 % 253) as u8).collect();
+        let long = LONG_HASH - 70..LONG_HASH + 1100;
+        for len in (0..1100).chain(long).chain([16_384, 65_535, 70_000]) {
+            let whole = &data[..len];
+            let (key, rest) = whole.split_at(len.min(17));
+            let (header, payload) = rest.split_at(rest.len().min(24));
+            let expected = xxhash_rust::xxh3::xxh3_64(whole);
+            assert_eq!(hash(&[whole]), expected, "{len} bytes");
+            assert_eq!(hash(&[key, header, &[], payload]), expected, "{len} bytes");
+        }
     }
 
     #[test]

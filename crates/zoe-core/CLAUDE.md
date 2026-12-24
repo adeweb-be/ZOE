@@ -99,6 +99,7 @@ In `crates/zoe-core/src/`:
 - A read of damaged data gives the corruption error of its key space, never an absent value, an older record or other bytes.
 - Check that each key of a scan is in its range and after the key before it (`Bounds`, `inside`). A damaged page of redb can give another key, whose frame passes its checksum. Some methods of `Backend`, such as `mark_rows` and `vector_rows`, leave this check to their caller.
 - Read what must agree in one snapshot: between two, a pack can remove a row. Excuse a missing row only when its tid is at or before `pack_watermark`. Else it is `CorruptTxn`.
+- A held `Pickle` keeps a snapshot of redb or an entry of the log, also after the drop of the store. Drop it soon: until then, no commit reuses the freed pages. Drop it before the store: else the close of redb writes to the file after the release of the lock.
 - Read the rows of `txns` before the index keys of their tids. Else a pack between the two reads makes a sound key look damaged.
 - Publish the last tid only when readers see the whole batch. The iterator stops at it, so an earlier publication hides records.
 - What outlives a call, such as `Transactions` or `BlobFile`, holds a `Weak<Opened>`. An `Arc` keeps the store open.

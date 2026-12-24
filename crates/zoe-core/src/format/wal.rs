@@ -66,7 +66,7 @@
 
 use std::ops::Range;
 
-use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
@@ -261,10 +261,7 @@ impl EntryHeader {
 /// Return the body checksum of an entry: the xxh3-64 hash of header bytes 0
 /// to 39, then the body.
 fn body_sum(header: &[u8], body: &[u8]) -> u64 {
-    let mut hasher = Xxh3::new();
-    hasher.update(header);
-    hasher.update(body);
-    hasher.digest()
+    super::hash(&[header, body])
 }
 
 /// The kind of an op.

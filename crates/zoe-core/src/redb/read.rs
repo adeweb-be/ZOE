@@ -6,7 +6,7 @@ use std::ops::Bound::{self, Included, Unbounded};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use redb::ReadableTable;
+use redb::{OwnedAccessGuard, ReadableTable};
 
 #[cfg(feature = "testing")]
 use super::KV_EXPIRY;
@@ -17,8 +17,8 @@ use super::{
     open_optional, outbox, refused, text, vectors, window,
 };
 use crate::backend::{
-    Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta,
-    Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk, WriteTxn,
+    Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Pickle, Record, RecordEncoding,
+    RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
@@ -27,6 +27,16 @@ use crate::format::pair::PairRows;
 use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
+
+/// The frame of a row in a page of the cache of redb. It keeps the read
+/// transaction, so the page stays as it is.
+struct StoredFrame(OwnedAccessGuard<&'static [u8]>);
+
+impl AsRef<[u8]> for StoredFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.value()
+    }
+}
 
 impl Backend for RedbBackend {
     fn load_before(&self, oid: Oid, tid: Tid) -> Result<Option<Record>> {
@@ -244,15 +254,32 @@ impl Backend for RedbBackend {
         Ok(history)
     }
 
-    fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)> {
+    fn load_before_next(
+        &self,
+        oid: Oid,
+        tid: Tid,
+    ) -> Result<(Option<Record<Pickle>>, Option<Tid>)> {
         let txn = self.db.begin_read().map_err(backend)?;
         let records = txn.open_table(RECORDS).map_err(backend)?;
         let start = format::record_key(oid, Tid::ZERO);
         let split = format::record_key(oid, tid);
         let end = format::record_key(oid, Tid::MAX);
-        let before = newest(&records, oid, &start..&split, |key, value| {
-            self.record(oid, key, value)
-        })?;
+        let before = match records
+            .range_owned(&start..&split)
+            .map_err(backend)?
+            .next_back()
+        {
+            Some(entry) => {
+                let (key, value) = entry.map_err(backend)?;
+                let key = key.value();
+                inside(key, start..split, corrupt_record(oid))?;
+                let (_, tid) = format::split_record_key(key);
+                Some(Record::held(tid, StoredFrame(value), |bytes| {
+                    Ok(self.frame(oid, key, bytes)?.1)
+                })?)
+            }
+            None => None,
+        };
         // The key of the next record gives its serial. Its frame is
         // verified and not decoded: the load returns no byte of it.
         let next = match records.range(&split..=&end).map_err(backend)?.next() {

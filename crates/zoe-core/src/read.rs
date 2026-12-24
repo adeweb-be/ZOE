@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 
-use crate::backend::{Backend, BlobRecord, Record, TxnMeta};
+use crate::backend::{Backend, BlobRecord, Pickle, Record, TxnMeta};
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
 use crate::store::{Opened, Store};
@@ -24,9 +24,9 @@ use crate::types::{Oid, Tid};
 
 /// A record that `load_before` found.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadedRecord {
+pub struct LoadedRecord<P = Vec<u8>> {
     /// The pickle.
-    pub data: Vec<u8>,
+    pub data: P,
     /// The serial of the record.
     pub serial: Tid,
     /// The serial of the next record of the same oid. It is `None` when
@@ -344,6 +344,17 @@ impl Store {
     /// with `NotFound` when `oid` has no record, or when the record is a
     /// deletion.
     pub fn load_before(&self, oid: Oid, tid: Tid) -> Result<Option<LoadedRecord>> {
+        let record = self.load_before_held(oid, tid)?;
+        Ok(record.map(|record| LoadedRecord {
+            data: record.data.into(),
+            serial: record.serial,
+            next: record.next,
+        }))
+    }
+
+    /// Return what `load_before` returns, with a pickle that can stay in
+    /// the memory of the store (see `Pickle`).
+    pub fn load_before_held(&self, oid: Oid, tid: Tid) -> Result<Option<LoadedRecord<Pickle>>> {
         match self.backend.load_before_next(oid, tid)? {
             (Some(record), _) if record.data.is_empty() => Err(ZoeError::NotFound { oid }),
             (Some(record), next) => Ok(Some(LoadedRecord {

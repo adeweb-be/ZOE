@@ -6,7 +6,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::ops::{Bound, ControlFlow};
+use std::fmt;
+use std::ops::{Bound, ControlFlow, Deref};
 use std::sync::Arc;
 
 use crate::clock::Clock;
@@ -14,7 +15,7 @@ use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
 use crate::format::pair::PairRows;
-use crate::format::{self, Codec, Frames, KeySpace};
+use crate::format::{self, Codec, Frame, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 pub(crate) use crate::redb::Walk;
 use crate::scrub::{LogItem, ScanRow, Table};
@@ -38,16 +39,123 @@ pub type TxnIter<'a> = Box<dyn Iterator<Item = Result<TxnMeta>> + 'a>;
 /// snapshot.
 pub type TxnRecords = (TxnMeta, Vec<(Oid, Bytes)>);
 
+/// The length from which `Pickle` holds the bytes of the backend. A copy of
+/// a shorter pickle costs less than the reference.
+const HELD_PICKLE: usize = 16 << 10;
+
+/// The pickle of a record that a load found.
+///
+/// A long pickle that the store holds as it is stays in its place: a page of
+/// the cache or an entry of the log. So a caller that copies the pickle
+/// makes the only copy. The reference keeps that memory and the snapshot of
+/// the read, also after the drop of the store. Drop it soon, and before the
+/// store: the close of the database waits for it, and it writes to the file.
+pub struct Pickle(Place);
+
+/// Where the bytes of a `Pickle` are.
+enum Place {
+    Owned(Bytes),
+    /// The last `len` bytes of a frame that the backend holds.
+    Held {
+        frame: Box<dyn AsRef<[u8]> + Send + Sync>,
+        len: usize,
+    },
+}
+
+impl Pickle {
+    /// Tell if the pickle refers to memory of the store.
+    pub fn is_held(&self) -> bool {
+        matches!(self.0, Place::Held { .. })
+    }
+}
+
+impl Deref for Pickle {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Place::Owned(data) => data,
+            Place::Held { frame, len } => {
+                let frame = (**frame).as_ref();
+                &frame[frame.len() - len..]
+            }
+        }
+    }
+}
+
+impl From<Bytes> for Pickle {
+    fn from(data: Bytes) -> Self {
+        Self(Place::Owned(data))
+    }
+}
+
+impl From<Pickle> for Bytes {
+    fn from(pickle: Pickle) -> Self {
+        match pickle.0 {
+            Place::Owned(data) => data,
+            Place::Held { .. } => pickle.to_vec(),
+        }
+    }
+}
+
+impl fmt::Debug for Pickle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// One version of one object: a row of the `records` key space.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Record {
+pub struct Record<D = Bytes> {
     /// The tid that wrote this version. It is the serial of the record.
     pub tid: Tid,
     /// The serial of the previous version of the object.
     pub prev: Tid,
     /// The pickle bytes. An empty value marks a deletion by
     /// `deleteObject`. Pack removes records and writes no deletion.
-    pub data: Bytes,
+    pub data: D,
+}
+
+impl Record<Pickle> {
+    /// Return the version `tid` whose record frame is `frame`. `decode`
+    /// checks the frame and decodes it. The payload is the end of a frame,
+    /// so the data that a decode borrows is the end too.
+    pub(crate) fn held<F>(
+        tid: Tid,
+        frame: F,
+        decode: impl for<'a> FnOnce(&'a [u8]) -> Result<Frame<'a>>,
+    ) -> Result<Self>
+    where
+        F: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        let Frame { prev, data, .. } = decode(frame.as_ref())?;
+        let len = match data {
+            Cow::Borrowed(data) if data.len() >= HELD_PICKLE => data.len(),
+            data => {
+                return Ok(Self {
+                    tid,
+                    prev,
+                    data: data.into_owned().into(),
+                });
+            }
+        };
+        let frame = Box::new(frame);
+        Ok(Self {
+            tid,
+            prev,
+            data: Pickle(Place::Held { frame, len }),
+        })
+    }
+}
+
+impl From<Record> for Record<Pickle> {
+    fn from(record: Record) -> Self {
+        Self {
+            tid: record.tid,
+            prev: record.prev,
+            data: record.data.into(),
+        }
+    }
 }
 
 /// The blob record of one blob file: a row of the `blobs` key space. The
@@ -352,7 +460,8 @@ pub trait Backend: Send + Sync {
     /// Return the newest version of `oid` with a tid lower than `tid`, and
     /// the serial of the oldest version of `oid` with a tid at or after
     /// `tid`. One snapshot gives both.
-    fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)>;
+    fn load_before_next(&self, oid: Oid, tid: Tid)
+    -> Result<(Option<Record<Pickle>>, Option<Tid>)>;
 
     /// Return the oids that each transaction from `from` to `to` wrote,
     /// both bounds included. The oids of a transaction are in ascending
@@ -1580,7 +1689,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn load_before_next(&self, _: Oid, _: Tid) -> Result<(Option<Record>, Option<Tid>)> {
+        fn load_before_next(
+            &self,
+            _: Oid,
+            _: Tid,
+        ) -> Result<(Option<Record<Pickle>>, Option<Tid>)> {
             Ok((None, None))
         }
 
