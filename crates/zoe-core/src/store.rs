@@ -433,7 +433,9 @@ pub struct WriteLog {
     /// default is 64 MiB.
     pub segment_bytes: u64,
     /// The backlog at which the fold starts: the bytes of the commits that
-    /// the log holds and the tables do not. The default is 16 MiB.
+    /// the log holds and the tables do not. The fold waits for a pause of
+    /// the commits while the backlog is below half of `backlog_bytes`. The
+    /// default is 16 MiB.
     pub fold_bytes: u64,
     /// The age of the oldest commit of the backlog at which the fold
     /// starts, on the monotonic time of the store clock. It bounds the time

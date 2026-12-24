@@ -204,6 +204,11 @@ impl SyncMark {
         Syncing(self)
     }
 
+    /// Tell if a sync runs.
+    pub(super) fn runs(&self) -> bool {
+        !self.count.load(Ordering::SeqCst).is_multiple_of(2)
+    }
+
     /// Wait for the end of the sync that runs, if one runs, on `waiter`,
     /// the waiter of the fold. Do not wait for the next one.
     pub(super) fn wait_end(&self, waiter: &dyn Waiter) {
