@@ -30,7 +30,6 @@ verdict then is undecided, and it fails the gate.
 
 import contextlib
 import datetime
-import functools
 import math
 import multiprocessing
 import os
@@ -206,12 +205,15 @@ def measure(
     out: TextIO,
     dsn: str | None = None,
     wall: bool = False,
+    reader: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Run cells and scenarios on a pair of storages, the baseline first.
 
     Return the head of the result document with the rule, and one entry
     per cell. RelStorage needs dsn, a database that this function empties.
-    With wall, a batch gives its wall time, as `shootout.nativeworker` says.
+    With wall, a batch gives its wall time, and with reader, the second
+    storage, a storage of ZOE, runs with the reader of ZOE, as
+    `shootout.nativeworker` says.
     The function prints the row of each scenario when it ends.
     """
     workdir = Path(workdir or tempfile.gettempdir())
@@ -229,6 +231,7 @@ def measure(
             storages,
             dsn,
             wall,
+            reader,
         )
         for cell in cells
     ]
@@ -259,9 +262,12 @@ def _cell(
     storages: tuple[str, str] = PAIR,
     dsn: str | None = None,
     wall: bool = False,
+    reader: bool = False,
 ) -> dict:
     """Run the scenarios of one cell, and return its entry."""
-    new_group = functools.partial(_Group, wall=True) if wall else _Group
+    options = {name: {"wall": True} if wall else {} for name in storages}
+    if reader:
+        options[storages[1]]["reader"] = True
     records = {name: directory / f"gil-{name}" for name in storages}
     with contextlib.ExitStack() as stack:
         groups = {}
@@ -271,7 +277,8 @@ def _cell(
             records[name].mkdir()
             reset_database(STORAGES[name], dsn)
             config = stack.enter_context(zconfig(STORAGES[name], store, dsn))
-            groups[name] = stack.enter_context(new_group(config, cell, records[name]))
+            group = _Group(config, cell, records[name], **options[name])
+            groups[name] = stack.enter_context(group)
         admin = None
         if storages[1] in COUNTS_COLD_LOADS:
             admin = admin_address(directory / storages[1])
@@ -341,11 +348,19 @@ def _pairs(
 class _Group:
     """The worker processes of one storage in one cell."""
 
-    def __init__(self, config: str, cell: Cell, records: Path, wall: bool = False):
+    def __init__(
+        self,
+        config: str,
+        cell: Cell,
+        records: Path,
+        wall: bool = False,
+        reader: bool = False,
+    ):
         self.config = config
         self.cell = cell
         self.records = records
         self.wall = wall
+        self.reader = reader
         self.processes = []
 
     def __enter__(self):
@@ -370,6 +385,7 @@ class _Group:
                         c,
                         self.cell.objects,
                         self.cell.object_size,
+                        self.reader,
                     ),
                     daemon=True,
                 )

@@ -28,6 +28,9 @@ hold its wait for the GIL before that. With `wall`, the time of each worker
 is the wall time of the process: from the start of its workers to the end of
 the last one.
 
+With `reader`, a process gives its DB the reader of ZOE (ADR 0057), as
+`zoe.plone` does when Zope opens its main database.
+
 The driver sends one command at a time. The process answers each one with
 `("ok", value)`, or with `("error", traceback)`, and then it stops.
 """
@@ -48,12 +51,25 @@ from zodbshootout.speedtest import SpeedTestData
 KEY = "speedtest"
 
 
-def main(pipe, config: str, workers: list[int], concurrency: int, objects: int, size):
+def main(
+    pipe,
+    config: str,
+    workers: list[int],
+    concurrency: int,
+    objects: int,
+    size: int,
+    reader: bool = False,
+):
     """Run the commands of the driver until it sends `stop`."""
     db = None
     threads = []
     try:
         db = ZODB.config.databaseFromString(config)
+        if reader:
+            # Only a process of ZOE imports it.
+            from zoe.reader import install
+
+            install(db)
         # Each worker opens up to three connections at once. A larger pool
         # keeps ZODB from warning about them.
         db.setPoolSize(3 * len(workers) + 7)

@@ -100,10 +100,11 @@
       "description": "The two storages and their cells.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["rival", "storage", "cells"],
+      "required": ["rival", "storage", "reader", "cells"],
       "properties": {
         "rival": { "description": "The storage that ZOE is compared with, on its default settings. relstorage keeps history, relstorage-hf does not.", "enum": ["filestorage", "relstorage", "relstorage-hf"] },
         "storage": { "description": "The form of ZOE that takes the place of the rival: zoe in the process of the application, or zoe-native, the native client of zoe serve.", "enum": ["zoe", "zoe-native"] },
+        "reader": { "description": "The reader that decodes the records in the storage of ZOE (ADR 0057): zoe, which zoe.plone gives to a Plone site, or zodb, the reader of ZODB, as in an application without zoe.plone. The rival always runs with the reader of ZODB.", "enum": ["zoe", "zodb"] },
         "cells": {
           "description": "One entry per cell that the run measured.",
           "type": "array",

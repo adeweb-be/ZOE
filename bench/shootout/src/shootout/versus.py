@@ -19,8 +19,14 @@ driver of RelStorage, turns the GIL on, and ZOE runs without it. So the
 threads of RelStorage would wait for the GIL before their clocks start, and
 that wait would not count.
 
-Each storage runs with its default settings. The two storages take turns, so
-work of one storage in the background can slow a batch of the other.
+Each storage runs with its default settings, as in a Plone site. There
+`zoe.plone` gives the reader of ZOE to the database when its storage is one of
+ZOE, and a database on a rival keeps the reader of ZODB. The reader decodes a
+record in Rust. `reader="zodb"` runs ZOE as an application without `zoe.plone`
+does.
+
+The two storages take turns, so work of one storage in the background can
+slow a batch of the other.
 
 `run` returns one result document for one rival. The document validates
 against `bench/schema/versus.schema.json`. `report` prints its rows.
@@ -40,6 +46,8 @@ RIVALS = {
     "relstorage": "zoe-native",
     "relstorage-hf": "zoe-native",
 }
+# The reader of the records in ZOE: its own, or the one of ZODB.
+READERS = ("zoe", "zodb")
 
 
 def cells_of(rival: str) -> tuple[native.Cell, ...]:
@@ -57,12 +65,13 @@ def run(
     workdir: Path | None = None,
     machine: str | None = None,
     dsn: str | None = None,
+    reader: str = "zoe",
     out: TextIO = sys.stdout,
 ) -> dict:
     """Run rival against ZOE, and return the result document.
 
     Without cells, run each cell that rival can run. RelStorage needs dsn, a
-    database that the run empties.
+    database that the run empties. reader is the one that ZOE runs with.
     """
     storage = RIVALS[rival]
     software = native.SOFTWARE
@@ -78,8 +87,10 @@ def run(
         out,
         dsn,
         wall=True,
+        reader=reader == "zoe",
     )
-    return head | {"versus": {"rival": rival, "storage": storage, "cells": entries}}
+    versus = {"rival": rival, "storage": storage, "reader": reader, "cells": entries}
+    return head | {"versus": versus}
 
 
 def report(result: dict, out: TextIO) -> int:
@@ -89,7 +100,8 @@ def report(result: dict, out: TextIO) -> int:
     rival, storage = versus["rival"], versus["storage"]
     python = environment.python_tag(result["python"])
     print(
-        f"{storage} against {rival} on {python}, {result['machine']['name']}, "
+        f"{storage} with the reader of {versus['reader']} against {rival} on "
+        f"{python}, {result['machine']['name']}, "
         f"commit {run_['commit'] or 'unknown'}, {run_['seconds']:.0f} s",
         file=out,
     )

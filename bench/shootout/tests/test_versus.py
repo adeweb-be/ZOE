@@ -18,6 +18,7 @@ import time
 
 import jsonschema
 import pytest
+from zoe.reader import Reader
 
 from shootout import KB, layout, native, nativeworker, versus
 from shootout.__main__ import main
@@ -55,7 +56,8 @@ def document(rival="filestorage", ratio=2.0, cells=None):
     ]
     head = json.loads(GATE.read_text())
     del head["cells"]
-    return head | {"versus": {"rival": rival, "storage": storages[1], "cells": entries}}
+    found = {"rival": rival, "storage": storages[1], "reader": "zoe", "cells": entries}
+    return head | {"versus": found}
 
 
 class Stopped:
@@ -160,6 +162,53 @@ def test_a_batch_counts_the_wait_of_a_thread_before_it_runs(monkeypatch):
 
     assert times[False] == [0.002, 0.002]
     assert min(times[True]) >= 0.1
+
+
+@pytest.mark.parametrize("reader", versus.READERS)
+def test_only_zoe_runs_with_its_reader(monkeypatch, tmp_path, reader):
+    given = []
+
+    class Group(native._Group):
+        def __init__(self, config, cell, records, **options):
+            given.append((records.name, options))
+            super().__init__(config, cell, records, **options)
+
+    monkeypatch.setattr(native, "_Group", Group)
+    result = versus.run(
+        "filestorage",
+        cells=[native.Cell("threads", 1, KB)],
+        scenarios=("read_hot",),
+        workdir=tmp_path,
+        reader=reader,
+        out=io.StringIO(),
+    )
+
+    jsonschema.validate(result, SCHEMA)
+    assert result["versus"]["reader"] == reader
+    of_zoe = {"reader": True} if reader == "zoe" else {}
+    assert given == [
+        ("gil-filestorage", {"wall": True}),
+        ("gil-zoe", {"wall": True} | of_zoe),
+    ]
+
+
+@pytest.mark.parametrize("reader", (True, False))
+def test_a_worker_reads_with_the_reader_that_it_gets(monkeypatch, reader):
+    seen = []
+
+    class Worker(Stopped):
+        def __init__(self, db, data, number):
+            conn = db.open()
+            seen.append(isinstance(conn._reader, Reader))
+            conn.close()
+
+    monkeypatch.setattr(nativeworker, "_Worker", Worker)
+    config = "<zodb>\n  <mappingstorage>\n  </mappingstorage>\n</zodb>\n"
+    pipe = Pipe([("open",), ("stop",)])
+    nativeworker.main(pipe, config, [0], 1, 1, KB, reader)
+
+    assert {status for status, _ in pipe.sent} == {"ok"}
+    assert seen == [reader]
 
 
 def test_a_rival_without_its_database_is_a_usage_error(monkeypatch, capsys):

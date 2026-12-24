@@ -217,6 +217,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=native.SCENARIOS,
         help="run only these scenarios (default: all 5)",
     )
+    versus_run.add_argument(
+        "--reader",
+        choices=versus.READERS,
+        default="zoe",
+        help="the reader of the records in ZOE: zoe, which zoe.plone gives to a "
+        "Plone site, or zodb, as in an application without it (default: zoe)",
+    )
     versus_report = versus_cmds.add_parser(
         "report", help="print the rows of a result and their counts"
     )
@@ -377,6 +384,7 @@ def _versus(args, parser) -> int:
             workdir=args.workdir,
             machine=args.machine,
             dsn=args.dsn,
+            reader=args.reader,
         )
         jsonschema.validate(result, schema)
         output = args.output or _stamped("versus", result, f"-{name}")
