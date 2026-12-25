@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import glob
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,9 @@ class StackConfig:
     name: str
     # The buildout scenario whose eggs the instances run.
     scenario: str
-    # "zeo" (runzeo with a FileStorage) or "zoe" (zoe serve).
+    # "zeo" (runzeo with a FileStorage), "zoe" (zoe serve), "postgresql"
+    # (PostgreSQL with the data of RelStorage), or "none": the storage is in
+    # the process of Zope.
     server: str
     # The section of the storage in zope.conf.
     section: str
@@ -43,6 +46,18 @@ class StackConfig:
     # the site into records of zoe.plone, with their tier 2 entry, before
     # the instances start (ADR 0046, section 9).
     member_properties: bool = False
+
+    @property
+    def in_process(self) -> bool:
+        return self.server == "none"
+
+    @property
+    def store(self) -> str:
+        """The store of the fixture that a run copies: "filestorage", "zoe"
+        or "postgresql"."""
+        if self.in_process:
+            return self.section
+        return "filestorage" if self.server == "zeo" else self.server
 
 
 STACKS = {
@@ -183,6 +198,46 @@ STACKS = {
             "conflicts: the client resolves through the vote (tier 3)",
         ),
     ),
+    "relstorage": StackConfig(
+        name="relstorage",
+        scenario="relstorage",
+        server="postgresql",
+        section="relstorage",
+        native=None,
+        description=(
+            "PostgreSQL with its default settings, and RelStorage with history, "
+            "as the FileStorage of zeo keeps it"
+        ),
+        differs=(
+            "server: PostgreSQL, one process for each connection",
+            "client: RelStorage with the driver psycopg2, and a cache that "
+            "takes each record up to 1 MB",
+        ),
+    ),
+    "filestorage": StackConfig(
+        name="filestorage",
+        scenario="filestorage",
+        server="none",
+        section="filestorage",
+        native=None,
+        description="FileStorage in the process of one Zope instance, no server",
+        differs=("server: none, one instance has the threads and the CPUs of all",),
+    ),
+    "zoe": StackConfig(
+        name="zoe",
+        scenario="zoe",
+        server="none",
+        section="zoe",
+        native=None,
+        description=(
+            "zoe.Storage in the process of one Zope instance, no server, "
+            "zoedb[plone] installed"
+        ),
+        differs=(
+            "server: none, one instance has the threads and the CPUs of all",
+            "zoe.plone: portal_uidgenerator takes its ids from a store sequence",
+        ),
+    ),
 }
 
 
@@ -281,6 +336,21 @@ def cpus_refusal(settings: Settings) -> str | None:
             f"{settings.instances}: give one list for each Zope instance"
         )
     return None
+
+
+def stack_settings(config: StackConfig, settings: Settings) -> Settings:
+    """Return the settings of a run of `config`. A storage in the process of
+    Zope takes one instance: it gets the threads of all the instances, and
+    the CPUs of the server and of the instances."""
+    if not config.in_process:
+        return settings
+    cpus = (settings.server_cpus, *instance_cpus(settings))
+    return dataclasses.replace(
+        settings,
+        instances=1,
+        threads=settings.instances * settings.threads,
+        zope_cpus=(",".join(dict.fromkeys(cpus)),),
+    )
 
 
 def instance_cpus(settings: Settings) -> tuple[str, ...]:
@@ -398,6 +468,13 @@ def missing_prerequisites(config: StackConfig) -> list[str]:
         )
     if config.server == "zeo" and not interpreter(STACKS["zeo"]).exists():
         missing.append("the zeo scenario: run `just plone zeo build`")
+    if config.server == "postgresql":
+        missing += [
+            f"{name}: run in the profile of the shell that has it, "
+            "`devenv --profile postgresql shell`"
+            for name in ("initdb", "postgres", "createdb")
+            if shutil.which(name) is None
+        ]
     if config.server == "zoe":
         try:
             servers.zoe_binary()
@@ -411,7 +488,9 @@ def missing_prerequisites(config: StackConfig) -> list[str]:
 
 
 def store_layout(store: Path, config: StackConfig) -> dict[str, Path]:
-    if config.server == "zeo":
+    if config.store == "postgresql":
+        return {"postgresql": store / "postgresql"}
+    if config.store == "filestorage":
         return {
             "data_fs": store / "filestorage" / "Data.fs",
             "blobs": store / "blobstorage",

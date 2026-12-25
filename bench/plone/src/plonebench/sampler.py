@@ -95,6 +95,52 @@ def read_process(pid: int) -> dict | None:
     }
 
 
+class Tree:
+    """The counters of a process and of all its descendants, summed. A child
+    that ended keeps its last counters in the sum, so no counter falls."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.seen: dict[int, dict] = {}
+
+    def read(self) -> dict | None:
+        root = read_process(self.pid)
+        if root is None:
+            return None
+        live = {self.pid: root}
+        for child in descendants(self.pid):
+            entry = read_process(child)
+            if entry is not None:
+                live[child] = entry
+        self.seen.update(live)
+        total = {}
+        for key in root:
+            # A gauge counts the processes that run.
+            entries = live if key in GAUGES else self.seen
+            values = [entry[key] for entry in entries.values()]
+            known = [value for value in values if value is not None]
+            total[key] = sum(known) if known else None
+        return total
+
+
+# The values of `read_process` that go up and down.
+GAUGES = ("threads", "rss")
+
+
+def descendants(pid: int) -> list[int]:
+    """Return the processes that `pid` started, and those that they started.
+    macOS has no /proc: the list is empty there."""
+    found = []
+    for task in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            children = [int(child) for child in task.read_text().split()]
+        except OSError:
+            continue
+        for child in children:
+            found += [child, *descendants(child)]
+    return found
+
+
 def read_sockets(pid: int) -> dict[int, int] | None:
     """Return the bytes that the process `pid` gave to each of its TCP
     sockets, by the inode of the socket: `bytes_sent` of `ss -i` without
@@ -334,20 +380,31 @@ class Sampler:
         self.zope_cpus = zope_cpus
         self.pids: dict[str, int] = {}
         self.stores: dict[str, tuple[Path, bool, SentBytes]] = {}
+        self.trees: dict[str, Tree] = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="sampler")
 
     def watch(
-        self, name: str, pid: int, store: Path | None = None, appends: bool = False
+        self,
+        name: str,
+        pid: int,
+        store: Path | None = None,
+        appends: bool = False,
+        tree: bool = False,
     ) -> None:
         """Sample process `pid` under `name`. For a server, `store` is its
-        store file, and `appends` says that the server only appends to it."""
+        store file, and `appends` says that the server only appends to it.
+        With `tree`, the numbers hold its descendants too. The pages that
+        several processes share count in the `rss` of each one."""
+        if tree:
+            self.trees[name] = Tree(pid)
         if store is not None and not DARWIN:
             self.stores[name] = (store, appends, SentBytes())
         self.pids[name] = pid
 
     def read(self, name: str, pid: int) -> dict | None:
-        entry = read_process(pid)
+        tree = self.trees.get(name)
+        entry = read_process(pid) if tree is None else tree.read()
         if entry is not None and name in self.stores:
             entry.update(store_counters(pid, *self.stores[name]))
         return entry

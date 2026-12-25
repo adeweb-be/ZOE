@@ -17,7 +17,10 @@ from pathlib import Path
 from plonebench import analysis, ledger
 
 STACK_ORDER = [
+    "filestorage",
+    "zoe",
     "zeo",
+    "relstorage",
     "zoe-native",
     "zoe-native-kv",
     "zoe-native-qi",
@@ -76,7 +79,11 @@ def pooled_latency(results: list[dict], step: int, trim: float, kinds=None) -> d
 
 
 def cpu_per_op(step: dict, names) -> float | None:
+    """The CPU seconds of the processes `names` for each operation that
+    succeeded. None when the step has none of them."""
     resources = step.get("resources", {}).get("processes", {})
+    if not any(name in resources for name in names):
+        return None
     ok = step["all"]["outcomes"]["ok"]
     total = sum(resources[n]["cpu_seconds"] for n in names if n in resources)
     return total / ok if ok else None
@@ -345,7 +352,7 @@ def durability(results: list[dict]) -> str:
 def build(runs: list[Path]) -> tuple[str, dict]:
     results = load(runs)
     summary = summarize(results)
-    lines = ["# Plone end-to-end benchmark: ZEO and ZOE", ""]
+    lines = ["# Plone end-to-end benchmark", ""]
     if results:
         env = results[0]["environment"]
         first = results[0]

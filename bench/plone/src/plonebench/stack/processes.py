@@ -17,6 +17,7 @@ from pathlib import Path
 
 from benchcommon import servers
 
+from plonebench.stack import postgresql
 from plonebench.stack.config import (
     INZOPE,
     PROBE,
@@ -77,7 +78,8 @@ def http_ok(url: str) -> bool:
 
 @dataclass
 class Stack:
-    """A running stack: its server, its instances and their files."""
+    """A running stack: its server, if it has one, its instances and their
+    files."""
 
     config: StackConfig
     settings: Settings
@@ -93,12 +95,16 @@ class Stack:
     # The server.
 
     def start_server(self, timeout: float = 120.0) -> None:
+        """Start the storage server. A stack with the storage in the process
+        of Zope has none."""
         # Each port of the run is free first: another run can hold any of them.
         ports = [self.settings.server_port, self.settings.admin_port]
         ports += [self.settings.base_port + i for i in range(self.settings.instances)]
         for port in ports:
             if port_open(port):
                 raise RuntimeError(f"port {port} is in use")
+        if self.config.in_process:
+            return
         log = open(self.run / "log" / "server.out", "w")
         self.logs.append(log)
         taskset = pin(self.settings.server_cpus)
@@ -122,6 +128,19 @@ class Stack:
             self.processes["server"] = process
             wait_for(
                 lambda: port_open(self.settings.server_port), timeout, "runzeo", process
+            )
+        elif self.config.server == "postgresql":
+            data = self.store / "postgresql"
+            process = subprocess.Popen(
+                [*taskset, *postgresql.command(data, self.settings)],
+                env=clean_environment(),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=self.run,
+            )
+            self.processes["server"] = process
+            wait_for(
+                lambda: postgresql.ready(self.settings), timeout, "PostgreSQL", process
             )
         else:
             command = [
@@ -169,7 +188,7 @@ class Stack:
         for sub in ("var/cache", "log", "blobcache"):
             (home / sub).mkdir(parents=True, exist_ok=True)
         conf = home / "zope.conf"
-        conf.write_text(zope_conf(self.config, self.settings, home, name))
+        conf.write_text(zope_conf(self.config, self.settings, home, name, self.store))
         return conf
 
     def start_instances(self, timeout: float = 300.0) -> None:
@@ -263,7 +282,10 @@ class Stack:
     def stop(self, timeout: float = 60.0) -> dict[str, int | None]:
         codes = self.stop_instances(timeout)
         if "server" in self.processes:
-            codes["server"] = servers.stop(self.processes.pop("server"), timeout)
+            server = self.processes.pop("server")
+            if self.config.server == "postgresql":
+                postgresql.stop(server)
+            codes["server"] = servers.stop(server, timeout)
         for log in self.logs:
             log.close()
         self.logs.clear()

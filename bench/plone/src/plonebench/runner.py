@@ -4,7 +4,8 @@
    file of the fixture when it does not have one (`workload.ensure_targets`).
 2. Restore the store of the stack from the fixture: a full copy, synced to
    the disk before the server starts.
-3. Start the server and the instances, and wait until each serves the site.
+3. Start the server, if the stack has one, and the instances, and wait until
+   each serves the site.
 4. Warm up with the `warmup` scenario, unless the run is a cold start.
 5. Run the scenario, with the server counters read before and after. With
    queued indexing, wait until the indexer applied the queue of the site.
@@ -163,6 +164,8 @@ def run(options: RunOptions) -> Path:
     # Locust and the verification read the targets file, never the whole
     # manifest. A fixture of an older build gets it here, once.
     workload.ensure_targets(fixture_dir)
+    if config.store == "postgresql":
+        fixture.ensure_postgresql(fixture_dir, options.settings)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run_id = f"{stamp}-{options.scenario}-{options.stack}-r{options.repetition}"
     run_dir = options.out or (stack.WORK / "runs" / run_id)
@@ -216,15 +219,7 @@ def run(options: RunOptions) -> Path:
     try:
         t0 = time.time()
         st.start_server()
-        # FileStorage only appends to Data.fs. zoe serve writes pages of
-        # zoe.redb in place.
-        layout = stack.store_layout(store, config)
-        if config.server == "zeo":
-            sample.watch("server", st.processes["server"].pid, layout["data_fs"], True)
-        else:
-            sample.watch(
-                "server", st.processes["server"].pid, layout["zoe"] / "zoe.redb"
-            )
+        _watch_server(sample, st)
         switches = (options.settings.split_merges, options.settings.folder_orders)
         if any(mode is not None for mode in switches):
             # The switches commit before the instances start, so every
@@ -265,7 +260,8 @@ def run(options: RunOptions) -> Path:
         sample.start()
         st.start_instances()
         for name, process in st.processes.items():
-            sample.watch(name, process.pid)
+            if name != "server":
+                sample.watch(name, process.pid)
         result["startup_seconds"] = time.time() - t0
         urls = st.urls()
 
@@ -329,12 +325,32 @@ def run(options: RunOptions) -> Path:
     return run_dir
 
 
+def _watch_server(sample: sampler.Sampler, st: stack.Stack) -> None:
+    """Sample the server of `st`. A storage in the process of Zope has none:
+    the numbers of the instance hold its work."""
+    if st.config.in_process:
+        return
+    pid = st.processes["server"].pid
+    layout = stack.store_layout(st.store, st.config)
+    if st.config.server == "zeo":
+        # FileStorage only appends to Data.fs.
+        sample.watch("server", pid, layout["data_fs"], appends=True)
+    elif st.config.server == "zoe":
+        # zoe serve writes pages of zoe.redb in place.
+        sample.watch("server", pid, layout["zoe"] / "zoe.redb")
+    else:
+        # PostgreSQL has a process for each connection.
+        sample.watch("server", pid, tree=True)
+
+
 def _counters(config: stack.StackConfig, settings: stack.Settings) -> dict:
     # Call this only outside the measured windows. The admin port of zoe
     # serve answers with send(), which wchar does not count, but the sampler
     # subtracts its socket bytes. Inside a window, the store bytes are then
     # too low.
-    counters = {"t": time.time(), "status": servers.server_status(settings.server_port)}
+    counters: dict = {"t": time.time()}
+    if config.server in ("zeo", "zoe"):
+        counters["status"] = servers.server_status(settings.server_port)
     if config.server == "zoe":
         try:
             counters["metrics"] = servers.prometheus(settings.admin_port)
