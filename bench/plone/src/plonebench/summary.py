@@ -183,7 +183,7 @@ def _software(results: list[dict]) -> dict:
     for result in results:
         software = result["environment"]["software"]
         recorded = dict(software.get("eggs") or {})
-        for name in ("zoedb", "zoe", "locust"):
+        for name in ("zoedb", "zoe", "locust", "postgresql"):
             recorded[name] = software.get(name)
         for name, version in recorded.items():
             if version:

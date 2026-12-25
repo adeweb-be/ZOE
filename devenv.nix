@@ -210,6 +210,14 @@ in
     processes.qdrant.exec = "just qdrant";
   };
 
+  # The PostgreSQL of the stack `relstorage` of `just bench plone`, which
+  # starts it on a cluster of its own. Enter the profile with
+  # `devenv --profile postgresql shell`. The default shell and CI do not
+  # fetch it.
+  profiles.postgresql.module = {
+    packages = [ pkgs.postgresql_17 ];
+  };
+
   # The tools of `just deploy kind`, which runs a pair of servers on a
   # Kubernetes cluster in Docker. Enter the profile with
   # `devenv --profile kind shell`. The default shell and CI do not fetch

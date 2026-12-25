@@ -156,7 +156,7 @@ def add_run(parser: argparse.ArgumentParser) -> None:
 def options_of(
     args, stack_name: str, scenario: str, repetition: int, campaign: bool = False
 ) -> runner.RunOptions:
-    settings = settings_of(args)
+    settings = stack.stack_settings(stack.STACKS[stack_name], settings_of(args))
     profile = args.profile
     if campaign:
         # A campaign gives the switch and the profile only to the stacks
@@ -320,10 +320,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         name = args.fixture or default_fixture()
         run = stack.WORK / "serve" / args.stack
-        store = fixture.restore(
-            fixture.fixture_dir(name), stack.STACKS[args.stack], run
-        )
-        st = stack.Stack(stack.STACKS[args.stack], settings_of(args), run, store)
+        config = stack.STACKS[args.stack]
+        settings = stack.stack_settings(config, settings_of(args))
+        if config.store == "postgresql":
+            fixture.ensure_postgresql(fixture.fixture_dir(name), settings)
+        store = fixture.restore(fixture.fixture_dir(name), config, run)
+        st = stack.Stack(config, settings, run, store)
         signal.signal(
             signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())
         )

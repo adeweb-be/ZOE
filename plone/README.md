@@ -10,6 +10,7 @@ The Plone instances that the suites and the benchmarks run against. zc.buildout 
 | `zeoclient.cfg` | a stock ZEO client of `zoe serve`, without zoedb |
 | `zoeclient.cfg` | `zoe.zeo.ClientStorage` (`<zoeclient>`) against `zoe serve`, with `zoedb[plone]` |
 | `zeoclient-mount.cfg` | two ZEO clients of one `zoe serve`, the second at the mount point `/content` |
+| `relstorage.cfg` | RelStorage on PostgreSQL: the eggs alone, for the stack `relstorage` of [`just bench plone`](../bench/README.md#the-plone-end-to-end-benchmark); `build` is its only command |
 
 `just plone <scenario>` builds a scenario and starts its instance in the foreground. `just plone <scenario> build` only builds it. `just plone <scenario> check` runs `set_admin.py` and `create_site.py` in the instance, which create the admin user and a Plone site. Then it starts the instance, and `read_site.py` reads the page of the site over HTTP. A new mark in the title of the site tells that the page comes from this instance. The instances listen on 127.0.0.1, on the port `ZOE_PLONE_PORT`, 8080 by default.
 

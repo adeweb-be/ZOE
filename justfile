@@ -321,7 +321,8 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
 # foreground, `just plone zoe build` only builds it, and `just plone zoe
 # check` creates a Plone site by script, starts the instance and reads the
 # site over HTTP. The other scenarios are filestorage, zeo, zeoclient,
-# zoeclient and zeoclient-mount. The instances of zeo, zeoclient, zoeclient
+# zoeclient, zeoclient-mount and relstorage, which only builds, for the
+# stack of `just bench plone`. The instances of zeo, zeoclient, zoeclient
 # and zeoclient-mount need their server. `just plone zeoclient check` builds
 # the `zoe` binary, starts `zoe serve` on target/plone/zeoclient/var/zoe and
 # stops it at the end; `just plone zoeclient check` does the same on
@@ -402,7 +403,11 @@ plone scenario="zoe" command="start" *args:
         exec uv run --locked --project python --python 3.13 pytest -q "${tests[@]}"
     fi
     if [ ! -f "plone/{{ scenario }}.cfg" ]; then
-        echo "just plone: unknown scenario {{ scenario }}. Use filestorage, zeo, zoe, zeoclient, zoeclient or zeoclient-mount." >&2
+        echo "just plone: unknown scenario {{ scenario }}. Use filestorage, zeo, zoe, zeoclient, zoeclient, zeoclient-mount or relstorage." >&2
+        exit 2
+    fi
+    if [ "{{ scenario }}" = relstorage ] && [ "{{ command }}" != build ]; then
+        echo "just plone: relstorage only builds, for just bench plone." >&2
         exit 2
     fi
     target="{{ justfile_directory() }}/target/plone"
@@ -893,11 +898,13 @@ plone scenario="zoe" command="start" *args:
 # target/bench/failover/<started>.json and prints its rows. It fails when an
 # acknowledged commit is lost.
 # `just bench plone COMMAND` runs the Plone end-to-end benchmark of
-# bench/plone: Locust against a synthetic Plone site on ZEO and on zoe
-# serve (`prepare`, `run`, `campaign`, `report`, `serve`, `fixtures`), and
-# `just bench plone test` runs its tests. It needs the Plone instances of
-# `just plone zeo build`, `just plone zoeclient build` and
-# `just plone zeoclient build`, and builds `zoe` in release first.
+# bench/plone: Locust against a synthetic Plone site on ZEO, on zoe serve,
+# on RelStorage, and on FileStorage and zoe.Storage in the process of Zope
+# (`prepare`, `run`, `campaign`, `report`, `serve`, `fixtures`), and
+# `just bench plone test` runs its tests. It needs the Plone instance of
+# the scenario of each stack, such as `just plone zeo build` and
+# `just plone zoeclient build`, and builds `zoe` in release first. The stack
+# `relstorage` needs PostgreSQL: `devenv --profile postgresql shell`.
 # `just bench catalog prepare [--preset P]` builds the catalog fixture of
 # bench/plone: a Plone site whose catalog holds the entries of a plan, 1,000,000
 # for `catalog-1m` (the default) and 10,000 for `catalog-mini`, in a
