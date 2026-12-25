@@ -16,10 +16,11 @@ import pytest
 
 from plonebench import fixture, report, runner, sampler, stack
 
-IN_PROCESS = ("filestorage", "zoe")
+IN_PROCESS = ("filestorage", "zoe", "zoe-qi-kv")
 STORES = {
     "filestorage": {"filestorage", "blobstorage"},
     "zoe": {"zoe"},
+    "zoe-qi-kv": {"zoe"},
     "zeo": {"filestorage", "blobstorage"},
     "zoe-native": {"zoe"},
     "relstorage": {"postgresql"},
