@@ -154,6 +154,64 @@ class TestRegistryReads(RegistryBackend, unittest.TestCase):
             self.assertIn(tree._p_oid, jar._readCurrent)
         transaction.abort()
 
+    def full_checks(self):
+        """Count the full checks of the guard."""
+        return mock.patch.object(
+            registry_guard, "_read_current", wraps=registry_guard._read_current
+        )
+
+    def test_one_full_check_serves_many_reads_until_an_event_ends_it(self):
+        transaction.commit()
+        registry = aq_base(self.registry)
+        with self.full_checks() as full:
+
+            def read():
+                full.reset_mock()
+                for _ in range(5):
+                    self.assertIs(registry.records, registry._records)
+                    registry.get("zoe.no.such.record")
+                return full.call_count
+
+            self.assertEqual(read(), 1)
+            self.assertEqual(read(), 0)
+            # A new transaction.
+            transaction.abort()
+            self.assertEqual(read(), 1)
+            transaction.commit()
+            self.assertEqual(read(), 1)
+            # A root that is not read current any more.
+            del registry._p_jar._readCurrent[registry._records._fields._p_oid]
+            self.assertEqual(read(), 1)
+            self.assertEqual(read(), 0)
+            # Another root in the place of the one that the guard checked.
+            stock = registry._records._values
+            registry._records._values = OOBTree(stock)
+            self.assertGreater(read(), 0)
+            registry._records._values = stock
+            self.assertEqual(read(), 1)
+            # A root that the transaction changed is checked at each read.
+            stock._p_changed = True
+            self.assertEqual(read(), 10)
+        transaction.abort()
+
+    def test_a_connection_that_opens_again_is_checked_again(self):
+        self.small_registry()
+        manager = transaction.TransactionManager()
+        db = self.layer["app"]._p_jar.db()
+        with self.full_checks() as full:
+            for _ in range(3):
+                jar = db.open(manager)
+                small = jar.root()["Application"].zoe_small_registry
+                full.reset_mock()
+                small.records  # noqa: B018
+                small.records  # noqa: B018
+                self.assertEqual(full.call_count, 1)
+                for tree in (small._records._fields, small._records._values):
+                    self.assertIn(tree._p_oid, jar._readCurrent)
+                self.assertIn(small._p_oid, jar._readCurrent)
+                manager.abort()
+                jar.close()
+
     def small_registry(self):
         """Store a registry of one record, whose trees keep their keys in
         their roots, at the Zope root, and commit. Return it."""
