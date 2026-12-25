@@ -1001,11 +1001,11 @@ bench *args="run":
     # OPTIONS`, `just bench client OPTIONS` for `just bench client run
     # OPTIONS`, `just bench native OPTIONS` for `just bench native run
     # OPTIONS`, and `just bench versus OPTIONS` for `just bench versus run
-    # OPTIONS`.
+    # OPTIONS`, and the same for `save`.
     if [ "${1:-}" = showcase ]; then
         set -- plone "$@"
     fi
-    if { [ "${1:-}" = client ] || [ "${1:-}" = native ] || [ "${1:-}" = versus ]; } && [ "${2:-}" != run ] && [ "${2:-}" != report ]; then
+    if { [ "${1:-}" = client ] || [ "${1:-}" = native ] || [ "${1:-}" = versus ] || [ "${1:-}" = save ]; } && [ "${2:-}" != run ] && [ "${2:-}" != report ]; then
         command="$1"
         shift
         set -- "$command" run "$@"
@@ -1024,7 +1024,7 @@ bench *args="run":
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
-        "shootout run "* | "shootout client run" | "shootout native run" | "shootout versus run" | "shootout failover "* | zoe-bench\ *) lock=true ;;
+        "shootout run "* | "shootout client run" | "shootout native run" | "shootout versus run" | "shootout save run" | "shootout failover "* | zoe-bench\ *) lock=true ;;
         "plone prepare "* | "plone run "* | "plone campaign "*) lock=true ;;
         "plone catalog prepare" | "plone catalog replay" | "plone catalog plans") lock=true ;;
         "plone catalog " | "plone catalog run" | "plone catalog -"*) lock=true ;;
@@ -1206,8 +1206,8 @@ _bench-shootout *args:
     fi
     shootout=(uv run --locked --project bench/shootout)
     case "${1:-} ${2:-}" in
-        "client report" | "native report" | "versus report") ;;
-        run\ * | test\ * | client\ * | native\ * | versus\ * | failover\ *)
+        "client report" | "native report" | "versus report" | "save report") ;;
+        run\ * | test\ * | client\ * | native\ * | versus\ * | save\ * | failover\ *)
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;

@@ -1,0 +1,506 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/adeweb-be/ZOE/main/bench/schema/save.schema.json",
+  "title": "ZOE save result",
+  "description": "One run of just bench save: commits like those of a Plone site, in ZOE and in one rival, each storage alone, on one machine, with one Python build. Results are numbers about a synthetic corpus, never data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "machine",
+    "python",
+    "software",
+    "run",
+    "save"
+  ],
+  "$defs": {
+    "workers": {
+      "description": "One item per process of one storage in the cell.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "gil_enabled",
+          "gil_enabled_by"
+        ],
+        "properties": {
+          "gil_enabled": {
+            "description": "sys._is_gil_enabled() when the process ended; true on a build with the GIL.",
+            "type": "boolean"
+          },
+          "gil_enabled_by": {
+            "description": "The modules that turned the GIL back on in the process, from the warnings of CPython. Empty on a build with the GIL.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "run": {
+      "description": "The numbers of one run of one storage.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commits",
+        "median",
+        "mean",
+        "p95",
+        "p99",
+        "longest",
+        "shortest_pause",
+        "bytes",
+        "flushes"
+      ],
+      "properties": {
+        "commits": {
+          "description": "The commits of all threads.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "median": {
+          "description": "The median of the seconds of a commit.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "mean": {
+          "description": "The mean of the seconds of a commit.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "p95": {
+          "description": "The 95th percentile of the seconds of a commit.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "p99": {
+          "description": "The 99th percentile of the seconds of a commit.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "longest": {
+          "description": "The seconds of the longest commit.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "shortest_pause": {
+          "description": "The shortest time between the end of a commit and the start of the next one of its thread, in seconds; null when each thread made one commit.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "bytes": {
+          "description": "The bytes that the disk of the work directory got for each commit, from the start of the run until the storage is closed; null when the system does not show them.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "flushes": {
+          "description": "The flushes of that disk for each commit; null when the system does not show them.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "outcome": {
+      "description": "The ratio of one time of the commits: the time of the rival divided by the time of ZOE. Above 1, ZOE is faster.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ratio",
+        "low",
+        "high",
+        "verdict"
+      ],
+      "properties": {
+        "ratio": {
+          "description": "The geometric mean of the ratios of the pairs.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "low": {
+          "description": "The low bound of the interval of the ratio at the level of the run; null with one pair.",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "high": {
+          "description": "The high bound of the interval; null with one pair.",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "verdict": {
+          "description": "pass when the low bound is above 1, fail when the high bound is below 1, else null.",
+          "enum": [
+            "pass",
+            "fail",
+            null
+          ]
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "description": "The version of this schema. A change that a reader of the previous version cannot read increments it.",
+      "const": 1
+    },
+    "machine": {
+      "description": "The machine that ran the comparison, as in the results of the harness. It holds no host name, user name or path.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "cpu",
+        "logical_cpus",
+        "memory_bytes",
+        "os",
+        "kernel",
+        "arch",
+        "disk"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "logical_cpus": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "os": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kernel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "disk": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "rotational"
+          ],
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rotational": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "python": {
+      "description": "The Python build that ran both storages.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "implementation",
+        "version",
+        "free_threaded",
+        "compiler"
+      ],
+      "properties": {
+        "implementation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+"
+        },
+        "free_threaded": {
+          "description": "True for a build without the GIL, such as 3.14t.",
+          "type": "boolean"
+        },
+        "compiler": {
+          "type": "string"
+        }
+      }
+    },
+    "software": {
+      "description": "The version of each distribution and server in the run, keyed by name.",
+      "type": "object",
+      "required": [
+        "zoedb"
+      ],
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "started",
+        "commit",
+        "seconds",
+        "dirty"
+      ],
+      "properties": {
+        "started": {
+          "description": "When the run started, in UTC.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "commit": {
+          "description": "The ZOE commit of the harness, or null when it is not known.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "seconds": {
+          "description": "The wall time of the run.",
+          "type": "number",
+          "minimum": 0
+        },
+        "dirty": {
+          "description": "True when the tree of the harness held changes that the commit does not; false when it held none; null when git fails. Only false is publishable (ADR 0054).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "save": {
+      "description": "The two storages, the size of a run, and the cells.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rival",
+        "rival_settings",
+        "storage",
+        "worker_environment",
+        "object_size",
+        "objects",
+        "commits",
+        "pause_seconds",
+        "pairs",
+        "keep_awake",
+        "level",
+        "cells"
+      ],
+      "properties": {
+        "rival": {
+          "description": "The storage that ZOE is compared with.",
+          "enum": [
+            "filestorage",
+            "relstorage",
+            "relstorage-hf",
+            "zeo"
+          ]
+        },
+        "rival_settings": {
+          "description": "The keys of the section of the rival that are not on their default, with their values: the cache of RelStorage, which holds each record of a cell. Empty for filestorage. ZOE runs with its default settings.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "storage": {
+          "description": "The form of ZOE that takes the place of the rival: zoe in the process of the application, or zoe-native, the native client of zoe serve. It runs with the reader of ZOE.",
+          "enum": [
+            "zoe",
+            "zoe-native"
+          ]
+        },
+        "worker_environment": {
+          "description": "The variables that the run adds to the environment of the worker processes of both storages: the settings of glibc that keep the free memory of its heap.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "object_size": {
+          "description": "The size of each object, in bytes.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "objects": {
+          "description": "The objects of the store before the first commit.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "commits": {
+          "description": "The commits of each thread in a run.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "pause_seconds": {
+          "description": "The mean time that a thread waits after a commit. Each pause is a random one, from half of it to one and a half times it.",
+          "type": "number",
+          "minimum": 0
+        },
+        "pairs": {
+          "description": "The pairs of each cell, fixed before the run.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "keep_awake": {
+          "description": "True when small direct reads kept the disk out of its power saving states during the runs of both storages.",
+          "type": "boolean"
+        },
+        "level": {
+          "description": "The confidence level of the intervals of the mean of the log of the ratios.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "cells": {
+          "description": "One entry per cell that the run measured.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "description": "One kind of save with a number of threads.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "threads",
+              "objects_per_commit",
+              "workers",
+              "pairs",
+              "median",
+              "mean"
+            ],
+            "properties": {
+              "name": {
+                "description": "save: a save that updates the catalog itself. save-queued: one that leaves the catalog to a queue.",
+                "enum": [
+                  "save",
+                  "save-queued"
+                ]
+              },
+              "threads": {
+                "description": "The threads that commit, each on objects of its own.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "objects_per_commit": {
+                "description": "The objects that each commit changes, at random places of the store.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "workers": {
+                "description": "The processes of each storage: the one that filled its store and one for each run.",
+                "type": "object",
+                "minProperties": 2,
+                "maxProperties": 2,
+                "propertyNames": {
+                  "enum": [
+                    "filestorage",
+                    "relstorage",
+                    "relstorage-hf",
+                    "zeo",
+                    "zoe",
+                    "zoe-native"
+                  ]
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/workers"
+                }
+              },
+              "pairs": {
+                "description": "The pairs in the order that they ran.",
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "description": "One run of each storage.",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "first",
+                    "runs"
+                  ],
+                  "properties": {
+                    "first": {
+                      "description": "The storage that ran first.",
+                      "enum": [
+                        "filestorage",
+                        "relstorage",
+                        "relstorage-hf",
+                        "zeo",
+                        "zoe",
+                        "zoe-native"
+                      ]
+                    },
+                    "runs": {
+                      "description": "The run of each storage.",
+                      "type": "object",
+                      "minProperties": 2,
+                      "maxProperties": 2,
+                      "propertyNames": {
+                        "enum": [
+                          "filestorage",
+                          "relstorage",
+                          "relstorage-hf",
+                          "zeo",
+                          "zoe",
+                          "zoe-native"
+                        ]
+                      },
+                      "additionalProperties": {
+                        "$ref": "#/$defs/run"
+                      }
+                    }
+                  }
+                }
+              },
+              "median": {
+                "$ref": "#/$defs/outcome"
+              },
+              "mean": {
+                "$ref": "#/$defs/outcome"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
