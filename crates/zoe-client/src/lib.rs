@@ -32,7 +32,7 @@ mod tls;
 pub use cache::{Cache, CacheCounts, Copier};
 pub use client::{
     BLOB_CHUNK, Client, HEARTBEAT_INTERVAL, HistoryEntry, Invalidation, Invalidations, Listed,
-    Options, Record, Transaction, Voted, traced,
+    Options, Record, Transaction, Voted, traced, traced_now,
 };
 pub use endpoint::{Address, Endpoint};
 pub use error::Error;

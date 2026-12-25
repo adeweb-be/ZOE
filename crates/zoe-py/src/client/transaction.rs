@@ -12,7 +12,7 @@ use pyo3::gc::PyVisit;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use tokio::runtime::Runtime;
-use zoe_client::{Error, PoolTransaction, Turn, traced};
+use zoe_client::{Error, PoolTransaction, Turn, traced, traced_now};
 use zoe_core::{Oid, Tid, lock};
 
 use super::convert::{blob_error, client_error};
@@ -23,6 +23,9 @@ use crate::kv;
 /// The most rounds of conflict resolution in one vote, as the vote of
 /// `ZEO.ClientStorage` has.
 const ROUNDS: usize = 9;
+
+/// The largest record, in bytes, that a store copies with the GIL.
+const SMALL: usize = 64 * 1024;
 
 /// The open transaction of a `Transaction`.
 pub(super) type Slot = Mutex<Option<PoolTransaction>>;
@@ -53,7 +56,11 @@ impl NativeTransaction {
     }
 
     /// Store `data` for `oid`. `serial` is the serial that the transaction
-    /// read.
+    /// read. The store waits in the client for the next call or for enough
+    /// others. So a small store keeps the GIL: with many threads, each
+    /// release costs a wait for the next turn. A large store, one that sends
+    /// the stores that wait, and one that meets another call on the
+    /// transaction release it.
     fn store(
         &self,
         py: Python<'_>,
@@ -62,7 +69,21 @@ impl NativeTransaction {
         data: &[u8],
     ) -> PyResult<()> {
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
-        self.run(py, async |txn| txn.store(oid, serial, data).await)
+        if data.len() > SMALL {
+            return self.run(py, async |txn| txn.store(oid, serial, data).await);
+        }
+        let trace = self.trace(py)?;
+        let staged = match self.txn.try_lock() {
+            Ok(mut slot) => slot.as_mut().map_or_else(
+                || Err(not_open()),
+                |txn| traced_now(trace, || txn.stage(oid, serial, data)),
+            ),
+            Err(_) => py.detach(|| self.block(trace, async |txn| txn.stage(oid, serial, data))),
+        };
+        if staged.map_err(|e| client_error(py, e))? {
+            self.run(py, async |txn| txn.flush().await)?;
+        }
+        Ok(())
     }
 
     /// Store `data` for `oid` with the blob in the file `filename`, and
