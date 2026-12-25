@@ -41,7 +41,7 @@ systemctl enable --now zoe
 
 The unit runs `/usr/local/bin/zoe serve --config /etc/zoe/zoe.toml` as the user `zoe`. systemd creates the state directory `/var/lib/zoe` for that user. The logs go to the journal: `journalctl -u zoe`.
 
-- `TimeoutStopSec=45`: on SIGTERM, the server waits at most `shutdown-timeout`, 30 seconds, for the calls and the connections, then closes the stores. systemd sends SIGKILL only after 45 seconds. If you raise `shutdown-timeout`, raise `TimeoutStopSec` above it.
+- `TimeoutStopSec=45`: on SIGTERM, the server waits at most `shutdown-timeout`, 30 seconds, for the calls and the connections, then closes the stores, one after the other. The close of a busy store takes about 10 seconds at most. systemd sends SIGKILL only after 45 seconds. If you raise `shutdown-timeout`, raise `TimeoutStopSec` above it.
 - `Restart=on-failure`: systemd restarts the server when it fails. A stop on SIGTERM exits with 0, which is not a failure.
 - The unit hardens the service: the server writes only to its state directory. If you put a store or a blob directory elsewhere, add that directory to `ReadWritePaths=`.
 

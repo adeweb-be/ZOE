@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use zoe_core::testing::TempDir;
-use zoe_core::{Clock, SystemClock, Waiter};
+use zoe_core::testing::{HeldClock, TempDir};
+use zoe_core::{Clock, Observer, SystemClock, Waiter};
 
 /// Return a new empty directory for the test `name` of this test binary.
 /// The drop of the directory removes it.
@@ -77,6 +77,37 @@ impl Waiter for Counted {
 
     fn wake(&self) {
         self.inner.wake();
+    }
+}
+
+/// An observer that moves the clock of the store at the end of each slice
+/// of the fold, as a slow disk does.
+pub struct SlowSlices {
+    clock: HeldClock,
+    slice: Duration,
+    slices: AtomicUsize,
+}
+
+impl SlowSlices {
+    /// Return an observer that gives each slice the time `slice` on `clock`.
+    pub fn new(clock: &HeldClock, slice: Duration) -> Self {
+        Self {
+            clock: clock.clone(),
+            slice,
+            slices: AtomicUsize::new(0),
+        }
+    }
+
+    /// Return the number of slices that ended.
+    pub fn slices(&self) -> usize {
+        self.slices.load(Ordering::SeqCst)
+    }
+}
+
+impl Observer for SlowSlices {
+    fn slice_folded(&self, _: usize, _: u64, _: Duration) {
+        self.slices.fetch_add(1, Ordering::SeqCst);
+        self.clock.advance(self.slice);
     }
 }
 

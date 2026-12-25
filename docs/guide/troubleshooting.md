@@ -20,9 +20,9 @@ zoe verify: var/zoe: the store or its blob directory is locked by another open s
 zoe verify: var/zoe: the store was not closed cleanly: repaired the store
 ```
 
-**Cause.** A process ended without a close of the store: SIGKILL, a crash or a loss of power. The tool repaired the database file before it read the store. `zoe serve` writes the same words in a WARN log line, and Loupe in its window.
+**Cause.** A process ended without a close of the store: SIGKILL, a crash or a loss of power. Or the store was busy until its stop, and its close left commits in the log. The tool repaired the database file before it read the store. `zoe serve` writes the same words in a WARN log line, and Loupe in its window.
 
-**Fix.** Nothing. Every commit that a client saw complete is in the store. To avoid the repair, stop the instance and the server with SIGTERM, and give them the time of their stop (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
+**Fix.** Nothing. Every commit that a client saw complete is in the store. To avoid the long repair after a kill, stop the instance and the server with SIGTERM, and give them the time of their stop (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
 
 ### `the store was not closed cleanly, and its repair failed`
 

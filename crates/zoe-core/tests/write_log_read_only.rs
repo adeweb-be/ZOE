@@ -18,12 +18,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use common::files::{assert_only_the_database_changed as only_the_database_changed, tree};
 use common::stores::held_options as held;
-use support::fresh_dir;
+use support::{SlowSlices, fresh_dir};
 use xxhash_rust::xxh3::xxh3_64;
-use zoe_core::testing::{self, commit, new_oid, try_commit};
+use zoe_core::testing::{self, HeldClock, commit, new_oid, try_commit};
 use zoe_core::vfs::{DirLock, OsFile, OsVfs, Vfs, WriteFile};
 use zoe_core::{Options, Store, SystemClock, Tid, ZoeError};
 
@@ -95,6 +96,34 @@ fn a_tool_folds_the_log_of_a_killed_writer_and_a_strict_open_refuses_it() {
     assert_eq!(store.load(oid).unwrap(), (b"second".to_vec(), second));
     drop(store);
     assert_eq!(tree(&image), after);
+}
+
+#[test]
+fn a_close_that_leaves_commits_in_the_log_closes_the_database_cleanly() {
+    let dir = fresh_dir("slow-close");
+    let clock = HeldClock::default();
+    let mut options = held();
+    options.write_log.slice_bytes = 1;
+    let vfs = OsVfs::new(&dir).unwrap();
+    let store = Store::open_full(vfs, clock.clone(), options).unwrap();
+    store.set_observer(Arc::new(SlowSlices::new(&clock, Duration::from_secs(20))));
+    let oid = new_oid(&store);
+    let first = commit(&store, oid, Tid::ZERO, b"first");
+    let second = commit(&store, oid, first, b"second");
+    drop(store);
+
+    assert!(matches!(
+        Store::open_read_only(&dir),
+        Err(ZoeError::NotClosedCleanly)
+    ));
+    // This open refuses a database that needs a repair, and reads no log.
+    let store = Store::open_read_only_tables(&dir, Options::default()).unwrap();
+    assert_eq!(store.load(oid).unwrap(), (b"first".to_vec(), first));
+    drop(store);
+
+    let store = Store::open_read_only_repairing(&dir, Options::default()).unwrap();
+    assert!(store.repaired());
+    assert_eq!(store.load(oid).unwrap(), (b"second".to_vec(), second));
 }
 
 #[test]

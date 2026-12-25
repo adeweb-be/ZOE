@@ -257,14 +257,16 @@ Stamps in each sector of an entry would let the open tell a torn write from a da
 The drop of a writable store that did not halt:
 
 1. Stops the fold thread after its slice. The thread drops each `Arc` that it holds of the backend and of the log before it wakes the close, so the database closes before the drop returns, and an open right after it does not get `Locked`.
-2. Folds the whole backlog on the thread of the drop, slice by slice.
+2. Folds the backlog on the thread of the drop, slice by slice. It starts no slice after 10 seconds: it then skips the steps 3 and 4 and logs an INFO event with the bytes that stay in the log.
 3. Writes the state "spare" into each header that says "in use", the headers of retired segments included, with its epoch, and syncs each such file.
 4. Removes the spare files beyond two.
 5. Closes the database, as before.
 
 A halted store, or a failure in steps 2 to 4, skips the remaining steps of the log: the log stays, and the next open replays it. A WARN event names the error. The drop never panics for it.
 
-So after a clean close, the tables hold each commit, and each header of the log says "spare". The headers keep their epochs. A crash during the close loses nothing: a header says "spare" only after the fold has made the tables durable.
+A close that reaches the 10 seconds leaves the rest of the backlog in the log, and closes the database cleanly. So the next open replays the rest, about 0.4 s for 256 MiB, and redb needs no repair. Until then the store is not at rest: section 14 says what each read-only open does. The bound exists for the units of `deploy/`, which kill the server 45 seconds after its stop starts: a server waits up to 30 seconds for its clients before the close. A kill during the close loses no commit, but the next open then reads each page of `zoe.redb`. Four stops of a server, each with a full backlog of commits like those of a Plone site, took 26 to 47 seconds with no bound: about 125 MB of the log were 1.7 GB of pages. The next open of that store of 8.6 GB took 148 seconds after a kill, and 0.1 seconds after a clean close.
+
+After a close that folds the whole backlog, the tables hold each commit, and each header of the log says "spare". The headers keep their epochs. A crash during the close loses nothing: a header says "spare" only after the fold has made the tables durable.
 
 ### 14. The read-only opens
 
@@ -403,7 +405,7 @@ So after a clean close, the tables hold each commit, and each header of the log 
 10. **A table of offsets into the segments, read with `pread`.** A load of the backlog would read a file. The frames of the backlog stay in memory instead, and `backlog_bytes` bounds them.
 11. **64 shards of the table by hash, as this record first proposed.** They spread the lock word, but each range scan visits every shard, and the publication of a batch spans 64 locks. One lock is simpler, and the published tid keeps the reads correct whatever the locks.
 12. **A read-only open that replays the log into memory, as the spike proposed.** Each tool would hold the backlog in memory and merge its reads, and the strict open could not tell a clean close. The clean close folds instead, and the open of the tools folds into `zoe.redb`, which ADR 0028 already lets it write.
-13. **A close that leaves the log.** The close would be faster, but each read-only open would then meet a log.
+13. **A close that always leaves the log.** The close would be faster, but each read-only open would then meet a log. The close leaves a part of the log only when its fold reaches 10 seconds.
 14. **The leader folds after its acknowledgement.** The finish of that leader would pay a slice.
 15. **The skins drive the fold, as they drive the sweep.** A store without such a thread, as in a test, the converter or zoe-bench, would fill its backlog and stall for ever.
 16. **`fallocate` for the growth.** ext4 makes such blocks unwritten extents, and the first write into one changes metadata, which the sync then writes. Zeros give written blocks.
@@ -442,7 +444,7 @@ So after a clean close, the tables hold each commit, and each header of the log 
 - Memory: up to `backlog_bytes` of entries and indexes for each store, 256 MiB by default, on top of the page cache of redb. Settings bound it (N6).
 - Disk: the log takes up to the backlog plus three segments for each store, about 450 MiB at most with the defaults. A quiet store takes less, about 8 MiB for the segment of the current use and 8 MiB for each spare, because a segment grows only ahead of its entries.
 - An open after a crash replays up to the bound of the backlog, about 0.4 s for 256 MiB; after a kill, the repair of redb comes first, as before (N7). After a clean close it reads the headers.
-- A close takes the time of the fold of its backlog: at most a few seconds with the defaults (the spike folded 256 MB in 2.9 s), which the stop of `zoe serve` allows. With `fold_age`, a quiet store has almost nothing to fold.
+- A close takes the time of the fold of its backlog, and at most 10 seconds and two slices. With `fold_age`, a quiet store has almost nothing to fold, so its close leaves an empty log.
 - Each writable store has one more thread.
 - Tests and fixtures that copy or damage the files of a store must include `wal/`, or fold first with `Store::fold`. The hooks of `zoe_core::testing` fold first.
 - The specification changes in the data model (`wal/`, the format name), durability, N13, group commit, the database file, memory and startup, the storage trait, the read-only opens, `zoe verify` and the metrics. The invariants of `crates/zoe-core/CLAUDE.md` change for the finish, the open, the close, the reads, pack, the count, the threads, the logs and the format. ADR 0020 (the log carries the frames), ADR 0028 (the repair folds the log) and ADR 0033 (the count in memory) get a line each.
