@@ -49,6 +49,11 @@ pub(crate) use tail::Tail;
 /// The name of the fold thread.
 const FOLD_THREAD: &str = "zoe-fold";
 
+/// The time after which the close starts no slice. A server can wait 30
+/// seconds for its clients before the close, and the units of `deploy/` kill
+/// it 45 seconds after its stop starts.
+const CLOSE_FOLD: Duration = Duration::from_secs(10);
+
 /// The requests to the fold and the waiters of its progress.
 struct Requests {
     /// Fold each commit up to this tid.
@@ -504,10 +509,19 @@ impl Logged {
     /// remove the spares beyond two (ADR 0056, section 13).
     ///
     /// A commit that no standby confirmed stays in the log, as after a
-    /// crash. The next open replays it.
+    /// crash. So does the rest of the backlog after `CLOSE_FOLD`. The next
+    /// open replays them.
     fn fold_all(&self) -> Result<()> {
         let core = &self.core;
+        let end = core.clock.monotonic().saturating_add(CLOSE_FOLD);
         while !core.empty() {
+            if core.clock.monotonic() >= end {
+                tracing::info!(
+                    backlog_bytes = core.backlog_bytes(),
+                    "the close leaves commits in the write-ahead log: the next open replays them"
+                );
+                return Ok(());
+            }
             if fold::slice(core, &*core.fold_waiter)?.is_none() {
                 return Ok(());
             }

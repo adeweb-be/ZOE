@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime};
 use common::pickles::{item, length};
 use common::stores::{HOUR, held, open, options};
 use redb::StorageBackend;
-use support::{CountingClock, MeteredVfs, Rng, wal};
+use support::{CountingClock, MeteredVfs, Rng, SlowSlices, wal};
 use zoe_core::testing::{
     self, HeldClock, ManualClock, commit, commit_all, commit_as, new_oid, try_commit,
 };
@@ -1178,6 +1178,35 @@ fn a_clean_close_folds_the_log_and_marks_each_segment_spare() {
     for &(oid, tid) in commits.iter().chain(&later) {
         assert_eq!(reopened.load(oid).unwrap().1, tid);
     }
+}
+
+#[test]
+fn a_close_on_a_slow_disk_ends_in_time_and_the_next_open_replays_the_rest() {
+    const SLICE: Duration = Duration::from_secs(3);
+    let vfs = MemVfs::new();
+    let clock = HeldClock::default();
+    // Each commit is a slice of its own.
+    let write_log = WriteLog {
+        slice_bytes: 1,
+        ..held()
+    };
+    let store = Store::open_full(vfs.clone(), clock.clone(), options(write_log)).unwrap();
+    let slow = Arc::new(SlowSlices::new(&clock, SLICE));
+    store.set_observer(slow.clone());
+    let commits = commit_new(&store, 10, 100);
+    let start = clock.monotonic();
+    drop(store);
+
+    let took = clock.monotonic() - start;
+    assert!(took <= Duration::from_secs(10) + SLICE, "{took:?}");
+    assert_eq!(slow.slices(), 4);
+    let reopened = open(&vfs, held());
+    assert!(reopened.backlog_bytes() > 0);
+    for &(oid, tid) in &commits {
+        assert_eq!(reopened.load(oid).unwrap().1, tid);
+    }
+    drop(reopened);
+    assert_eq!(open(&vfs, held()).backlog_bytes(), 0);
 }
 
 #[test]

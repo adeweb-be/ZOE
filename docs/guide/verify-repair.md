@@ -81,6 +81,8 @@ A fault fails the command with exit code 1. `--format json` gives one JSON docum
 
 A process that ends without a close leaves the database file open: after SIGKILL, a crash or a loss of power. Every commit that a client saw complete is in the store directory: in `zoe.redb`, or in the write-ahead log `wal/` alone. So keep the directory whole (see [The store directory](in-process.md#the-store-directory)). The database file needs a repair before a read-only open.
 
+A busy store can also keep commits in the log after a stop with SIGTERM: the close moves commits into `zoe.redb` for at most about 10 seconds. The next writer then replays the log, which takes less than a second, and reads no page of the file for a repair. A tool that only reads moves these commits into `zoe.redb` first, with the line below.
+
 The repair happens on its own:
 
 - A writer, such as the Zope instance or `zoe serve`, repairs the file at its next open. The open then reads every page of the file, and takes longer on a large store.
