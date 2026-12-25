@@ -1,18 +1,21 @@
-"""The stacks under test: a storage server and the Zope instances on it.
+"""The stacks under test: a storage server and the Zope instances on it, or
+one instance with the storage in its process.
 
-Each stack is a storage server and a client section in `zope.conf`. The
+Each stack is a storage server, if it has one, and a section in `zope.conf`. The
 runner writes `zope.conf` and `wsgi.ini` of each instance itself, from one
 template, so every setting but the storage section is the same in every
 stack. The eggs come from the buildout scenarios of `plone/`.
 
 - `config`: the stacks, the settings and the files that a run needs;
 - `templates`: `zope.conf`, `wsgi.ini` and `zeo.conf`;
+- `postgresql`: the PostgreSQL of the stack `relstorage`;
 - `processes`: the server, the instances and the scripts of a run.
 
 The other modules use the names of the package, so a test can replace one
 of them.
 """
 
+from plonebench.stack import postgresql
 from plonebench.stack.config import (
     FOLDER_CLASS,
     FOLDER_ENTRY,
@@ -40,6 +43,7 @@ from plonebench.stack.config import (
     serve_options,
     split_merges_policy,
     split_merges_refusal,
+    stack_settings,
     store_layout,
     zoe_binary,
     zope_serve_script,
@@ -53,13 +57,20 @@ from plonebench.stack.processes import (
     sync_files,
     wait_for,
 )
-from plonebench.stack.templates import storage_section, wsgi_ini, zeo_conf, zope_conf
+from plonebench.stack.templates import (
+    IMPORTS,
+    storage_section,
+    wsgi_ini,
+    zeo_conf,
+    zope_conf,
+)
 
 __all__ = [
     "FOLDER_CLASS",
     "FOLDER_ENTRY",
     "FOLDER_ORDERS",
     "HERE",
+    "IMPORTS",
     "INZOPE",
     "PLONE",
     "PROBE",
@@ -83,10 +94,12 @@ __all__ = [
     "pin",
     "pinning",
     "port_open",
+    "postgresql",
     "profile_refusal",
     "serve_options",
     "split_merges_policy",
     "split_merges_refusal",
+    "stack_settings",
     "storage_section",
     "store_layout",
     "sync_files",

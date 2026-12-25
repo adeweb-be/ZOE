@@ -28,6 +28,12 @@ an older fixture still runs, but its records stay compressed: prepare it again
 with `--force` to measure raw records.
     digest-zeo.json, digest-zoe.json, equivalence.json
 
+The first run of the stack `relstorage` adds the store of RelStorage
+(`ensure_postgresql`), and checks its digest too:
+
+    store/postgresql/   the cluster of PostgreSQL
+    digest-postgresql.json
+
 A run never opens these stores: it copies them first (`restore`), and
 syncs the copy to the disk before its server starts.
 """
@@ -166,6 +172,69 @@ def prepare(
     return target
 
 
+def ensure_postgresql(target: Path, settings: stack.Settings) -> None:
+    """Copy the `Data.fs` of the fixture `target` and its blobs into a new
+    cluster of PostgreSQL with `zodbconvert`, once. Then read the digest of
+    the site through RelStorage and compare it with the one through ZEO."""
+    cluster = target / "store" / "postgresql"
+    if cluster.exists():
+        return
+    print("plonebench: copying the site into PostgreSQL", flush=True)
+    build = target / "build-postgresql"
+    if build.exists():
+        shutil.rmtree(build)
+    data = build / "store" / "postgresql"
+    data.parent.mkdir(parents=True)
+    stack.postgresql.create(data)
+    config = stack.STACKS["relstorage"]
+    relstorage = stack.Stack(config, settings, build / "run", build / "store")
+    relstorage.start_server()
+    try:
+        stack.postgresql.create_database(settings)
+        _zodbconvert(target / "store", build, settings, config)
+        digest = target / "digest-postgresql.json"
+        relstorage.run_script("digest.py", str(digest), name="digest")
+    finally:
+        relstorage.stop()
+    result = compare(
+        json.loads((target / "digest-zeo.json").read_text()),
+        json.loads(digest.read_text()),
+    )
+    if not result["equivalent"]:
+        raise RuntimeError(f"the stores differ: {result['differences']}")
+    # The rename comes last, so a fixture never holds a part of a copy.
+    data.rename(cluster)
+    shutil.rmtree(build)
+    print(f"plonebench: PostgreSQL holds {result['objects']} objects, equivalent")
+
+
+def _zodbconvert(
+    store: Path, build: Path, settings: stack.Settings, config: stack.StackConfig
+) -> None:
+    """Copy the FileStorage of `store` into the PostgreSQL that runs."""
+    script = stack.PLONE / config.scenario / "bin" / "zodbconvert"
+    conf = build / "zodbconvert.conf"
+    source = [
+        "<filestorage source>",
+        f"  path {store / 'filestorage' / 'Data.fs'}",
+        f"  blob-dir {store / 'blobstorage'}",
+        "  read-only true",
+        "</filestorage>",
+    ]
+    target = stack.postgresql.section(
+        settings, build / "blobcache", "zodbconvert", "destination"
+    )
+    conf.write_text("\n".join(["%import relstorage", *source, *target, ""]))
+    result = subprocess.run(
+        [str(script), str(conf)],
+        capture_output=True,
+        text=True,
+        env=stack.clean_environment(),
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"zodbconvert failed:\n{result.stdout}{result.stderr}")
+
+
 def _build(zeo: stack.Stack, target: Path, credentials: Path) -> None:
     """Run build_site.py in a client of the server of `zeo`, as
     `Stack.run_script` does. After each pack of the build, remove the old
@@ -274,11 +343,11 @@ def restore(
     if store.exists():
         shutil.rmtree(store)
     started = time.time()
-    if config.server == "zeo":
-        stack.copy_store(fixture / "store" / "filestorage", store / "filestorage")
-        stack.copy_store(fixture / "store" / "blobstorage", store / "blobstorage")
-    else:
-        stack.copy_store(fixture / "store" / "zoe", store / "zoe")
+    parts = [config.store]
+    if config.store == "filestorage":
+        parts.append("blobstorage")
+    for part in parts:
+        stack.copy_store(fixture / "store" / part, store / part)
     copied = time.time()
     stack.sync_files(store)
     if record is not None:

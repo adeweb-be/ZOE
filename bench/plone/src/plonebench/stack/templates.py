@@ -5,12 +5,33 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from plonebench.stack.config import PLONE, Settings, StackConfig
+from plonebench.stack import postgresql
+from plonebench.stack.config import PLONE, Settings, StackConfig, store_layout
+
+# The package that gives each section, for `%import`. ZODB and ZEO give the
+# other sections.
+IMPORTS = {"zoeclient": "zoe", "zoe": "zoe", "relstorage": "relstorage"}
 
 
 def storage_section(
-    config: StackConfig, settings: Settings, blob_dir: Path, name: str
+    config: StackConfig, settings: Settings, blob_dir: Path, name: str, store: Path
 ) -> str:
+    """Return the storage section of the instance `name`. A server sends the
+    blobs, and the instance keeps them in `blob_dir`. A storage in the
+    process opens the files of `store`."""
+    if config.in_process:
+        layout = store_layout(store, config)
+        path = layout["zoe" if config.section == "zoe" else "data_fs"]
+        lines = [
+            f"    <{config.section}>",
+            f"      path {path}",
+            f"      blob-dir {layout['blobs']}",
+            f"    </{config.section}>",
+        ]
+        return "\n".join(lines)
+    if config.section == "relstorage":
+        lines = postgresql.section(settings, blob_dir, name)
+        return "\n".join(f"    {line}" for line in lines)
     lines = [
         f"    <{config.section}>",
         f"      server 127.0.0.1:{settings.server_port}",
@@ -27,9 +48,17 @@ def storage_section(
     return "\n".join(lines)
 
 
-def zope_conf(config: StackConfig, settings: Settings, home: Path, name: str) -> str:
-    """Return the zope.conf of an instance, or of a script client."""
-    head = "%import zoe\n" if config.section == "zoeclient" else ""
+def zope_conf(
+    config: StackConfig,
+    settings: Settings,
+    home: Path,
+    name: str,
+    store: Path = Path("<store>"),
+) -> str:
+    """Return the zope.conf of an instance, or of a script client. `store` is
+    the store directory of the run."""
+    package = IMPORTS.get(config.section)
+    head = f"%import {package}\n" if package else ""
     backends = f"\n    ZOE_PLONE_BACKENDS {config.backends}" if config.backends else ""
     instancehome = PLONE / config.scenario / "parts" / "instance"
     return f"""{head}%define INSTANCEHOME {instancehome}
@@ -46,7 +75,7 @@ default-zpublisher-encoding utf-8
 <zodb_db main>
     cache-size {settings.zodb_cache_objects}
     pool-size {settings.pool_size}
-{storage_section(config, settings, home / "blobcache", name)}
+{storage_section(config, settings, home / "blobcache", name, store)}
     mount-point /
 </zodb_db>
 python-check-interval 1000

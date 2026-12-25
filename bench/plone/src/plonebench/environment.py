@@ -25,6 +25,8 @@ EGGS = (
     "plone.restapi",
     "zodbpickle",
     "msgpack",
+    "RelStorage",
+    "psycopg2_binary",
 )
 
 
@@ -214,7 +216,8 @@ def record(store_dir: Path, zeo_fsync: str = "plain") -> dict:
                 "device_rotational": rotational,
                 "filesystem": filesystem(store_dir),
             },
-            "durability": durability(zeo_fsync),
+            "durability": durability(zeo_fsync)
+            | {"postgresql": "the default wal_sync_method of PostgreSQL"},
         },
         "software": {
             "zope_python": zope_python(),
@@ -223,6 +226,7 @@ def record(store_dir: Path, zeo_fsync: str = "plain") -> dict:
             "zoedb": zoedb_version(),
             "zoe": zoe_version(),
             "locust": locust_version,
+            "postgresql": stack.postgresql.version(),
         },
         "commit": provenance.commit(),
         "dirty": dirty(),
