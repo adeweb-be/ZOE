@@ -255,6 +255,8 @@ struct Shared {
     /// listener or adds a connection takes `state` first.
     server: RwLock<Server>,
     next_load: AtomicUsize,
+    /// The leases that exist now.
+    leases: AtomicUsize,
     /// The loads in flight, by oid and tid. The lock is held only to add
     /// or remove a load or a waiter.
     flights: Mutex<Flights>,
@@ -597,6 +599,7 @@ impl Pool {
             references: AtomicBool::new(false),
             server: RwLock::new(server),
             next_load: AtomicUsize::new(0),
+            leases: AtomicUsize::new(0),
             flights: Mutex::new(Flights::default()),
             state: Mutex::new(state),
             changed: watch::channel(0).0,
@@ -1162,6 +1165,7 @@ impl Pool {
                 client
             }
         };
+        shared.leases.fetch_add(1, Ordering::Relaxed);
         Ok(Lease {
             shared: shared.clone(),
             client: Some(client),
@@ -1270,10 +1274,16 @@ impl Lease {
     fn client(&self) -> &Client {
         self.client.as_ref().expect("a lease holds its connection")
     }
+
+    /// Tell if this is the only lease of the pool now.
+    fn is_alone(&self) -> bool {
+        self.shared.leases.load(Ordering::Relaxed) == 1
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        self.shared.leases.fetch_sub(1, Ordering::Relaxed);
         let Some(client) = self.client.take() else {
             return;
         };

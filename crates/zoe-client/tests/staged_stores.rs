@@ -15,7 +15,7 @@ use common::bin8;
 use rmpv::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use zoe_client::runtime::{BoxFuture, Stream};
-use zoe_client::{Client, Error, Options, Runtime, Transaction};
+use zoe_client::{Client, Connect, Error, Options, Pool, Runtime, Transaction};
 use zoe_core::{Oid, Tid};
 
 /// The side of the client: it counts each write that took bytes.
@@ -53,7 +53,7 @@ impl AsyncWrite for Counted {
     }
 }
 
-/// A runtime whose only connection is one in-memory stream.
+/// A runtime for one connection: an in-memory stream.
 struct One(Mutex<Option<Counted>>);
 
 impl Runtime for One {
@@ -130,9 +130,9 @@ impl Peer {
     }
 }
 
-/// Open a client on a stream that holds `room` bytes, and begin a
-/// transaction. Return them with the server and the count of the writes.
-async fn begin(room: usize) -> (Client, Transaction, Peer, Arc<AtomicUsize>) {
+/// Open a client on a stream that holds `room` bytes. Return it with the
+/// server and the count of the writes.
+async fn connect(room: usize) -> (Client, Peer, Arc<AtomicUsize>) {
     let (client, server) = tokio::io::duplex(room);
     let writes = Arc::new(AtomicUsize::new(0));
     let runtime = One(Mutex::new(Some(Counted(client, writes.clone()))));
@@ -148,8 +148,12 @@ async fn begin(room: usize) -> (Client, Transaction, Peer, Arc<AtomicUsize>) {
     let addr = SocketAddr::from(([127, 0, 0, 1], 1));
     let options = Options::default();
     let client = Client::open(Arc::new(runtime), addr, "1", &options).await;
-    let client = client.unwrap();
-    let mut server = script.await.unwrap();
+    (client.unwrap(), script.await.unwrap(), writes)
+}
+
+/// Open a client as `connect` does, and begin a transaction.
+async fn begin(room: usize) -> (Client, Transaction, Peer, Arc<AtomicUsize>) {
+    let (client, mut server, writes) = connect(room).await;
     let txn = client.begin(b"", b"", b"").await.unwrap();
     assert_eq!(server.call().await.1, "tpc_begin");
     writes.store(0, Ordering::SeqCst);
@@ -167,10 +171,20 @@ fn voted_all() -> Value {
 }
 
 #[tokio::test]
-async fn small_stores_go_out_with_the_vote_in_one_write() {
-    let (_client, mut txn, mut server, writes) = begin(1 << 20).await;
+async fn a_store_goes_out_at_once() {
+    let (_client, mut txn, mut server, _writes) = begin(1 << 20).await;
     for oid in 1..31 {
         txn.store(Oid(oid), Tid(1), &[7; 1000]).await.unwrap();
+        // The client makes no other call.
+        assert_eq!(server.call().await.1, "storea");
+    }
+}
+
+#[tokio::test]
+async fn small_stores_that_wait_go_out_with_the_vote_in_one_write() {
+    let (_client, mut txn, mut server, writes) = begin(1 << 20).await;
+    for oid in 1..31 {
+        assert!(!txn.stage(Oid(oid), Tid(1), &[7; 1000], false).unwrap());
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(writes.load(Ordering::SeqCst), 0);
@@ -181,10 +195,10 @@ async fn small_stores_go_out_with_the_vote_in_one_write() {
 }
 
 #[tokio::test]
-async fn many_stores_go_out_in_large_writes_before_the_vote() {
+async fn many_stores_that_wait_go_out_in_large_writes_before_the_vote() {
     let (_client, mut txn, mut server, writes) = begin(1 << 20).await;
     for oid in 1..201 {
-        txn.store(Oid(oid), Tid(1), &[7; 1000]).await.unwrap();
+        assert!(!txn.stage(Oid(oid), Tid(1), &[7; 1000], false).unwrap());
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
     // 200 stores of about 1 KB hold three times 64 KiB, and a rest.
@@ -196,13 +210,50 @@ async fn many_stores_go_out_in_large_writes_before_the_vote() {
 }
 
 #[tokio::test]
+async fn the_stores_of_a_pool_wait_only_beside_another_transaction() {
+    let (listener, _listens, _) = connect(1 << 20).await;
+    let (first, mut server, writes) = connect(1 << 20).await;
+    let (second, _other, _) = connect(1 << 20).await;
+    // The pool takes the last connection first.
+    let ready = Arc::new(Mutex::new(vec![second, first]));
+    let open: Connect = Arc::new(move || {
+        let client = ready.lock().unwrap().pop().unwrap();
+        Box::pin(async move { Ok(client) })
+    });
+    let runtime = Arc::new(One(Mutex::new(None)));
+    let pool = Pool::new(runtime, listener, open, 2);
+
+    let mut txn = pool.begin_with(b"", b"", b"", None, " ").await.unwrap();
+    assert_eq!(server.call().await.1, "tpc_begin");
+    txn.store(Oid(1), Tid(1), b"alone").await.unwrap();
+    assert_eq!(server.call().await.1, "storea");
+
+    let other = pool.begin_with(b"", b"", b"", None, " ").await.unwrap();
+    writes.store(0, Ordering::SeqCst);
+    txn.store(Oid(2), Tid(1), b"beside").await.unwrap();
+    txn.store(Oid(3), Tid(1), b"beside").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+    drop(other);
+    // The other transaction ends soon after its drop. Then a store sends
+    // the stores that wait.
+    while writes.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        txn.store(Oid(4), Tid(1), b"alone").await.unwrap();
+    }
+    assert_eq!(server.call().await.2[0], bin8(2));
+    assert_eq!(server.call().await.2[0], bin8(3));
+}
+
+#[tokio::test]
 async fn the_calls_of_a_transaction_keep_their_order() {
     let (_client, mut txn, mut server, _writes) = begin(1 << 20).await;
-    txn.store(Oid(1), Tid(1), b"one").await.unwrap();
+    txn.stage(Oid(1), Tid(1), b"one", false).unwrap();
     txn.delete_object(Oid(2), Tid(1)).await.unwrap();
-    txn.store(Oid(3), Tid(1), b"three").await.unwrap();
+    txn.stage(Oid(3), Tid(1), b"three", false).unwrap();
     txn.check_current_serial(Oid(4), Tid(1)).await.unwrap();
-    txn.store(Oid(5), Tid(1), b"five").await.unwrap();
+    txn.stage(Oid(5), Tid(1), b"five", false).unwrap();
     let (voted, calls) = tokio::join!(txn.vote(), server.until("vote", voted_all()));
     voted.unwrap();
     let names = [
@@ -241,13 +292,13 @@ async fn a_store_that_is_dropped_while_the_queue_is_full_loses_no_store() {
 #[tokio::test]
 async fn the_end_of_a_transaction_drops_the_stores_that_wait() {
     let (client, mut txn, mut server, _writes) = begin(1 << 20).await;
-    txn.store(Oid(1), Tid(1), b"one").await.unwrap();
+    txn.stage(Oid(1), Tid(1), b"one", false).unwrap();
     let (aborted, calls) = tokio::join!(txn.abort(), server.until("tpc_abort", Value::Nil));
     aborted.unwrap();
     assert_eq!(calls, []);
     // The drop of an open transaction sends its abort alone too.
     let mut txn = client.begin(b"", b"", b"").await.unwrap();
-    txn.store(Oid(2), Tid(1), b"two").await.unwrap();
+    txn.stage(Oid(2), Tid(1), b"two", false).unwrap();
     drop(txn);
     let calls = server.until("tpc_abort", Value::Nil).await;
     assert_eq!(calls.len(), 1);

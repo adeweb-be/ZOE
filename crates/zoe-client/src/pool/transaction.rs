@@ -166,10 +166,13 @@ impl PoolTransaction {
         Ok(())
     }
 
-    /// Store `data` for `oid` as `store` does, without a wait. Return `true`
-    /// when the caller must call `flush`, as `Transaction::stage` does.
+    /// Store `data` for `oid` as `store` does, without a wait. The store
+    /// goes out at once when no other transaction of the pool is open, else
+    /// it waits for others. Return `true` when the caller must call `flush`,
+    /// as `Transaction::stage` does.
     pub fn stage(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<bool, Error> {
-        let full = self.txn().stage(oid, serial, data)?;
+        let alone = self.lease.is_alone();
+        let full = self.txn().stage(oid, serial, data, alone)?;
         self.keep(oid, data);
         Ok(full)
     }

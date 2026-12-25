@@ -46,7 +46,7 @@ A Rust client for the ZEO 6 msgpack protocol, with the ZOE extensions. The nativ
 ## The transactions
 
 - A new call of `Transaction` runs `check` first. After a failed vote, only `tpc_abort` can go out. The server closes the connection when a call without a reply fails, such as a `storea` outside a transaction.
-- A store waits in `staged` until the next call of its transaction, or until 64 KiB wait. So send each other call of a transaction with `Transaction::notify`, or with `call_at` and `staged`: never with `inner.notify` or `inner.call`, which pass the stores that wait. Only `tpc_abort` passes them, because the server never needs them then.
+- A small store can wait in `staged` until the next call of its transaction, or until 64 KiB wait: it does while another transaction of the pool is open. So send each other call of a transaction with `Transaction::notify`, or with `call_at` and `staged`: never with `inner.notify` or `inner.call`, which pass the stores that wait. Only `tpc_abort` passes them, because the server never needs them then.
 - The frames leave `staged` only when the queue of the writer has room (`Inner::send`). Never take them before a wait: a caller that drops the future then loses stores that it was told are fine, and the vote passes without them.
 - The crate resolves no conflict. After `vote_listed` with conflicts, the transaction is open and the server keeps its locks. The caller stores each resolution and votes again, or aborts.
 - A new call that writes an oid also records the write in `PoolTransaction`: `keep` with its data, or `forget` without. The turn gives only these writes to the cache. A write that is not there leaves the old revision current.

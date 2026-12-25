@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use rmpv::Value;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use zoe_core::{Oid, Tid};
 use zoe_wire::{p64, u64_of};
@@ -206,6 +207,19 @@ impl Inner {
             return Err(Error::Disconnected);
         }
         protocol::notify(method, args, self.traceparent().as_deref())
+    }
+
+    /// Give the frames of `staged` to the writer, as one write, when its
+    /// queue has room now. Return `false`, and keep them, when it is full.
+    pub(super) fn send_now(&self, staged: &mut Vec<u8>) -> Result<bool, Error> {
+        match self.outgoing.try_reserve() {
+            Ok(room) => {
+                room.send(mem::take(staged));
+                Ok(true)
+            }
+            Err(TrySendError::Full(())) => Ok(false),
+            Err(TrySendError::Closed(())) => Err(Error::Disconnected),
+        }
     }
 
     /// Give the frames of `staged` and then `frame` to the writer, as one

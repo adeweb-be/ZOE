@@ -56,11 +56,10 @@ impl NativeTransaction {
     }
 
     /// Store `data` for `oid`. `serial` is the serial that the transaction
-    /// read. The store waits in the client for the next call or for enough
-    /// others. So a small store keeps the GIL: with many threads, each
-    /// release costs a wait for the next turn. A large store, one that sends
-    /// the stores that wait, and one that meets another call on the
-    /// transaction release it.
+    /// read. A small store waits for nothing, so it keeps the GIL: with
+    /// many threads, each release costs a wait for the next turn. A large
+    /// store, one that finds the queue of the connection full, and one that
+    /// meets another call on the transaction release it.
     fn store(
         &self,
         py: Python<'_>,

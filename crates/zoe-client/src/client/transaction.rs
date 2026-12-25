@@ -19,7 +19,7 @@ use crate::protocol::get;
 /// `ZEO.ClientStorage` sends it.
 pub const BLOB_CHUNK: usize = 59_000;
 
-/// The bytes of staged stores that a transaction sends at once. Fewer bytes
+/// The bytes of staged stores that go to the writer together. Fewer bytes
 /// wait for the next call of the transaction.
 const STAGED: usize = 64 * 1024;
 
@@ -117,26 +117,35 @@ impl Transaction {
     /// Store `data` for `oid`. `serial` is the serial that the client read,
     /// or `Tid(0)` for a new object. The server reports an error of the
     /// store at the vote. After a failed vote, it fails with
-    /// `Error::Invalid` and sends nothing. The store can wait in the client
-    /// until the next call of the transaction, as `stage` says.
+    /// `Error::Invalid` and sends nothing. The store goes to the server
+    /// while the caller goes on. When the queue of the connection is full,
+    /// it can wait in the client, as `stage` says.
     pub async fn store(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<(), Error> {
-        if self.stage(oid, serial, data)? {
+        if self.stage(oid, serial, data, true)? {
             self.flush().await?;
         }
         Ok(())
     }
 
-    /// Store `data` for `oid` as `store` does, without a wait: keep the
-    /// store in the client. Return `true` when the stores that wait are
-    /// large enough to send: the caller then calls `flush`. The vote and
-    /// each other call of the transaction send them too. So many small
-    /// stores cost one write to the socket, and not one each.
-    pub fn stage(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<bool, Error> {
+    /// Store `data` for `oid` as `store` does, without a wait.
+    ///
+    /// With `now`, the store goes out at once: the server works on it while
+    /// the client makes the next one, so one commit alone is faster.
+    /// Without it, the store waits in the client until 64 KiB wait, or until
+    /// the next call of the transaction, which sends them before its own
+    /// frame. Many small stores then cost one write to the socket, and not
+    /// one each, so many transactions at once are faster.
+    ///
+    /// Return `true` when 64 KiB wait and the queue of the connection is
+    /// full: the caller then calls `flush`.
+    pub fn stage(&mut self, oid: Oid, serial: Tid, data: &[u8], now: bool) -> Result<bool, Error> {
         self.check()?;
         let args = vec![p64(oid.0), p64(serial.0), data.into(), self.id.into()];
         let frame = self.inner.notification("storea", args)?;
         self.staged.extend_from_slice(&frame);
-        Ok(self.staged.len() >= STAGED)
+        let full = self.staged.len() >= STAGED;
+        let sent = (full || now) && self.inner.send_now(&mut self.staged)?;
+        Ok(full && !sent)
     }
 
     /// Send the stores that wait. A future that is dropped before its end

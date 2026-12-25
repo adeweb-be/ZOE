@@ -29,8 +29,7 @@ invalidations. `just test` runs this module.
   the listener. A transaction that finds them all busy waits for a free
   one, and goes on when another transaction ends.
 
-- A small store keeps the GIL. It waits in the client for the vote or for
-  enough others.
+- A small store keeps the GIL: it waits for nothing.
 
 The tests open the native client with `zoe.testing.native_client`. The
 `ruok` status of `zoe serve` gives the number of connections that
