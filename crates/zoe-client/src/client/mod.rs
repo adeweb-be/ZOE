@@ -30,8 +30,8 @@ use crate::endpoint::{Address, Endpoint};
 use crate::protocol::{self, get};
 use crate::runtime::{Runtime, Stream, Tokio};
 use crate::{Error, lock};
-pub use connection::traced;
 use connection::{Inner, closed};
+pub use connection::{traced, traced_now};
 pub use transaction::{BLOB_CHUNK, Listed, Transaction, Voted};
 
 /// The time between two heartbeats, as `ZEO.ClientStorage` sends them.
@@ -471,7 +471,12 @@ impl Client {
     pub async fn load_before_at(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Tid), Error> {
         let (reply, position) = self
             .inner
-            .call_at("loadBefore", vec![p64(oid.0), p64(tid.0)], false)
+            .call_at(
+                &mut Vec::new(),
+                "loadBefore",
+                vec![p64(oid.0), p64(tid.0)],
+                false,
+            )
             .await;
         let reply = reply?;
         if reply.is_nil() {

@@ -19,6 +19,10 @@ use crate::protocol::get;
 /// `ZEO.ClientStorage` sends it.
 pub const BLOB_CHUNK: usize = 59_000;
 
+/// The bytes of staged stores that go to the writer together. Fewer bytes
+/// wait for the next call of the transaction.
+const STAGED: usize = 64 * 1024;
+
 /// The reply of `Transaction::vote_listed`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Voted {
@@ -57,6 +61,10 @@ pub struct Transaction {
     /// The commit lock of the client. The drop gives it to the `tpc_abort`
     /// that it sends.
     guard: Option<OwnedMutexGuard<()>>,
+    /// The frames of the stores that wait. The next call of the transaction
+    /// sends them before its own frame, in one write. The end of the
+    /// transaction drops them: the server never knows of these stores.
+    staged: Vec<u8>,
     /// True when the server accepted the extension `kv`.
     kv: bool,
     /// True when the server accepted the extension `text`.
@@ -98,6 +106,7 @@ impl Transaction {
             open: true,
             ended: false,
             guard: Some(guard),
+            staged: Vec::new(),
             kv,
             text,
             outbox,
@@ -108,15 +117,50 @@ impl Transaction {
     /// Store `data` for `oid`. `serial` is the serial that the client read,
     /// or `Tid(0)` for a new object. The server reports an error of the
     /// store at the vote. After a failed vote, it fails with
-    /// `Error::Invalid` and sends nothing.
+    /// `Error::Invalid` and sends nothing. The store goes to the server
+    /// while the caller goes on. When the queue of the connection is full,
+    /// it can wait in the client, as `stage` says.
     pub async fn store(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<(), Error> {
+        if self.stage(oid, serial, data, true)? {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Store `data` for `oid` as `store` does, without a wait.
+    ///
+    /// With `now`, the store goes out at once: the server works on it while
+    /// the client makes the next one, so one commit alone is faster.
+    /// Without it, the store waits in the client until 64 KiB wait, or until
+    /// the next call of the transaction, which sends them before its own
+    /// frame. Many small stores then cost one write to the socket, and not
+    /// one each, so many transactions at once are faster.
+    ///
+    /// Return `true` when 64 KiB wait and the queue of the connection is
+    /// full: the caller then calls `flush`.
+    pub fn stage(&mut self, oid: Oid, serial: Tid, data: &[u8], now: bool) -> Result<bool, Error> {
         self.check()?;
-        self.inner
-            .notify(
-                "storea",
-                vec![p64(oid.0), p64(serial.0), data.into(), self.id.into()],
-            )
-            .await
+        let args = vec![p64(oid.0), p64(serial.0), data.into(), self.id.into()];
+        let frame = self.inner.notification("storea", args)?;
+        self.staged.extend_from_slice(&frame);
+        let full = self.staged.len() >= STAGED;
+        let sent = (full || now) && self.inner.send_now(&mut self.staged)?;
+        Ok(full && !sent)
+    }
+
+    /// Send the stores that wait. A future that is dropped before its end
+    /// sent all of them or none, and none is lost.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        self.inner.send(&mut self.staged, Vec::new()).await
+    }
+
+    /// Send `method` as a call without a reply, after the stores that wait.
+    async fn notify(&mut self, method: &str, args: Vec<Value>) -> Result<(), Error> {
+        let frame = self.inner.notification(method, args)?;
+        self.inner.send(&mut self.staged, frame).await
     }
 
     /// Ask the server to check at the vote that `serial` is still the
@@ -125,12 +169,11 @@ impl Transaction {
     /// `Error::Invalid` and sends nothing.
     pub async fn check_current_serial(&mut self, oid: Oid, serial: Tid) -> Result<(), Error> {
         self.check()?;
-        self.inner
-            .notify(
-                "checkCurrentSerialInTransaction",
-                vec![p64(oid.0), p64(serial.0), self.id.into()],
-            )
-            .await
+        self.notify(
+            "checkCurrentSerialInTransaction",
+            vec![p64(oid.0), p64(serial.0), self.id.into()],
+        )
+        .await
     }
 
     /// Delete `oid` in the transaction, as `deleteObject` of
@@ -139,12 +182,11 @@ impl Transaction {
     /// fails with `Error::Invalid` and sends nothing.
     pub async fn delete_object(&mut self, oid: Oid, serial: Tid) -> Result<(), Error> {
         self.check()?;
-        self.inner
-            .notify(
-                "deleteObject",
-                vec![p64(oid.0), p64(serial.0), self.id.into()],
-            )
-            .await
+        self.notify(
+            "deleteObject",
+            vec![p64(oid.0), p64(serial.0), self.id.into()],
+        )
+        .await
     }
 
     /// Stage a write of `value` for `key` in the namespace `name` of
@@ -172,7 +214,7 @@ impl Transaction {
             value.into(),
             ttl,
         ];
-        self.inner.notify("kv_set", args).await
+        self.notify("kv_set", args).await
     }
 
     /// Stage a delete of `key` in the namespace `name` of `flavour`:
@@ -186,7 +228,7 @@ impl Transaction {
         self.check()?;
         self.check_kv()?;
         let args = vec![flavour.name().into(), name.into(), key.into()];
-        self.inner.notify("kv_delete", args).await
+        self.notify("kv_delete", args).await
     }
 
     /// Fail with `Error::Unsupported` when the server did not accept the
@@ -223,7 +265,7 @@ impl Transaction {
             text.into(),
             p64(before.0),
         ];
-        self.inner.notify("text_set", args).await
+        self.notify("text_set", args).await
     }
 
     /// Stage an unindex: `text_unindex`, with the rules of `text_set`.
@@ -242,7 +284,7 @@ impl Transaction {
             Value::from(rid),
             p64(before.0),
         ];
-        self.inner.notify("text_unindex", args).await
+        self.notify("text_unindex", args).await
     }
 
     /// Stage a clear delta: `text_clear`, with the rules of `text_set`.
@@ -250,7 +292,7 @@ impl Transaction {
         self.check()?;
         self.check_text()?;
         let args = vec![p64(catalog.0), index.into()];
-        self.inner.notify("text_clear", args).await
+        self.notify("text_clear", args).await
     }
 
     /// Fail with `Error::Unsupported` when the server did not accept the
@@ -274,7 +316,7 @@ impl Transaction {
             return Err(unsupported(OUTBOX));
         }
         let args = vec![topic.into(), payload.into()];
-        self.inner.notify("outbox_put", args).await
+        self.notify("outbox_put", args).await
     }
 
     /// Mark the revision of `oid` at `tid` for `owner`, so that a pack
@@ -294,7 +336,7 @@ impl Transaction {
         self.check_marks()?;
         let tid = tid.map_or(Value::Nil, |tid| p64(tid.0));
         let args = vec![p64(oid.0), tid, owner.into(), self.id.into()];
-        self.inner.notify("keepRevision", args).await
+        self.notify("keepRevision", args).await
     }
 
     /// Remove the mark of `owner` on the revision of `oid` at `tid`:
@@ -303,7 +345,7 @@ impl Transaction {
     pub async fn release_revision(&mut self, oid: Oid, tid: Tid, owner: &str) -> Result<(), Error> {
         self.check_marks()?;
         let args = vec![p64(oid.0), p64(tid.0), owner.into(), self.id.into()];
-        self.inner.notify("releaseRevision", args).await
+        self.notify("releaseRevision", args).await
     }
 
     /// Fail as `check` does, and with `Error::Unsupported` when the server
@@ -330,12 +372,11 @@ impl Transaction {
         self.check()?;
         let data = data.map_or(Value::Nil, Value::from);
         let prev_txn = prev_txn.map_or(Value::Nil, |tid| p64(tid.0));
-        self.inner
-            .notify(
-                "restorea",
-                vec![p64(oid.0), p64(serial.0), data, prev_txn, self.id.into()],
-            )
-            .await
+        self.notify(
+            "restorea",
+            vec![p64(oid.0), p64(serial.0), data, prev_txn, self.id.into()],
+        )
+        .await
     }
 
     /// Undo the transaction `trans_id` in this transaction, as `undo` of
@@ -343,8 +384,7 @@ impl Transaction {
     /// vote, it fails with `Error::Invalid` and sends nothing.
     pub async fn undo(&mut self, trans_id: &[u8]) -> Result<(), Error> {
         self.check()?;
-        self.inner
-            .notify("undoa", vec![trans_id.into(), self.id.into()])
+        self.notify("undoa", vec![trans_id.into(), self.id.into()])
             .await
     }
 
@@ -381,8 +421,8 @@ impl Transaction {
     ) -> Result<(), Error> {
         self.check()?;
         let args = vec![p64(oid.0), p64(serial.0), data.into(), self.id.into()];
-        self.inner.notify("storea", args.clone()).await?;
-        self.inner.notify("storeBlobStart", vec![]).await?;
+        self.notify("storea", args.clone()).await?;
+        self.notify("storeBlobStart", vec![]).await?;
         let mut chunk = vec![0; BLOB_CHUNK];
         loop {
             let n = match fill(blob, &mut chunk) {
@@ -395,15 +435,14 @@ impl Transaction {
                 }
             };
             if n > 0 {
-                self.inner
-                    .notify("storeBlobChunk", vec![chunk[..n].into()])
+                self.notify("storeBlobChunk", vec![chunk[..n].into()])
                     .await?;
             }
             if n < BLOB_CHUNK {
                 break;
             }
         }
-        self.inner.notify("storeBlobEnd", args).await
+        self.notify("storeBlobEnd", args).await
     }
 
     /// Store `data` for `oid` with the blob in the file `filename` of the
@@ -423,9 +462,9 @@ impl Transaction {
         self.check()?;
         let (oid, serial) = (p64(oid.0), p64(serial.0));
         let args = vec![oid.clone(), serial.clone(), data.into(), self.id.into()];
-        self.inner.notify("storea", args).await?;
+        self.notify("storea", args).await?;
         let args = vec![oid, serial, data.into(), filename.into(), self.id.into()];
-        self.inner.notify("storeBlobShared", args).await
+        self.notify("storeBlobShared", args).await
     }
 
     /// Vote. A stale serial fails with `Error::Conflict`, both when the
@@ -463,7 +502,9 @@ impl Transaction {
     /// transaction, as for `vote`.
     pub async fn vote_listed(&mut self) -> Result<Voted, Error> {
         self.check()?;
-        let result = match self.inner.call("vote", vec![self.id.into()]).await {
+        let args = vec![self.id.into()];
+        let call = self.inner.call_at(&mut self.staged, "vote", args, false);
+        let result = match call.await.0 {
             // A stock server lists the oids that it resolved, and a server
             // with conflict resolution in the client lists the conflicts.
             Ok(Value::Array(items)) => vote_reply(&items),
@@ -500,7 +541,7 @@ impl Transaction {
         self.check()?;
         let (reply, _) = self
             .inner
-            .call_at("tpc_finish", vec![self.id.into()], true)
+            .call_at(&mut self.staged, "tpc_finish", vec![self.id.into()], true)
             .await;
         let tid = tid(&reply?, "tpc_finish")?;
         self.open = false;

@@ -160,9 +160,26 @@ impl PoolTransaction {
     /// unchanged, so the turn adds them to the cache of the pool, as
     /// `ZEO.ClientStorage` does.
     pub async fn store(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<(), Error> {
-        self.txn().store(oid, serial, data).await?;
-        self.keep(oid, data);
+        if self.stage(oid, serial, data)? {
+            self.flush().await?;
+        }
         Ok(())
+    }
+
+    /// Store `data` for `oid` as `store` does, without a wait. The store
+    /// goes out at once when no other transaction of the pool is open, else
+    /// it waits for others. Return `true` when the caller must call `flush`,
+    /// as `Transaction::stage` does.
+    pub fn stage(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<bool, Error> {
+        let alone = self.lease.is_alone();
+        let full = self.txn().stage(oid, serial, data, alone)?;
+        self.keep(oid, data);
+        Ok(full)
+    }
+
+    /// Send the stores that wait, as `Transaction::flush` does.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.txn().flush().await
     }
 
     /// Delete `oid`, as `Transaction::delete_object` does. The turn ends

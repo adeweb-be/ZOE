@@ -29,6 +29,8 @@ invalidations. `just test` runs this module.
   the listener. A transaction that finds them all busy waits for a free
   one, and goes on when another transaction ends.
 
+- A small store keeps the GIL: it waits for nothing.
+
 The tests open the native client with `zoe.testing.native_client`. The
 `ruok` status of `zoe serve` gives the number of connections that
 registered. Each test imports ZEO and ZODB's test modules itself.
@@ -37,9 +39,12 @@ registered. Each test imports ZEO and ZODB's test modules itself.
 import json
 import socket
 import struct
+import sys
+import sysconfig
 import threading
 import time
 
+import pytest
 from support import TIMEOUT, ZERO, commit, native, record, wait_for
 
 # The longest time that a test waits for all its threads to end.
@@ -58,6 +63,10 @@ HOLDERS = 8
 LEAST_BOUND = 64
 # The time that a test waits to see that a thread stays blocked.
 BLOCKED = 0.5
+# The small stores of the test of the GIL, and its switch interval.
+STORES = 100
+SWITCH = 0.1
+FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
 
 def start(target, errors, *args):
@@ -98,6 +107,46 @@ def connections(address):
         sock.sendall(struct.pack(">I", 4) + b"ruok")
         assert read_frame() == b"M5"
         return json.loads(read_frame().decode("ascii"))["1"]["connections"]
+
+
+@pytest.mark.skipif(FREE_THREADED, reason="the interpreter has no GIL")
+def test_a_small_store_keeps_the_gil(server):
+    """A thread that computes gives the GIL only after the switch interval.
+    So each release of the GIL costs a store that time."""
+    from ZODB.Connection import TransactionMetaData
+
+    storage = native(server.address)
+    stop = threading.Event()
+    interval = sys.getswitchinterval()
+    try:
+        oids = [storage.new_oid() for _ in range(STORES)]
+        data = record("a")
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+
+        def compute():
+            while not stop.is_set():
+                pass
+
+        errors = []
+        other = start(compute, errors)
+        sys.setswitchinterval(SWITCH)
+        begin = time.monotonic()
+        for oid in oids:
+            storage.store(oid, ZERO, data, "", txn)
+        seconds = time.monotonic() - begin
+        stop.set()
+        sys.setswitchinterval(interval)
+        join([other], TIMEOUT)
+        assert not errors, errors
+        assert seconds < STORES * SWITCH / 4
+        storage.tpc_vote(txn)
+        storage.tpc_finish(txn)
+        assert [storage.load(oid)[0] for oid in oids] == [data] * STORES
+    finally:
+        stop.set()
+        sys.setswitchinterval(interval)
+        storage.close()
 
 
 def test_a_transaction_commits_while_another_holds_its_vote(server):

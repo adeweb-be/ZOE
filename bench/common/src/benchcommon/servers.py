@@ -16,6 +16,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 # The longest time that a server takes to listen or to stop, in seconds.
 TIMEOUT = 30.0
+# The longest time that `zoe serve` takes to stop, in seconds. The close folds
+# the log into the tables, which takes about a minute after many commits. A
+# server that a signal kills leaves a store whose next open reads every page.
+CLOSE = 300.0
 # The interval between two looks at a server that starts, in seconds.
 POLL = 0.05
 # The command that builds the `zoe` binary of `zoe_path`.
@@ -179,7 +183,7 @@ def zoe_serve(
         yield wait_for_listening(out, server, log, timeout)
     finally:
         # SIGTERM makes zoe serve close its store cleanly.
-        stop(server, timeout)
+        stop(server, max(timeout, CLOSE))
 
 
 def _text(path: Path) -> str:

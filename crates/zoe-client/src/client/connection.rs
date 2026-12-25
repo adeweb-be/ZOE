@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use rmpv::Value;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use zoe_core::{Oid, Tid};
 use zoe_wire::{p64, u64_of};
@@ -37,8 +38,9 @@ use crate::protocol::{self, Message};
 use crate::runtime::{Runtime, Stream};
 use crate::{Error, lock};
 
-/// The number of frames that wait for the writer. A call waits while the
-/// channel is full.
+/// The number of writes that wait for the writer, each of one frame or of
+/// the staged stores of a transaction. A call waits while the channel is
+/// full.
 const OUTGOING: usize = 64;
 
 /// The number of invalidations that wait for a slow receiver. A receiver
@@ -70,11 +72,16 @@ pub fn traced<F: Future>(
     TRACEPARENT.scope(traceparent, future)
 }
 
+/// Run `call`, which waits for nothing, as `traced` runs a future.
+pub fn traced_now<T>(traceparent: Option<String>, call: impl FnOnce() -> T) -> T {
+    TRACEPARENT.sync_scope(traceparent, call)
+}
+
 /// The state that the client, its transactions and its tasks share.
 pub(super) struct Inner {
     runtime: Arc<dyn Runtime>,
     pub(super) calls: Mutex<Calls>,
-    /// The frames for the writer.
+    /// The bytes for the writer: one whole frame, or several.
     outgoing: mpsc::Sender<Vec<u8>>,
     /// `true` once the connection closes. Each task stops then.
     pub(super) closing: watch::Sender<bool>,
@@ -143,14 +150,16 @@ struct Pending {
 impl Inner {
     /// Call `method` and wait for its reply.
     pub(super) async fn call(&self, method: &str, args: Vec<Value>) -> Result<Value, Error> {
-        self.call_at(method, args, false).await.0
+        self.call_at(&mut Vec::new(), method, args, false).await.0
     }
 
     /// Call `method` and wait for its reply. Return the reply and the
-    /// position of the connection when the reader got it. `finish` marks a
-    /// `tpc_finish`, whose tid the reader adds to the position.
+    /// position of the connection when the reader got it. The frames of
+    /// `staged` go out before the call. `finish` marks a `tpc_finish`, whose
+    /// tid the reader adds to the position.
     pub(super) async fn call_at(
         &self,
+        staged: &mut Vec<u8>,
         method: &str,
         args: Vec<Value>,
         finish: bool,
@@ -172,8 +181,8 @@ impl Inner {
             Ok(frame) => frame,
             Err(error) => return (Err(error), self.position()),
         };
-        if self.outgoing.send(frame).await.is_err() {
-            return (Err(Error::Disconnected), self.position());
+        if let Err(error) = self.send(staged, frame).await {
+            return (Err(error), self.position());
         }
         reply
             .await
@@ -187,14 +196,45 @@ impl Inner {
 
     /// Send `method` as a call without a reply.
     pub(super) async fn notify(&self, method: &str, args: Vec<Value>) -> Result<(), Error> {
+        let frame = self.notification(method, args)?;
+        self.send(&mut Vec::new(), frame).await
+    }
+
+    /// Return the frame of `method` as a call without a reply. A closed
+    /// connection fails with `Error::Disconnected`.
+    pub(super) fn notification(&self, method: &str, args: Vec<Value>) -> Result<Vec<u8>, Error> {
         if lock(&self.calls).closed {
             return Err(Error::Disconnected);
         }
-        let frame = protocol::notify(method, args, self.traceparent().as_deref())?;
-        self.outgoing
-            .send(frame)
-            .await
-            .map_err(|_| Error::Disconnected)
+        protocol::notify(method, args, self.traceparent().as_deref())
+    }
+
+    /// Give the frames of `staged` to the writer, as one write, when its
+    /// queue has room now. Return `false`, and keep them, when it is full.
+    pub(super) fn send_now(&self, staged: &mut Vec<u8>) -> Result<bool, Error> {
+        match self.outgoing.try_reserve() {
+            Ok(room) => {
+                room.send(mem::take(staged));
+                Ok(true)
+            }
+            Err(TrySendError::Full(())) => Ok(false),
+            Err(TrySendError::Closed(())) => Err(Error::Disconnected),
+        }
+    }
+
+    /// Give the frames of `staged` and then `frame` to the writer, as one
+    /// write. The frames leave `staged` only when the queue has room: so a
+    /// caller that drops this future before loses none of them.
+    pub(super) async fn send(&self, staged: &mut Vec<u8>, frame: Vec<u8>) -> Result<(), Error> {
+        let room = self.outgoing.reserve().await;
+        let room = room.map_err(|_| Error::Disconnected)?;
+        room.send(if staged.is_empty() {
+            frame
+        } else {
+            staged.extend_from_slice(&frame);
+            mem::take(staged)
+        });
+        Ok(())
     }
 
     /// Download a blob into `sink`. See `Client::send_blob`.

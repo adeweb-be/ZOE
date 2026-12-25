@@ -39,7 +39,8 @@
 //! A tokio runtime of the process runs the connections. It starts at the
 //! first open of a client, never at the import. Each call waits for the
 //! server inside `py.detach`: it releases the GIL, and on a free-threaded
-//! build it holds nothing.
+//! build it holds nothing. Only a small `store` waits for nothing and
+//! keeps the GIL.
 //!
 //! When the server accepted `trace_context`, each call reads the W3C
 //! traceparent of the current span on the calling thread, when it starts,
