@@ -198,7 +198,7 @@ def test_the_disk_stays_awake_during_a_run_only(monkeypatch, tmp_path):
         save.os, "preadv", lambda *args: reads.append(1) or preadv(*args)
     )
 
-    with save._awake(tmp_path):
+    with save.disk.awake(tmp_path):
         time.sleep(0.2)
     count = len(reads)
     time.sleep(0.05)

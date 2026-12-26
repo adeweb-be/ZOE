@@ -87,6 +87,9 @@ class Stack:
     store: Path
     processes: dict[str, subprocess.Popen] = field(default_factory=dict)
     logs: list = field(default_factory=list)
+    # The PYTHONHASHSEED of the instances: the order of a set, and so the
+    # time of a page, depends on it. None lets each process draw one.
+    hash_seed: int | None = None
 
     def __post_init__(self):
         (self.run / "log").mkdir(parents=True, exist_ok=True)
@@ -216,6 +219,8 @@ class Stack:
             if self.settings.probe and self.settings.catalog_log:
                 queries = self.run / "probe" / f"catalog-instance{index}.jsonl"
                 extra["PLONEBENCH_CATALOG_LOG"] = str(queries)
+            if self.hash_seed is not None:
+                extra["PYTHONHASHSEED"] = str(self.hash_seed)
             env = clean_environment(**extra)
             process = subprocess.Popen(
                 [

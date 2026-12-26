@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
@@ -117,6 +118,12 @@ def add_run(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--keep-store", action="store_true")
     parser.add_argument(
+        "--keep-awake",
+        action="store_true",
+        help="keep the disk out of its power saving states with small reads "
+        "(Linux only)",
+    )
+    parser.add_argument(
         "--catalog-log",
         action="store_true",
         help="each instance writes the query log of the catalog to "
@@ -177,6 +184,7 @@ def options_of(
         client_retries=args.client_retries,
         trim=args.trim,
         keep_store=args.keep_store,
+        keep_awake=args.keep_awake,
         verify=not args.no_verify,
         label=args.label,
         settings=settings,
@@ -251,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
         refusal = stack.cpus_refusal(settings_of(args))
         if refusal is not None:
             parser.error(refusal)
+    if getattr(args, "keep_awake", False) and not hasattr(os, "O_DIRECT"):
+        parser.error("--keep-awake needs Linux")
     if args.command == "prepare":
         spec = corpus.PRESETS[args.preset]
         if args.spec:

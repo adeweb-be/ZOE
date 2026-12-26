@@ -15,6 +15,7 @@ import time
 import pytest
 
 from plonebench import fixture, report, runner, sampler, stack
+from plonebench.stack import processes
 
 IN_PROCESS = ("filestorage", "zoe", "zoe-qi-kv")
 STORES = {
@@ -97,6 +98,29 @@ def test_a_stack_without_a_server_starts_none(tmp_path, name):
     assert st.processes == {}
     assert sample.pids == {}
     assert set(runner._counters(st.config, settings)) == {"t"}
+
+
+def test_the_instances_of_one_repetition_share_their_hash_seed(tmp_path, monkeypatch):
+    seeds = []
+
+    class Started:
+        def __init__(self, command, env, **options):
+            seeds.append(env.get("PYTHONHASHSEED"))
+
+    monkeypatch.setattr(processes.subprocess, "Popen", Started)
+    monkeypatch.setattr(processes, "wait_for", lambda *args: None)
+    monkeypatch.setattr(processes, "zope_serve_script", lambda: tmp_path / "serve")
+    for repetition in (0, 1):
+        for name in ("zeo", "zoe-native"):
+            options = runner.RunOptions(
+                name, "edit", "small", [], repetition=repetition
+            )
+            home = tmp_path / f"{name}{repetition}"
+            st = runner.stack_of(options, home, home / "store")
+            st.start_instances()
+            for log in st.logs:
+                log.close()
+    assert seeds == ["1"] * 4 + ["2"] * 4
 
 
 def test_a_step_without_a_server_has_no_cpu_of_a_server():
