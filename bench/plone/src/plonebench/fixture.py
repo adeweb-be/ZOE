@@ -53,6 +53,10 @@ from plonebench import corpus, environment, stack, workload
 # The start of the line that build_site.py prints after each pack.
 PACKED = "build_site: packed"
 
+# The bytes that stay free on the disk after the copy of a store, for the
+# commits of the run and for the other work of the machine.
+DISK_RESERVE = 10_000_000_000
+
 
 def fixture_dir(name: str) -> Path:
     return stack.WORK / "fixtures" / name
@@ -331,6 +335,10 @@ def _size(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
+class DiskFull(RuntimeError):
+    """The disk has no room for the store of a run."""
+
+
 def restore(
     fixture: Path, config: stack.StackConfig, run: Path, record: dict | None = None
 ) -> Path:
@@ -338,14 +346,24 @@ def restore(
     sync the copy to the disk. So the kernel writes no page of the copy
     during the warmup or the steps, where it would compete with the syncs
     of the commits. When `record` is a dict, it gets the bytes of the copy
-    and the seconds of the copy and of the sync."""
+    and the seconds of the copy and of the sync. A copy that would leave
+    less than `DISK_RESERVE` free does not start: it raises `DiskFull`."""
     store = run / "store"
     if store.exists():
         shutil.rmtree(store)
-    started = time.time()
     parts = [config.store]
     if config.store == "filestorage":
         parts.append("blobstorage")
+    needed = sum(_size(fixture / "store" / part) for part in parts)
+    run.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(run).free
+    if free < needed + DISK_RESERVE:
+        raise DiskFull(
+            f"the copy of the store takes {needed / 1e9:.1f} GB, and the disk of "
+            f"{run} has {free / 1e9:.1f} GB free: a run leaves at least "
+            f"{DISK_RESERVE / 1e9:.0f} GB free"
+        )
+    started = time.time()
     for part in parts:
         stack.copy_store(fixture / "store" / part, store / part)
     copied = time.time()
