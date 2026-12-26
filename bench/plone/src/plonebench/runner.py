@@ -21,6 +21,7 @@ and the software.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from benchcommon import disk
 from benchcommon import servers as common
 
 from plonebench import (
@@ -71,11 +73,33 @@ class RunOptions:
     label: str = ""
     settings: stack.Settings = field(default_factory=stack.Settings)
     out: Path | None = None
+    # The seed of the users and of the hashes in the instances. Each
+    # repetition adds its number.
     seed: int = 1
+    # Read the disk all the time during the measured steps, so that it stays
+    # out of its power saving states (`benchcommon.disk`).
+    keep_awake: bool = False
     # A GenericSetup profile, such as `zoe.plone:default`, that a client of
     # the run imports into each site of the store before the instances
     # start. None imports nothing.
     profile: str | None = None
+
+
+def hash_seed(options: RunOptions) -> int:
+    """Return the PYTHONHASHSEED of the instances: one for all the stacks of
+    a repetition, and another one for each repetition."""
+    return options.seed + options.repetition
+
+
+def stack_of(options: RunOptions, run: Path, store: Path) -> stack.Stack:
+    """Return the stack of a run, before its start."""
+    return stack.Stack(
+        stack.STACKS[options.stack],
+        options.settings,
+        run,
+        store,
+        hash_seed=hash_seed(options),
+    )
 
 
 def locust_command(
@@ -177,9 +201,7 @@ def run(options: RunOptions) -> Path:
         "run_id": run_id,
         "label": options.label,
         "started": time.time(),
-        "stack": stack.Stack(
-            config, options.settings, run_dir, run_dir / "store"
-        ).describe(),
+        "stack": stack_of(options, run_dir, run_dir / "store").describe(),
         "scenario": {
             "name": scenario.name,
             "description": scenario.description,
@@ -197,6 +219,8 @@ def run(options: RunOptions) -> Path:
         "think": options.think,
         "client_retries": options.client_retries,
         "repetition": options.repetition,
+        "hash_seed": hash_seed(options),
+        "keep_awake": options.keep_awake,
         "fixture": {
             "name": options.fixture,
             "spec": json.loads((fixture_dir / "spec.json").read_text()),
@@ -209,7 +233,7 @@ def run(options: RunOptions) -> Path:
     }
     result["restore"] = {}
     store = fixture.restore(fixture_dir, config, run_dir, result["restore"])
-    st = stack.Stack(config, options.settings, run_dir, store)
+    st = stack_of(options, run_dir, store)
     sample = sampler.Sampler(
         run_dir / "samples.jsonl",
         sampler.disk_of(store),
@@ -289,9 +313,11 @@ def run(options: RunOptions) -> Path:
             fixture_dir,
             run_dir / "locust",
         )
-        code, locust_started = run_locust(
-            command, env, run_dir / "log" / "locust.log", sample
-        )
+        awake = disk.awake(store) if options.keep_awake else contextlib.nullcontext()
+        with awake:
+            code, locust_started = run_locust(
+                command, env, run_dir / "log" / "locust.log", sample
+            )
         locust_ended = time.time()
         after = _counters(config, options.settings)
         result["locust_exit"] = code
