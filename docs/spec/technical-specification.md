@@ -1003,8 +1003,8 @@ In Plone 6.1, one shared counter gives ids to new content: `portal_uidgenerator`
 In stock Plone, a save writes the catalog too, so saves of different objects conflict on shared buckets. With the opt-in backend `indexing`, a save writes each catalog operation as a key of a queue in the store, and no object of the catalog. An indexer applies it later. See ADR 0047, the [guide](../guide/plone.md#queued-indexing) and the docstrings of `zoe.plone.indexing`.
 
 - **No operation is lost, and none applies twice.** The keys commit or abort with the save, and the transaction that applies them deletes them. It reads the newest state of each object, so the order does not change the result.
-- **One indexer for each site.** Each Zope process has a thread for each of its databases. The thread that holds the lease of a site applies its queue.
-- **The window.** Until the indexer commits, listings and searches show the site before the save, rights included. A page that reads the object shows the save. The next request of the user who saved waits, at most 2 s.
+- **One indexer for each site.** Each Zope process has a thread for each of its databases. The thread that holds the lease of a site applies its queue. A commit wakes it, also one of another process.
+- **The window.** Until the indexer commits, listings and searches show the site before the save, rights included. A page that reads the object shows the save. The next request of the user who saved waits until the commit of the indexer, at most 2 s.
 - **Outside the queue.** A search in the transaction of a save does not see that save. A direct call of the catalog API still writes the catalog.
 - **The failures.** A failed operation waits, and the others go on. After 5 failures it leaves the queue, until `retry_failed`. An object that does not load is a failure, and keeps its entry.
 - **Without KV namespaces**, as on a stock ZEO client, a save writes the catalog.

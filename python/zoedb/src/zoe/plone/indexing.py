@@ -49,6 +49,13 @@ The response of a request that queued operations sets the cookie
 indexer applied those operations, then begins its transaction again. It
 does not wait for an operation that waits for its next try.
 
+Each commit that can end a wait rings the bell of its database (`_Bell`): a
+batch of this process, and each commit of another process. So a request goes
+on when its operations are in the catalog, and the thread with the lease
+applies the save of another process at once. The waits also look at the store
+after a fixed time, for a storage that does not tell the commits of the other
+processes.
+
 Only `install()` and the functions that Plone calls import Plone.
 """
 
@@ -63,6 +70,7 @@ import struct
 import threading
 import time
 import urllib.parse
+import weakref
 
 import transaction
 from transaction.interfaces import TransientError
@@ -112,8 +120,14 @@ BATCH_SIZE = 100
 # The most batches of one run of the thread, so that one busy site does
 # not hold the thread.
 THREAD_BATCHES = 50
-# The time between two scans of the queues of the thread, in seconds.
+# The longest time between two scans of the queues of the thread, in seconds.
+# A save of this process wakes the thread, and a commit of another process
+# wakes a thread that holds a lease.
 POLL = 0.2
+# The longest time between two looks of a request at the queue, and at the
+# view of its storage, in seconds. The bell of the database wakes it before.
+LOOK = 0.02
+VIEW_LOOK = 0.005
 # The time between two searches of the sites of the thread, in seconds.
 SITES_EVERY = 60.0
 # The longest pause of the thread before it serves a site again after a
@@ -713,10 +727,20 @@ class Indexer:
             # and the commits are in this process.
             return
         deadline = time.monotonic() + VIEW_WAIT
-        while storage.lastTransaction() < generation:
-            if time.monotonic() > deadline:
-                raise StaleView("the storage did not see the commit of the queue")
-            time.sleep(0.01)
+        if not _wait_until(
+            lambda: storage.lastTransaction() >= generation,
+            self._catalog_db,
+            VIEW_LOOK,
+            deadline,
+        ):
+            raise StaleView("the storage did not see the commit of the queue")
+
+    def _commit(self, tm):
+        """Commit a transaction of the queue, and ring the bell for the
+        requests that wait for it."""
+        tm.get().note(NOTE)
+        tm.commit()
+        _bell(self._catalog_db).ring()
 
     def _begin(self, tm, connection):
         """Begin the transaction of a batch: a new snapshot."""
@@ -765,10 +789,8 @@ class Indexer:
         for key in keys:
             queue.delete(key)
         self._keep_lease(jar)
-        txn = tm.get()
-        txn.note(NOTE)
-        txn.setUser("System Processes", "")
-        tm.commit()
+        tm.get().setUser("System Processes", "")
+        self._commit(tm)
         for path in entries:
             self._broken.pop(path, None)
         now = time.time()
@@ -976,8 +998,7 @@ class Indexer:
                     self.name,
                     _text(error),
                 )
-            tm.get().note(NOTE)
-            tm.commit()
+            self._commit(tm)
         except TransientError:
             tm.abort()
 
@@ -1006,8 +1027,7 @@ class Indexer:
         if queue.get(key) is None:
             queue.set(key, encode(*operation, 1, text, _now() + RETRIES[0]))
         self._keep_lease(jar)
-        tm.get().note(NOTE)
-        tm.commit()
+        self._commit(tm)
         self._broken[path] = known
         if self._max_batches is not None:
             # The next run does not know the path. So this run goes on until
@@ -1065,8 +1085,7 @@ class Indexer:
                         failures,
                         text,
                     )
-            tm.get().note(NOTE)
-            tm.commit()
+            self._commit(tm)
         except TransientError:
             tm.abort()
 
@@ -1376,6 +1395,21 @@ def _cookie_path(value, request):
     return f"/{first}" if first else "/"
 
 
+def _wait_until(done, db, look, deadline):
+    """Wait until `done()` is true. Look again at each ring of the bell of
+    `db`, and after `look` seconds without one. Return False when it is not
+    true at the time `deadline` of `time.monotonic()`."""
+    bell = _bell(db)
+    while True:
+        count = bell.count
+        if done():
+            return True
+        left = deadline - time.monotonic()
+        if left < 0:
+            return False
+        bell.wait(count, min(look, left))
+
+
 def request_started(event):
     """Wait, at the start of a request with the cookie of the user, until
     the indexer applied the operations of the save of the user. Then
@@ -1414,19 +1448,14 @@ def request_started(event):
         return storage.kv_scan("durable", queue, start, stop, min(limit, BATCH_SIZE))
 
     deadline = time.monotonic() + WAIT
-    late = False
-    while _any_due(scan, key + b"\x00"):
-        if time.monotonic() > deadline:
-            late = True
-            break
-        time.sleep(0.02)
+    late = not _wait_until(
+        lambda: not _any_due(scan, key + b"\x00"), db, LOOK, deadline
+    )
     if not late and not isinstance(db.storage, DemoStorage):
         generation = storage.kv_generation(queue)
-        while db.storage.lastTransaction() < generation:
-            if time.monotonic() > deadline:
-                late = True
-                break
-            time.sleep(0.005)
+        late = not _wait_until(
+            lambda: db.storage.lastTransaction() >= generation, db, VIEW_LOOK, deadline
+        )
     if late:
         logger.warning(
             "queued indexing: a request waited %.1f s for the indexer and goes on",
@@ -1446,6 +1475,59 @@ _root = {}
 # The threads of this process, by the id of their database.
 _services = {}
 _services_lock = threading.Lock()
+
+
+class _Bell:
+    """The commits that can end a wait in this process, for one database.
+
+    A thread reads `count`, looks at the store, and waits for the next ring
+    when it does not see there what it needs. So a commit between the look
+    and the wait ends the wait at once."""
+
+    def __init__(self):
+        self.count = 0
+        self._condition = threading.Condition()
+
+    def ring(self):
+        with self._condition:
+            self.count += 1
+            self._condition.notify_all()
+
+    def wait(self, count, timeout):
+        """Wait until the bell has another count than `count`, at most
+        `timeout` seconds."""
+        with self._condition:
+            self._condition.wait_for(lambda: self.count != count, timeout)
+
+
+# The bell of each database.
+_bells = weakref.WeakKeyDictionary()
+_bells_lock = threading.Lock()
+
+
+def _bell(db):
+    """Return the bell of `db`. The first call also makes each commit of
+    another process ring it. The storage gives these commits to the method
+    `invalidate` of the adapter that ZODB puts on it. The adapter gets the
+    commits of this process another way."""
+    with _bells_lock:
+        bell = _bells.get(db)
+        if bell is None:
+            bell = _bells[db] = _Bell()
+            adapter = getattr(db, "_mvcc_storage", None)
+            invalidate = getattr(adapter, "invalidate", None)
+            if invalidate is not None:
+                key = id(db)
+
+                def ringing(*args, **kwargs):
+                    invalidate(*args, **kwargs)
+                    bell.ring()
+                    service = _services.get(key)
+                    if service is not None and service.holds_a_lease():
+                        service.wake()
+
+                adapter.invalidate = ringing
+        return bell
 
 
 def database_opened(event):
@@ -1505,11 +1587,17 @@ class _Service(threading.Thread):
         # try, from `time.monotonic()`.
         self._failures = {}
         self._stopping = False
+        # The commits of the other processes wake the thread from now on.
+        _bell(db)
         atexit.register(self.stop)
 
     def add(self, path):
         """Serve the site at `path`."""
         self._sites.add(tuple(path))
+
+    def holds_a_lease(self):
+        """Tell if the thread runs the indexer of a site."""
+        return bool(self._held)
 
     def wake(self, path=None):
         if path is not None:

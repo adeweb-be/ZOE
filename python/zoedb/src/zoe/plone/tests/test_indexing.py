@@ -50,6 +50,7 @@ from zope.processlifetime import DatabaseOpenedWithRoot
 import zoe
 import zoe.kv
 from zoe.plone import indexing
+from zoe.plone.tests.helpers import copied_store
 
 # The longest time that a test waits for a thread, in seconds.
 TIMEOUT = 60
@@ -1068,6 +1069,116 @@ class TestSecondDatabase(IndexingTestCase):
         self.assertLess(waited, indexing.WAIT)
         transaction.begin()
         self.assertEqual(queue_of(self.site).scan(), [])
+
+
+class TestBell(IndexingTestCase):
+    """The waits with looks that are too far apart to end them in time."""
+
+    def setUp(self):
+        super().setUp()
+        self.portal.invokeFactory("Document", "doc", title="Document")
+        transaction.commit()
+        drain(self.portal)
+        for name in ("LOOK", "VIEW_LOOK", "POLL", "WAIT"):
+            patcher = mock.patch.object(indexing, name, TIMEOUT)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def save(self, db, word):
+        """Save the Document of the site of `db`. Return the cookie."""
+        responses = []
+
+        def work(site):
+            responses.append(getRequest().response)
+            edit(site["doc"], f"Edited {word}")
+
+        self.assertIsNone(in_thread(db, work))
+        return responses[0].cookies[indexing.COOKIE]["value"]
+
+    def waited(self, db, cookie):
+        """Start a request with `cookie` on `db`. Return its wait."""
+        request = makerequest(aq_base(self.layer["app"])).REQUEST
+        request.cookies[indexing.COOKIE] = cookie
+        with mock.patch.object(Zope2, "DB", db, create=True):
+            start = time.monotonic()
+            indexing.request_started(_Event(request))
+            return time.monotonic() - start
+
+    def found(self, db, word):
+        """Return the paths of the catalog of the site of `db` with `word`."""
+        paths = []
+
+        def work(site):
+            search = site.portal_catalog.unrestrictedSearchResults
+            paths.extend(brain.getPath() for brain in search(SearchableText=word))
+
+        self.assertIsNone(in_thread(db, work))
+        return paths
+
+    def test_a_batch_ends_the_wait_of_a_request(self):
+        db = self.portal._p_jar.db()
+        word = self.token()
+        cookie = self.save(db, word)
+        indexer = indexing.Indexer(self.portal)
+
+        def later():
+            time.sleep(0.3)
+            indexer.run()
+
+        thread = threading.Thread(target=later)
+        thread.start()
+        waited = self.waited(db, cookie)
+        thread.join(TIMEOUT)
+        self.assertGreaterEqual(waited, 0.25)
+        self.assertLess(waited, TIMEOUT / 4)
+        self.assertEqual(self.found(db, word), [path_of(self.portal["doc"])])
+
+    def test_the_commits_of_another_client_end_the_waits(self):
+        # The thread of the indexer runs on one client of `zoe serve`, and
+        # the user saves and reads on another one.
+        import zoe.zeo
+        from zoe.testing import ZoeServer
+
+        storage, path = copied_store(
+            self, self.portal._p_jar.db().storage, "zoe-indexing-served-"
+        )
+        storage.close()
+        stop_services(self)
+        with ZoeServer(path) as server:
+            for native in (True, False):
+                with self.subTest(native=native):
+                    dbs = [
+                        ZODB.DB(
+                            zoe.zeo.ClientStorage(
+                                server.address,
+                                storage="1",
+                                wait_timeout=TIMEOUT,
+                                native=native,
+                            )
+                        )
+                        for _ in range(2)
+                    ]
+                    here, there = dbs
+                    service = indexing._Service(here, here)
+                    indexing._services[id(here)] = service
+                    service.start()
+                    try:
+                        # The first save wakes the thread, which takes the
+                        # lease.
+                        self.waited(here, self.save(here, self.token()))
+                        self.assertTrue(service.holds_a_lease())
+                        word = self.token()
+                        waited = self.waited(there, self.save(there, word))
+                        self.assertLess(waited, TIMEOUT / 4)
+                        self.assertEqual(
+                            self.found(there, word), [path_of(self.portal["doc"])]
+                        )
+                    finally:
+                        service.stop()
+                        service.join(TIMEOUT)
+                        indexing._services.pop(id(here))
+                        for db in dbs:
+                            db.close()
 
 
 class TestService(IndexingTestCase):

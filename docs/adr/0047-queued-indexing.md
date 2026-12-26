@@ -1,6 +1,6 @@
 # 0047. Queued indexing: a save writes its catalog operations to a durable namespace, and one indexer applies them
 
-Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)"). Amended by ZOE-452: the waits between the tries of a failed operation, and the way back into the queue ("Amendment (ZOE-452)"). Amended by ZOE-481: the operation of a path that fails without a key in its batch ("Amendment (ZOE-481)").
+Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)"). Amended by ZOE-452: the waits between the tries of a failed operation, and the way back into the queue ("Amendment (ZOE-452)"). Amended by ZOE-481: the operation of a path that fails without a key in its batch ("Amendment (ZOE-481)"). Amended by ZOE-644: a commit ends the waits ("Amendment (ZOE-644)").
 
 ## Context
 
@@ -39,7 +39,7 @@ The processor writes one key for each operation in `zoe.plone.indexing:<oid of t
 - **Convergence.** The catalog equals a reindex from scratch when each change of an indexed value queued an operation, as the stock catalog assumes.
 - **The security subtree.** `reindexObjectSecurity` in a save misses the objects still in the queue. The indexer adds the catalog subtree of each security reindex, so a new document in a folder made private loses `Anonymous`. The amendment tells which operations count as a security reindex.
 - Two indexers on one key write the same buckets, so one vote fails and retries.
-- The batch size 100, the scan every 0.2 s, the lease of 30 s and the wait of 2 s are module constants, not keys of `zope.conf`.
+- The batch size 100, the scan at least every 0.2 s, the lease of 30 s and the wait of 2 s are module constants, not keys of `zope.conf`.
 
 ### 4. The thread, and one indexer for each site
 
@@ -163,3 +163,19 @@ A batch also works on paths that no key of the batch names: the entries below a 
 - **A failure of the folder for each failing entry.** The keys of the folder wait, and no entry below it gets its new value until each one can.
 - **All failures of a batch in one transaction.** A failed reindex can leave the entry half written, so each path needs a savepoint.
 - **Random bytes in the key.** A path that fails again after a kill gets a second operation.
+
+## Amendment (ZOE-644): a commit ends the waits
+
+Section 6 lets the next request of a user wait for the batch of the save. That request looked at the queue every 20 ms, and the thread of the indexer looked for the saves of the other processes every 0.2 s. In a process with one user, 12 of the 40 ms that the page after a new page took longer than without the backend were the wait for the next look. With two instances, the save of a user on the instance without the lease waited up to 0.2 s for the batch to start.
+
+1. **The bell.** Each database of a process has a bell. A commit of the indexer rings it after the commit, and so does each commit of another process. ZODB gives the commits of the other processes to `invalidate()` of the adapter that it puts on a storage, so the bell takes them there, for each kind of client.
+2. **The waits.** A request that waits looks at the queue again at each ring. So does the wait for the view of the storage, in a request and in a batch. A ring by another process also wakes the thread, but only one that holds a lease: the others have nothing to apply.
+3. **The fixed times stay** as the longest time between two looks: 20 ms and 5 ms for a request, 0.2 s for the thread. A storage that does not tell the commits of the other processes needs them. The wait of a request still ends after 2 s.
+
+What a lone user pays after this is the queue itself: a second commit, the change from one thread to another, and the load of the catalog objects that the batch wrote. On the site `medium` of B5, a user who creates pages takes 3 % longer for each one than on `FileStorage`, and a user who edits pages the same time.
+
+### Alternatives of the amendment
+
+- **Shorter fixed times.** Each look is a read of the store, and a request of a server for a client. A thread of each instance would look all the time.
+- **The batch in the request that waits, or in the save after its commit.** It saves the change of the thread, about 4 ms of 377. The response of the save then waits for the batch, or two threads of a process can run one queue.
+- **A batch that commits without a sync.** The log of the store syncs each entry before the next one (ADR 0056), and its replay relies on it.
