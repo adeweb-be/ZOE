@@ -232,7 +232,12 @@ def run(options: RunOptions) -> Path:
         "exclusions": [],
     }
     result["restore"] = {}
-    store = fixture.restore(fixture_dir, config, run_dir, result["restore"])
+    try:
+        store = fixture.restore(fixture_dir, config, run_dir, result["restore"])
+    except BaseException:
+        # A part of a copy is of no use.
+        shutil.rmtree(run_dir / "store", ignore_errors=True)
+        raise
     st = stack_of(options, run_dir, store)
     sample = sampler.Sampler(
         run_dir / "samples.jsonl",
@@ -331,19 +336,21 @@ def run(options: RunOptions) -> Path:
         result["stop_codes"] = st.stop_instances()
         if options.verify:
             result["verification"] = _verify(st, run_dir, fixture_dir)
-    except Exception as exc:  # keep the files of the run for the diagnosis
+    except Exception as exc:  # the result and the logs keep the error
         error = exc
         result["error"] = "".join(traceback.format_exception(exc))
     finally:
         sample.stop()
         result.setdefault("stop_codes", {}).update(st.stop())
         result["ended"] = time.time()
+        # Also after an error or Ctrl-C: the stores of a few failed runs on
+        # a large fixture fill a disk.
+        if not options.keep_store:
+            shutil.rmtree(store, ignore_errors=True)
 
     if "measured" in result:
         _analyse(result, run_dir, options)
     (run_dir / "result.json").write_text(json.dumps(result, indent=1, default=str))
-    if not options.keep_store and error is None:
-        shutil.rmtree(store, ignore_errors=True)
     if error is not None:
         print(f"plonebench: run {run_id} failed: {error}", flush=True)
         raise error

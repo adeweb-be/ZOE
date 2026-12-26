@@ -116,7 +116,11 @@ def add_run(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--trim", type=float, default=5.0, help="seconds left out of each step"
     )
-    parser.add_argument("--keep-store", action="store_true")
+    parser.add_argument(
+        "--keep-store",
+        action="store_true",
+        help="keep the copy of the store after the run, also after a failed run",
+    )
     parser.add_argument(
         "--keep-awake",
         action="store_true",
