@@ -4,8 +4,9 @@
    file of the fixture when it does not have one (`workload.ensure_targets`).
 2. Restore the store of the stack from the fixture: a full copy, synced to
    the disk before the server starts.
-3. Start the server, if the stack has one, and the instances, and wait until
-   each serves the site.
+3. Start the server, if the stack has one. Write the settings of the run
+   into the store, through a client of its own. Start the instances, and
+   wait until each serves the site.
 4. Warm up with the `warmup` scenario, unless the run is a cold start.
 5. Run the scenario, with the server counters read before and after. With
    queued indexing, wait until the indexer applied the queue of the site.
@@ -54,6 +55,11 @@ SCHEMA = "plonebench-result/1"
 # The longest wait for the queue of queued indexing to empty after the
 # measured steps, in seconds.
 DRAIN_TIMEOUT = 300.0
+
+# The folder levels in the global navigation of a site of units. Each page
+# holds the navigation, and the first three levels, the default of Plone,
+# are 8,190 folders on `xlarge`: 7 MB and seconds of CPU in each page.
+NAVIGATION_DEPTH = 1
 
 
 @dataclass
@@ -281,6 +287,14 @@ def run(options: RunOptions) -> Path:
             result["merge_policy"] = json.loads(lines[-1])
             result["properties_seconds"] = time.time() - written
             t0 += result["properties_seconds"]
+        if corpus.SiteSpec.from_json(result["fixture"]["spec"]).units:
+            written = time.time()
+            out = st.run_script(
+                "navigation.py", str(NAVIGATION_DEPTH), name="navigation"
+            )
+            result["navigation_depth"] = json.loads(out.strip().splitlines()[-1])
+            result["navigation_seconds"] = time.time() - written
+            t0 += result["navigation_seconds"]
         sample.start()
         st.start_instances()
         for name, process in st.processes.items():
