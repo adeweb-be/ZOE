@@ -19,6 +19,7 @@ from plonebench import analysis, ledger
 STACK_ORDER = [
     "filestorage",
     "zoe",
+    "zoe-qi-kv",
     "zeo",
     "relstorage",
     "zoe-native",

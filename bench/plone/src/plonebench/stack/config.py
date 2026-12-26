@@ -238,6 +238,32 @@ STACKS = {
             "zoe.plone: portal_uidgenerator takes its ids from a store sequence",
         ),
     ),
+    "zoe-qi-kv": StackConfig(
+        name="zoe-qi-kv",
+        scenario="zoe",
+        server="none",
+        section="zoe",
+        native=None,
+        description=(
+            "zoe with queued indexing (ADR 0047) and the locking backend of "
+            "zoe.plone (ADR 0043), and the properties of the members and "
+            "groups in records of zoe.plone (ADR 0046)"
+        ),
+        differs=(
+            "server: none, one instance has the threads and the CPUs of all",
+            "zoe.plone: portal_uidgenerator takes its ids from a store sequence",
+            "zoe.plone: a save writes no object of the catalog; the indexer of "
+            "the site applies the queue in transactions of its own, and the "
+            "next request of the user who saved waits for it",
+            "zoe.plone: the locks of edit forms live in the ephemeral namespace "
+            "of the store, so a lock writes no object",
+            "zoe.plone: the properties of each member and group are a record "
+            "of their own, so two logins do not conflict on the property "
+            "sheet of PAS",
+        ),
+        backends="indexing,locking",
+        member_properties=True,
+    ),
 }
 
 
