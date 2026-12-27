@@ -61,6 +61,25 @@ def test_a_restore_syncs_the_whole_copy(tmp_path, monkeypatch, name):
     assert record["copy_seconds"] >= 0 and record["sync_seconds"] >= 0
 
 
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="Linux only")
+@pytest.mark.parametrize("name", ["zeo", "zoe-native"])
+def test_a_restore_drops_the_pages_of_the_fixture(tmp_path, monkeypatch, name):
+    source = make_store(tmp_path / "fixture")
+    events = []
+    names = {os.stat(source / "store" / f).st_ino: f for f in FILES}
+
+    def advise(descriptor, offset, length, advice):
+        assert (offset, length, advice) == (0, 0, os.POSIX_FADV_DONTNEED)
+        events.append(names.get(os.fstat(descriptor).st_ino, "the copy"))
+
+    monkeypatch.setattr(stack, "sync_files", lambda path: events.append("sync"))
+    monkeypatch.setattr(os, "posix_fadvise", advise)
+    fixture.restore(source, stack.STACKS[name], tmp_path / "run")
+    # Each store of the fixture, after the sync, and no file of the copy.
+    assert events[0] == "sync"
+    assert sorted(events[1:]) == sorted(FILES)
+
+
 def test_sync_files_waits_for_the_disk(tmp_path):
     (tmp_path / "file").write_bytes(os.urandom(BLOCK))
     stack.sync_files(tmp_path)
