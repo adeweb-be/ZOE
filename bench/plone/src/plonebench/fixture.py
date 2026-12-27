@@ -34,8 +34,9 @@ The first run of the stack `relstorage` adds the store of RelStorage
     store/postgresql/   the cluster of PostgreSQL
     digest-postgresql.json
 
-A run never opens these stores: it copies them first (`restore`), and
-syncs the copy to the disk before its server starts.
+A run never opens these stores: it copies them first (`restore`),
+syncs the copy to the disk before its server starts, and drops the pages
+of these stores from the page cache.
 """
 
 from __future__ import annotations
@@ -345,7 +346,9 @@ def restore(
     """Copy the store of the stack from the fixture into the run, then
     sync the copy to the disk. So the kernel writes no page of the copy
     during the warmup or the steps, where it would compete with the syncs
-    of the commits. When `record` is a dict, it gets the bytes of the copy
+    of the commits. Then drop the pages of each store of the fixture from
+    the page cache: with them, the memory can be too small for the copy of
+    a large store. When `record` is a dict, it gets the bytes of the copy
     and the seconds of the copy and of the sync. A copy that would leave
     less than `DISK_RESERVE` free does not start: it raises `DiskFull`."""
     store = run / "store"
@@ -368,8 +371,10 @@ def restore(
         stack.copy_store(fixture / "store" / part, store / part)
     copied = time.time()
     stack.sync_files(store)
+    synced = time.time()
+    stack.drop_pages(fixture / "store")
     if record is not None:
         record["bytes"] = _size(store)
         record["copy_seconds"] = copied - started
-        record["sync_seconds"] = time.time() - copied
+        record["sync_seconds"] = synced - copied
     return store

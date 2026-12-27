@@ -334,3 +334,15 @@ def sync_files(path: Path) -> None:
         os.sync()
         return
     subprocess.run(["sync", "-f", str(path)], check=True)
+
+
+def drop_pages(path: Path) -> None:
+    """Drop the pages of the files under `path` from the page cache, so
+    that the store of a run has the memory. The kernel drops the clean
+    pages only. macOS has no such call, and its copies are clones."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    for file in path.rglob("*"):
+        if file.is_file():
+            with open(file, "rb") as pages:
+                os.posix_fadvise(pages.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
