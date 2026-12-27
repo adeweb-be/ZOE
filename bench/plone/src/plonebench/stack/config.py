@@ -267,6 +267,29 @@ STACKS = {
 }
 
 
+def _with_catalog(config: StackConfig) -> StackConfig:
+    """`config` with the backend `catalog` of zoe.plone."""
+    return dataclasses.replace(
+        config,
+        name=f"{config.name}-cat",
+        description=(
+            f"{config.name} with the catalog backend of zoe.plone: a mirror of "
+            "the catalog beside the store answers the searches (ADR 0059)"
+        ),
+        differs=(
+            *config.differs,
+            "zoe.plone: a mirror of the catalog in the process that holds the "
+            "store answers the searches that it can answer as ZCatalog does; "
+            "ZCatalog answers the others",
+        ),
+        backends=f"{config.backends},catalog",
+    )
+
+
+for _config in (STACKS["zoe-native-qi-kv"], STACKS["zoe-qi-kv"]):
+    STACKS[f"{_config.name}-cat"] = _with_catalog(_config)
+
+
 @dataclass(frozen=True)
 class Settings:
     """What stays the same in every stack."""

@@ -19,11 +19,12 @@ from manifests import write_like_the_build
 from plonebench import corpus, fixture, report, runner, sampler, stack
 from plonebench.stack import processes
 
-IN_PROCESS = ("filestorage", "zoe", "zoe-qi-kv")
+IN_PROCESS = ("filestorage", "zoe", "zoe-qi-kv", "zoe-qi-kv-cat")
 STORES = {
     "filestorage": {"filestorage", "blobstorage"},
     "zoe": {"zoe"},
     "zoe-qi-kv": {"zoe"},
+    "zoe-qi-kv-cat": {"zoe"},
     "zeo": {"filestorage", "blobstorage"},
     "zoe-native": {"zoe"},
     "relstorage": {"postgresql"},

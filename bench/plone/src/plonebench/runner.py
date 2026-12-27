@@ -417,6 +417,15 @@ def _server_result(config, before: dict, after: dict, run_dir: Path) -> dict:
         result["metrics_delta"] = {
             k: v for k, v in metrics.items() if "_bucket" not in k
         }
+        # The state of each catalog mirror at the end: it is ready, its
+        # memory and the time of its build.
+        mirrors = {
+            k: v
+            for k, v in after["metrics"].items()
+            if k.startswith("zoe_catalog_mirror_")
+        }
+        if mirrors:
+            result["catalog_mirrors"] = mirrors
         histograms = {}
         for name in (
             "zoe_vote_latency_seconds",
@@ -562,6 +571,9 @@ def _analyse(result: dict, run_dir: Path, options: RunOptions) -> None:
         ),
         "client_cache": {s["file"]: s.get("client_cache") for s in snapshots},
     }
+    searches = analysis.catalog_searches(snapshots, measured["start"], measured["end"])
+    if searches is not None:
+        result["probe"]["catalog"] = searches
     if zeoserver:
         first = [z for z in zeoserver if z["t"] <= measured["start"]]
         last = [z for z in zeoserver if z["t"] <= measured["end"] + 3]
@@ -607,6 +619,12 @@ def _print_summary(result: dict) -> None:
             f"conflicts {conflicts}"
         )
     print("  " + zope_cpus_line(result))
+    searches = result.get("probe", {}).get("catalog")
+    if searches:
+        print(
+            f"  catalog: {searches['native']} searches by the mirror, "
+            f"{searches['python']} by ZCatalog {searches['reasons'] or ''}"
+        )
     indexing = result.get("indexing")
     if indexing:
         after = indexing["drained_after_seconds"]
