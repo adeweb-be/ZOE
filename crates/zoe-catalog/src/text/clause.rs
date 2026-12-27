@@ -523,11 +523,16 @@ fn tid_item(tid: u64) -> (Wire, Wire) {
 
 /// The error form of a reply: `{"tid", "e", "why"}`.
 pub fn encode_error(tid: u64, error: &TextError) -> Wire {
-    Wire::Map(vec![
+    Wire::Map(error_items(tid, error))
+}
+
+/// The items of the map of `encode_error`.
+pub(crate) fn error_items(tid: u64, error: &TextError) -> Vec<(Wire, Wire)> {
+    vec![
         tid_item(tid),
         (Wire::Str("e".into()), Wire::Str(error.kind.name().into())),
         (Wire::Str("why".into()), Wire::Str(error.why.clone())),
-    ])
+    ]
 }
 
 /// The hits of `text_query`: every hit in the filter, in rid order, with

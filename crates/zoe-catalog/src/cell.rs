@@ -11,6 +11,9 @@
 //! - ext 3, a `Message`: the msgpack array of the arguments of its
 //!   `__reduce__`.
 //!
+//! `encode` writes the shortest msgpack form of each value, as rmpv does. So
+//! the bytes of a row are the bytes that a reply gives for it.
+//!
 //! A value of another type (a list, a set, an instance of another class, a
 //! persistent reference, a class, an int beyond 64 bits) has no cell.
 
@@ -123,6 +126,17 @@ fn write(heap: &Heap, value: Value, depth: usize, out: &mut Vec<u8>) -> bool {
 fn int(i: i64, out: &mut Vec<u8>) {
     if (0..128).contains(&i) {
         out.push(i as u8);
+    } else if let Ok(v) = u8::try_from(i) {
+        out.extend([0xcc, v]);
+    } else if let Ok(v) = u16::try_from(i) {
+        out.push(0xcd);
+        out.extend(v.to_be_bytes());
+    } else if let Ok(v) = u32::try_from(i) {
+        out.push(0xce);
+        out.extend(v.to_be_bytes());
+    } else if let Ok(v) = u64::try_from(i) {
+        out.push(0xcf);
+        out.extend(v.to_be_bytes());
     } else if (-32..0).contains(&i) {
         out.push(i as i8 as u8);
     } else if let Ok(v) = i8::try_from(i) {
@@ -182,7 +196,8 @@ pub fn array_head(n: usize, out: &mut Vec<u8>) {
     }
 }
 
-fn map_head(n: usize, out: &mut Vec<u8>) {
+/// Writes the head of a map of `n` pairs.
+pub(crate) fn map_head(n: usize, out: &mut Vec<u8>) {
     if n < 16 {
         out.push(0x80 | n as u8);
     } else if n < 65536 {
@@ -196,7 +211,9 @@ fn map_head(n: usize, out: &mut Vec<u8>) {
 
 fn ext(kind: i8, data: &[u8], out: &mut Vec<u8>) {
     let n = data.len();
-    if n < 256 {
+    if let 1 | 2 | 4 | 8 | 16 = n {
+        out.push(0xd4 + n.trailing_zeros() as u8);
+    } else if n < 256 {
         out.extend([0xc7, n as u8]);
     } else if n < 65536 {
         out.push(0xc8);
@@ -311,5 +328,64 @@ pub fn message_args(data: &[u8]) -> Option<Vec<Wire>> {
     match decode(data)? {
         Wire::Array(args) if !args.is_empty() => Some(args),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes that rmpv writes for `value`.
+    fn packed(value: rmpv::Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        rmpv::encode::write_value(&mut out, &value).unwrap();
+        out
+    }
+
+    #[test]
+    fn each_form_is_the_shortest_one_as_rmpv_writes_it() {
+        let bounds = [
+            0i64,
+            1 << 5,
+            1 << 7,
+            1 << 8,
+            1 << 15,
+            1 << 16,
+            1 << 31,
+            1 << 32,
+        ];
+        let ints = bounds
+            .iter()
+            .flat_map(|b| [b - 1, *b, b + 1, 1 - b, -b, -b - 1]);
+        for i in ints.chain([i64::MIN, i64::MAX]) {
+            let mut out = Vec::new();
+            int(i, &mut out);
+            assert_eq!(out, packed(i.into()), "{i}");
+        }
+        for n in (0..40).chain([255, 256, 257, 65_535, 65_536]) {
+            let data = vec![b'a'; n];
+            let mut out = Vec::new();
+            ext(EXT_DATE_TIME, &data, &mut out);
+            assert_eq!(
+                out,
+                packed(rmpv::Value::Ext(EXT_DATE_TIME, data.clone())),
+                "ext {n}"
+            );
+            let mut out = Vec::new();
+            bin(&data, &mut out);
+            assert_eq!(out, packed(data.clone().into()), "bin {n}");
+            let mut out = Vec::new();
+            text(std::str::from_utf8(&data).unwrap(), &mut out);
+            assert_eq!(out, packed("a".repeat(n).into()), "str {n}");
+            let mut out = Vec::new();
+            array_head(n, &mut out);
+            out.extend(vec![0xc0; n]);
+            assert_eq!(out, packed(vec![rmpv::Value::Nil; n].into()), "array {n}");
+            let mut out = Vec::new();
+            map_head(n, &mut out);
+            out.extend(vec![0xc0; 2 * n]);
+            let pairs = vec![(rmpv::Value::Nil, rmpv::Value::Nil); n];
+            assert_eq!(out, packed(rmpv::Value::Map(pairs)), "map {n}");
+        }
     }
 }

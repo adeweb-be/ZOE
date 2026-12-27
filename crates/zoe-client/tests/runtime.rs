@@ -1206,3 +1206,110 @@ async fn open_sends_the_client_label_after_get_info() {
     let _peer = server.await.unwrap();
     client.close().await;
 }
+
+/// The options of a client that declares `catalog_query`.
+fn querying() -> Options {
+    Options {
+        extensions: vec!["catalog_query".to_owned()],
+        ..Options::default()
+    }
+}
+
+/// Send the bytes `args` as the args of the reply to the call `id`.
+async fn reply_bytes(peer: &mut Peer, id: &Value, args: &[u8]) {
+    let mut payload = vec![0x94];
+    rmpv::encode::write_value(&mut payload, id).unwrap();
+    payload.extend(b"\x00\xa6.reply");
+    payload.extend(args);
+    peer.send_raw(&payload).await;
+}
+
+#[tokio::test]
+async fn an_encoded_reply_keeps_its_bytes_and_the_other_replies_are_values() {
+    let (runtime, mut peer) = scripted(1);
+    // An int and an ext in a form that a decode and an encode would change.
+    let small = b"\x81\xa1a\x92\xd1\x00\x07\xc7\x01\x02\x05".to_vec();
+    // A payload that the client reads in more than one piece.
+    let mut large = b"\x82\xa1b\xc6\x00\x03\x0d\x40".to_vec();
+    large.extend(vec![3; 200_000]);
+    large.extend(b"\xa1c\xd1\x00\x07");
+    let expected = [small.clone(), large.clone()];
+    let server = tokio::spawn(async move {
+        open_with(&mut peer, &["catalog_query"]).await;
+        let mut calls = Vec::new();
+        for method in ["catalog_query", "catalog_query", "catalog_query"] {
+            let (id, _, name, args) = peer.recv().await;
+            assert_eq!(name, method);
+            assert_eq!(args.as_array().unwrap().len(), 4);
+            calls.push(id);
+        }
+        reply_bytes(&mut peer, &calls[2], &small).await;
+        reply_bytes(&mut peer, &calls[1], &large).await;
+        reply_bytes(&mut peer, &calls[0], &small).await;
+        // An error reply is an error, as for each other call.
+        let (id, _, _, _) = peer.recv().await;
+        let error = Value::Array(vec![
+            "builtins.ValueError".into(),
+            Value::Array(vec!["a bad plan".into()]),
+        ]);
+        peer.send(Value::Array(vec![id, 2.into(), ".reply".into(), error]))
+            .await;
+        peer
+    });
+    let client = Client::open(runtime, addr(), "1", &querying())
+        .await
+        .unwrap();
+    let encoded = || client.catalog_query_encoded(Oid(1), Tid(2), Value::Nil, Value::Nil);
+    let value = client.catalog_query(Oid(1), Tid(2), Value::Nil, Value::Nil);
+    let (first, second, third) = tokio::join!(encoded(), encoded(), value);
+    assert!([first.unwrap(), second.unwrap()] == expected);
+    let row = Value::Array(vec![7.into(), Value::Ext(2, vec![5])]);
+    assert_eq!(third.unwrap(), Value::Map(vec![("a".into(), row)]));
+    match encoded().await {
+        Err(Error::Server { class, message, .. }) => {
+            assert_eq!(class, "builtins.ValueError");
+            assert_eq!(message, "a bad plan");
+        }
+        other => panic!("{other:?}"),
+    }
+    let _peer = server.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test]
+async fn an_encoded_reply_that_is_not_one_value_closes_the_connection() {
+    for args in [&b"\x81\xa1a"[..], b"\x80\xc0", b""] {
+        let (runtime, mut peer) = scripted(1);
+        let server = tokio::spawn(async move {
+            open_with(&mut peer, &["catalog_query"]).await;
+            let (id, _, _, _) = peer.recv().await;
+            reply_bytes(&mut peer, &id, args).await;
+            peer
+        });
+        let client = Client::open(runtime, addr(), "1", &querying())
+            .await
+            .unwrap();
+        let call = client.catalog_query_encoded(Oid(1), Tid(2), Value::Nil, Value::Nil);
+        let result = tokio::time::timeout(TIMEOUT, call).await.unwrap();
+        assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+        let _peer = server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_encoded_query_needs_the_extension() {
+    let (runtime, mut peer) = scripted(1);
+    let server = tokio::spawn(async move {
+        open_with(&mut peer, &[]).await;
+        peer
+    });
+    let client = Client::open(runtime, addr(), "1", &querying())
+        .await
+        .unwrap();
+    let result = client
+        .catalog_query_encoded(Oid(1), Tid(2), Value::Nil, Value::Nil)
+        .await;
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    let _peer = server.await.unwrap();
+    client.close().await;
+}

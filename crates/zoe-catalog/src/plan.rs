@@ -67,6 +67,7 @@ use crate::overlay::Records;
 use crate::query::{Clause, Columns, Plan, Query, Reply};
 use crate::reason::{Fallback, Reason};
 use crate::value::Val;
+use zoe_wire::msgpack::{array_len, map_len, value_len};
 
 /// A msgpack value.
 #[derive(Clone, Debug, PartialEq)]
@@ -729,6 +730,58 @@ impl Split {
 /// passages `ps`, the pending count `pd` and the reason `vx` of a vector
 /// clause (ADR 0073, section 6).
 pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
+    Wire::Map(reply_items(tid, answer, |row| {
+        cell::decode(row).unwrap_or(Wire::Nil)
+    }))
+}
+
+/// The msgpack bytes of the reply that `encode_reply` gives. The bytes of
+/// each row go into them as they are, so a reply of many rows costs no
+/// decode of its cells.
+pub fn encode_reply_bytes(tid: u64, answer: &Result<Reply, Fallback>) -> Vec<u8> {
+    let rows = answer.as_ref().ok().and_then(|reply| reply.rows.as_ref());
+    let held = rows.map_or(0, |rows| {
+        rows.iter().flatten().map(|row| 64 + row.len()).sum()
+    });
+    let items = reply_items(tid, answer, |_| Wire::Nil);
+    let mut out = Vec::with_capacity(256 + held);
+    cell::map_head(items.len(), &mut out);
+    for (key, value) in items {
+        let is_rows = matches!(&key, Wire::Str(key) if key == ROWS);
+        write_wire(key, &mut out);
+        match rows {
+            Some(rows) if is_rows => {
+                cell::array_head(rows.len(), &mut out);
+                for row in rows {
+                    // A row that is not one whole value would break the
+                    // frame of the reply.
+                    match row {
+                        Some(row) if value_len(row) == Some(row.len()) => out.extend(row),
+                        _ => out.push(0xc0),
+                    }
+                }
+            }
+            _ => write_wire(value, &mut out),
+        }
+    }
+    out
+}
+
+/// The key of the rows of a reply.
+const ROWS: &str = "rows";
+
+/// Writes the msgpack bytes of `wire`.
+fn write_wire(wire: Wire, out: &mut Vec<u8>) {
+    rmpv::encode::write_value(out, &wire.into_value()).expect("a write to memory does not fail");
+}
+
+/// The items of the map of a reply. `row` gives the value of the bytes of a
+/// row.
+fn reply_items(
+    tid: u64,
+    answer: &Result<Reply, Fallback>,
+    row: impl Fn(&[u8]) -> Wire,
+) -> Vec<(Wire, Wire)> {
     let tid_item = (
         Wire::Str("tid".into()),
         Wire::Bin(tid.to_be_bytes().to_vec()),
@@ -736,7 +789,7 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
     match answer {
         Ok(Reply {
             error: Some(error), ..
-        }) => crate::text::clause::encode_error(tid, error),
+        }) => crate::text::clause::error_items(tid, error),
         Ok(reply) => {
             let mut items = vec![
                 tid_item,
@@ -756,13 +809,13 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
             if let (Some(rows), Some(paths)) = (&reply.rows, &reply.paths) {
                 let rows = rows
                     .iter()
-                    .map(|row| row.as_deref().and_then(cell::decode).unwrap_or(Wire::Nil))
+                    .map(|bytes| bytes.as_deref().map_or(Wire::Nil, &row))
                     .collect();
                 let paths = paths
                     .iter()
                     .map(|p| p.clone().map_or(Wire::Nil, Wire::Str))
                     .collect();
-                items.push((Wire::Str("rows".into()), Wire::Array(rows)));
+                items.push((Wire::Str(ROWS.into()), Wire::Array(rows)));
                 items.push((Wire::Str("paths".into()), Wire::Array(paths)));
             }
             if let Some(passages) = &reply.passages {
@@ -780,16 +833,16 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
             if let Some(vx) = &reply.vx {
                 items.push((Wire::Str("vx".into()), Wire::Str(vx.clone())));
             }
-            Wire::Map(items)
+            items
         }
-        Err(fallback) => Wire::Map(vec![
+        Err(fallback) => vec![
             tid_item,
             (
                 Wire::Str("f".into()),
                 Wire::Str(fallback.reason.name().into()),
             ),
             (Wire::Str("why".into()), Wire::Str(fallback.why.clone())),
-        ]),
+        ],
     }
 }
 
@@ -797,6 +850,58 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
 /// fallback and its text. A newer server can give a name that `Reason` does
 /// not have.
 pub type Answer = Result<Reply, (String, String)>;
+
+/// Reads the msgpack bytes of a reply, as `decode_reply` reads its value.
+/// The bytes of each row go into the answer as they are.
+pub fn decode_reply_bytes(bytes: &[u8]) -> Result<(u64, Answer), String> {
+    if value_len(bytes) != Some(bytes.len()) {
+        return Err("a catalog reply that is not one msgpack value".to_owned());
+    }
+    let mut rest = bytes;
+    let next = |rest: &mut &[u8]| {
+        rmpv::decode::read_value(rest).map_err(|e| format!("a catalog reply: {e}"))
+    };
+    let Some(len) = map_len(&mut rest) else {
+        return decode_reply(&next(&mut rest)?);
+    };
+    let mut items = Vec::new();
+    let mut rows = None;
+    for _ in 0..len {
+        let key = next(&mut rest)?;
+        let is_rows = rows.is_none() && key.as_str() == Some(ROWS);
+        // Rows of another form than an array go to `decode_reply`.
+        if is_rows && let Some(len) = array_len(&mut rest) {
+            rows = Some(rows_of(&mut rest, len)?);
+        } else {
+            items.push((key, next(&mut rest)?));
+        }
+    }
+    let (tid, mut answer) = decode_reply(&rmpv::Value::Map(items))?;
+    if let Ok(reply) = &mut answer
+        && reply.error.is_none()
+    {
+        reply.rows = rows;
+    }
+    Ok((tid, answer))
+}
+
+/// Reads `len` rows at the start of `bytes`, and moves `bytes` past them.
+/// Each row is nil or the bytes of an array.
+fn rows_of(bytes: &mut &[u8], len: usize) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let bad = || format!("a catalog reply with the key {ROWS:?} of another form");
+    let mut rows = Vec::with_capacity(len.min(bytes.len()));
+    for _ in 0..len {
+        let end = value_len(bytes).ok_or_else(bad)?;
+        let (row, rest) = bytes.split_at(end);
+        rows.push(match row[0] {
+            0xc0 => None,
+            0x90..=0x9f | 0xdc | 0xdd => Some(row.to_vec()),
+            _ => return Err(bad()),
+        });
+        *bytes = rest;
+    }
+    Ok(rows)
+}
 
 /// Reads the reply `value`, in the form that `encode_reply` gives: its tid
 /// and its answer. A key that this version does not know is left out. A

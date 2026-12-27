@@ -10,7 +10,7 @@ use zoe_core::{Flavour, Oid, Tid, fill};
 use zoe_wire::extension::{KV, MARKS, OUTBOX, TEXT};
 use zoe_wire::{p64, u64_of};
 
-use super::connection::Inner;
+use super::connection::{Inner, Want};
 use super::{bad, oid, tid, unsupported};
 use crate::Error;
 use crate::protocol::get;
@@ -503,7 +503,9 @@ impl Transaction {
     pub async fn vote_listed(&mut self) -> Result<Voted, Error> {
         self.check()?;
         let args = vec![self.id.into()];
-        let call = self.inner.call_at(&mut self.staged, "vote", args, false);
+        let call = self
+            .inner
+            .call_at(&mut self.staged, "vote", args, Want::Value);
         let result = match call.await.0 {
             // A stock server lists the oids that it resolved, and a server
             // with conflict resolution in the client lists the conflicts.
@@ -541,7 +543,12 @@ impl Transaction {
         self.check()?;
         let (reply, _) = self
             .inner
-            .call_at(&mut self.staged, "tpc_finish", vec![self.id.into()], true)
+            .call_at(
+                &mut self.staged,
+                "tpc_finish",
+                vec![self.id.into()],
+                Want::Finish,
+            )
             .await;
         let tid = tid(&reply?, "tpc_finish")?;
         self.open = false;

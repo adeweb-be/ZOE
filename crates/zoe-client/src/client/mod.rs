@@ -30,7 +30,7 @@ use crate::endpoint::{Address, Endpoint};
 use crate::protocol::{self, get};
 use crate::runtime::{Runtime, Stream, Tokio};
 use crate::{Error, lock};
-use connection::{Inner, closed};
+use connection::{Inner, Want, closed};
 pub use connection::{traced, traced_now};
 pub use transaction::{BLOB_CHUNK, Listed, Transaction, Voted};
 
@@ -475,7 +475,7 @@ impl Client {
                 &mut Vec::new(),
                 "loadBefore",
                 vec![p64(oid.0), p64(tid.0)],
-                false,
+                Want::Value,
             )
             .await;
         let reply = reply?;
@@ -865,6 +865,21 @@ impl Client {
             Value::Map(_) => Ok(reply),
             other => Err(bad("catalog_query", &other)),
         }
+    }
+
+    /// Query the catalog mirror as `catalog_query` does, and return the
+    /// msgpack bytes of the reply map. A reader of these bytes decodes only
+    /// the rows that it reads.
+    pub async fn catalog_query_encoded(
+        &self,
+        catalog: Oid,
+        tid: Tid,
+        plan: Value,
+        overlay: Value,
+    ) -> Result<Vec<u8>, Error> {
+        self.check_extension(CATALOG_QUERY)?;
+        let args = vec![p64(catalog.0), p64(tid.0), plan, overlay];
+        self.inner.call_encoded("catalog_query", args).await
     }
 
     /// Answer a text clause on the text index of a catalog (ADR 0060,

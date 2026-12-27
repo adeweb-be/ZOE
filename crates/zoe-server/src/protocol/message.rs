@@ -154,6 +154,15 @@ pub(crate) fn reply_of(id: &Value, result: &Value) -> Vec<u8> {
     bytes
 }
 
+/// Encode the reply to the call `id`, as `reply` does. `result` holds the
+/// msgpack bytes of one value.
+pub(crate) fn encoded_reply(id: &Value, result: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16 + size_hint(id) + result.len());
+    reply_head(&mut bytes, id);
+    bytes.extend_from_slice(result);
+    bytes
+}
+
 /// Write the bytes of a reply to the call `id` before its result: an
 /// array of 4 values, then the id, the flags 0 and the method.
 fn reply_head(bytes: &mut Vec<u8>, id: &Value) {

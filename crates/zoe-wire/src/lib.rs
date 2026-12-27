@@ -9,7 +9,8 @@
 //! reads the certificate files of the configuration.
 //!
 //! - [`frame`]: the length of a frame, and the encode of a frame.
-//! - [`msgpack`]: the heads of a bin and of an array.
+//! - [`msgpack`]: the heads of a bin, an array and a map, and the length of
+//!   a value.
 //! - [`class`]: the class names of the exceptions that a reply names.
 //! - [`extension`]: the names of the ZOE extensions.
 //! - [`tls`]: the PEM loader, the pinned certificates and the DER reader.

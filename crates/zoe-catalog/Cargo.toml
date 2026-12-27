@@ -29,6 +29,8 @@ zoe-pickle.workspace = true
 # The follower of the vectors (ADR 0071) and the vector index (ADR 0073)
 # of each catalog with a policy in `zoe.vectors`.
 zoe-vectors.workspace = true
+# The scan of the bytes of a reply, so its rows need no decode.
+zoe-wire.workspace = true
 
 [features]
 # The module `testing`, which writes the records of a catalog for the tests

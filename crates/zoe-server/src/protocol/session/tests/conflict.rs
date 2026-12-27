@@ -96,6 +96,7 @@ fn replay(s: &mut Client, raw: &str) -> Option<Vec<u8>> {
     match s.call(&call) {
         Outcome::Done(Value::Nil) if call.oneway => None,
         Outcome::Done(value) => Some(message::reply(call.id, value)),
+        Outcome::Encoded(bytes) => Some(message::encoded_reply(&call.id, &bytes)),
         Outcome::Failed(fault) => Some(message::error(call.id, fault.class, fault.args)),
         Outcome::Close(why) => panic!("the session closed: {why}"),
         Outcome::Published | Outcome::Sent => panic!("the reply went to the sending"),

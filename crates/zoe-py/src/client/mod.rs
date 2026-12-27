@@ -1063,10 +1063,10 @@ impl NativeClient {
         let plan = crate::catalog::wire(plan)?.into_value();
         let overlay = crate::catalog::value_of_overlay(crate::catalog::overlay(overlay)?);
         let reply = self.run(py, async move |pool| {
-            pool.catalog_query(Oid(oid), Tid(before), plan, overlay)
+            pool.catalog_query_encoded(Oid(oid), Tid(before), plan, overlay)
                 .await
         })?;
-        crate::catalog::reply_of_value(py, &reply)
+        crate::catalog::reply_of_bytes(py, &reply)
     }
 
     /// Answer the text clause `clause` on the text index of the server
