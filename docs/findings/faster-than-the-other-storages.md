@@ -2,7 +2,7 @@
 
 Card ZOE-593. Goal 2 of the [specification](../spec/technical-specification.md).
 
-**Verdict.** Goal 2 asks for a storage that is faster than `FileStorage`, ZEO and RelStorage in `zodbshootout`, cold, warm and hot. When the storages take turns, it holds against ZEO and against RelStorage, with history and without. When each one runs alone, some commits are a tie with RelStorage. Against `FileStorage` it holds in 17 of the 20 cells. The other three are the scenarios that commit records of 100 KB with one thread: there ZOE takes 1.04 to 1.14 times as long when the storages take turns. [Changes after these runs](#after-the-runs) make these commits faster after a pause and a tie without one. Commits like those of a Plone site, with a pause after each one, [win 39 of 40 cells](#commits-like-those-of-a-plone-site) against the four rivals, and one is undecided. Two things stay open: the commits of 1 MB back to back with one thread are a tie with `FileStorage`, and the slowest commits of one thread take longer on ZOE than on `FileStorage`.
+**Verdict.** Goal 2 asks for a storage that is faster than `FileStorage`, ZEO and RelStorage in `zodbshootout`, cold, warm and hot. When the storages take turns, it holds against ZEO and against RelStorage, with history and without. When each one runs alone, some commits are a tie with RelStorage. Against `FileStorage` it holds in 17 of the 20 cells. The other three are the scenarios that commit records of 100 KB with one thread: there ZOE takes 1.04 to 1.14 times as long when the storages take turns. [Changes after these runs](#after-the-runs) make these commits faster after a pause and a tie without one. Commits like those of a Plone site, with a pause after each one, [win all 40 cells](#commits-like-those-of-a-plone-site) against the four rivals, and [a real Plone site](plone-against-the-other-storages.md) saves faster with several users. Two things stay open: the commits of 1 MB back to back with one thread are a tie with `FileStorage`, and the slowest commits of one thread can take longer on ZOE than on `FileStorage` or ZEO.
 
 | Rival | Cells in all the rounds | Won | Undecided | Lost |
 | --- | ---: | ---: | ---: | ---: |
@@ -135,20 +135,22 @@ RelStorage and ZEO divided by `zoe-native`, the disk awake, median and then mean
 
 | Commit | Threads | Python | RelStorage, with history | RelStorage, without history | ZEO |
 | --- | ---: | --- | ---: | ---: | ---: |
-| `save` | 1 | 3.13 | 2.12 / 1.78 | 1.47 / 1.48 | 2.05 / 1.66 |
-| | | 3.14t | 2.25 / 1.86 | 1.36 / 1.26 | 1.96 / 1.80 |
-| `save-queued` | 1 | 3.13 | 2.45 / 2.36 | 1.34 / 1.30 | 1.92 / 1.81 |
-| | | 3.14t | 2.37 / 2.19 | 1.44 / 1.28 | 1.98 / 1.66 |
-| `save` | 16 | 3.13 | 1.67 / 2.05 | 1.11\*† / 1.18† | 3.92 / 3.40 |
-| | | 3.14t | 2.93 / 2.96 | 2.43 / 2.07 | 5.63 / 4.29 |
-| `save-queued` | 16 | 3.13 | 3.93 / 3.05 | 2.21† / 1.59† | 11.58 / 7.32 |
-| | | 3.14t | 3.30 / 1.95 | 2.60 / 2.13 | 10.58 / 5.11 |
+| `save` | 1 | 3.13 | 2.22 / 1.99 | 1.47 / 1.49 | 1.98 / 1.56 |
+| | | 3.14t | 2.06 / 1.76 | 1.43 / 1.32 | 2.12 / 1.82 |
+| `save-queued` | 1 | 3.13 | 2.44 / 2.23 | 1.33 / 1.38 | 1.97 / 1.82 |
+| | | 3.14t | 2.39 / 2.26 | 1.30 / 1.28 | 1.98 / 1.88 |
+| `save` | 16 | 3.13 | 1.84 / 2.21 | 1.29† / 1.42† | 3.00 / 2.71 |
+| | | 3.14t | 2.78 / 2.45 | 1.90 / 1.86 | 5.02 / 4.25 |
+| `save-queued` | 16 | 3.13 | 2.89 / 2.32 | 2.06† / 1.71† | 7.96 / 3.93 |
+| | | 3.14t | 3.46 / 2.43 | 2.35 / 1.59 | 6.64 / 3.88 |
 
-A dagger marks a cell that ran again. Five of the 40 cells were undecided after 10 pairs, so each of them ran once more with 30 pairs. The rule was set before that run: its result stands and takes the place of the first one. The star marks the one interval that still holds 1, [0.96 1.29].
+A dagger marks a cell that ran again. Five of the 40 cells were undecided after 10 pairs, so each of them ran once more with 30 pairs. The rule was set before that run: its result stands and takes the place of the first one.
 
-**ZOE wins 39 of the 40 cells, and one is undecided**: `save` with 16 threads on 3.13 against RelStorage without history. Its mean is won, its median is not ([#1370](https://github.com/adeweb-be/ZOE/issues/1370)).
+**ZOE wins the 40 cells.** The closest ones are `save` with one thread on 3.13 against `FileStorage` with the disk as it is (1.22 and 1.10), and `save-queued` with one thread on 3.14t against RelStorage without history (1.30 and 1.28).
 
-- **The slowest commits of one thread are not faster.** For `save` against `FileStorage`, three of the four 99th percentiles are behind, two of them beyond the interval, and on 3.13 with the disk as it is the 95th is too. `zoe` writes 1,370 KB for such a `save` and `FileStorage` 190 KB, because each record goes into the log and later into the tables. The pages go to the disk in slices, and 4 to 6 % of the commits meet the sync of a slice ([#1365](https://github.com/adeweb-be/ZOE/issues/1365)).
+The two servers were first compared with a client that sent each object of a commit to the server on its own. One cell stayed undecided then, `save` with 16 threads on 3.13 against RelStorage without history. The client now sends the small objects of a commit together ([#1374](https://github.com/adeweb-be/ZOE/pull/1374)), and the 24 cells of the servers ran again with it, all at one commit. The table holds these runs.
+
+- **The slowest commits of one thread are not faster.** For `save` against `FileStorage`, three of the four 99th percentiles are behind, two of them beyond the interval, and on 3.13 with the disk as it is the 95th is too. `zoe` writes 1,370 KB for such a `save` and `FileStorage` 190 KB, because each record goes into the log and later into the tables. The pages go to the disk in slices, and 4 to 6 % of the commits meet the sync of a slice ([#1365](https://github.com/adeweb-be/ZOE/issues/1365)). The same shows against ZEO: `save` on 3.13 is behind in the 95th percentile, 0.75 [0.58 0.96], and in the 99th, 0.52 [0.38 0.70]. On 3.14t its 95th percentile is ahead, 1.38, and its 99th is not decided, 0.78 [0.53 1.15]. Against RelStorage no 95th or 99th percentile is behind beyond the interval, and with 16 threads each one is ahead or a tie.
 - **Equal pauses give a wrong result.** The fold runs a fixed time after a commit. With a pause of 100 ms each time, its slices met many commits of a run or none, and two runs of the same build differed. So the pauses are random, and the same for both storages of a pair.
 - The cells of 1 KB in the other tables hold records of about 2.8 KB: `zodbshootout` makes its data in whole chunks of that size and cuts none. The objects of these two cells hold 1 KB.
 
@@ -196,6 +198,6 @@ Four faults of the method moved the results. The numbers above are without them.
 - **The disk changes its state.** The same commit takes 6 or 30 ms, for minutes at a time. Two builds that do the same work differed by up to 1.65 in ten alternating rounds. So a ratio of commits near 1 says little, and the bytes and flushes say more.
 - PostgreSQL ran with its default settings and with `fsync` on. A larger `shared_buffers` or a tuned server was not measured.
 - zodbshootout writes shuffled words, which compress well. `zoe serve` compresses its records by default, and `zoe` in-process does not. So data that does not compress can lower the leads of the native client in the commits of 100 KB.
-- zodbshootout is not a Plone site. [Where ZOE helps a Plone site](plone-end-to-end.md) has the times of whole requests, against ZEO.
+- zodbshootout is not a Plone site. [A Plone site on each storage](plone-against-the-other-storages.md) has the times of whole requests.
 - The commits like those of a Plone site ran against RelStorage and ZEO with the disk kept awake only.
 - These runs are not in the published set yet.
