@@ -21,7 +21,7 @@ use zoe_wire::class::{
     CONFLICT_ERROR as CONFLICT, POS_KEY_ERROR, READ_CONFLICT_ERROR as READ_CONFLICT,
 };
 use zoe_wire::frame::RESERVE;
-use zoe_wire::msgpack::{array_len, bin_len};
+use zoe_wire::msgpack::{array_len, bin_len, value_len};
 use zoe_wire::{ERROR, HEARTBEAT, REPLY, TRACEPARENT, p64, u64_of};
 
 use crate::Error;
@@ -229,7 +229,25 @@ struct Lead {
 /// bin or an array whose first item is a bin. Return `None` for each other
 /// payload, and when `head` ends before the first byte of the bin.
 fn lead(head: &[u8]) -> Option<Lead> {
-    let mut bytes = head;
+    let (id, mut bytes) = reply_args(head)?;
+    let items = match bytes.first()? {
+        0xc4..=0xc6 => None,
+        _ => Some(array_len(&mut bytes).filter(|items| *items > 0)?),
+    };
+    let len = bin_len(&mut bytes)?;
+    Some(Lead {
+        id,
+        items,
+        at: head.len() - bytes.len(),
+        len,
+    })
+}
+
+/// Read the start of a payload. Return the id and the bytes of the args when
+/// it is a reply that `decode` gives as `Message::Reply` without an error.
+/// Return `None` for each other payload.
+pub(crate) fn reply_args(payload: &[u8]) -> Option<(i64, &[u8])> {
+    let mut bytes = payload;
     if array_len(&mut bytes)? != 4 {
         return None;
     }
@@ -242,17 +260,7 @@ fn lead(head: &[u8]) -> Option<Lead> {
     if flags & i64::from(ERROR) != 0 || item()?.as_str() != Some(REPLY) {
         return None;
     }
-    let items = match bytes.first()? {
-        0xc4..=0xc6 => None,
-        _ => Some(array_len(&mut bytes).filter(|items| *items > 0)?),
-    };
-    let len = bin_len(&mut bytes)?;
-    Some(Lead {
-        id,
-        items,
-        at: head.len() - bytes.len(),
-        len,
-    })
+    Some((id, bytes))
 }
 
 /// Write the frame of `payload` to `writer`, as `write_bytes` does.
@@ -385,6 +393,23 @@ pub(crate) fn decode_payload(payload: Payload) -> Result<Message, Error> {
     Ok(Message::Reply {
         id,
         result: Ok(args),
+    })
+}
+
+/// Decode the reply `payload` to the call `id`, whose args are the last
+/// `args` bytes of the payload. The result is a `Value::Binary` of the
+/// msgpack bytes of the args: the client does not decode them. Bytes that
+/// are not one msgpack value fail, as in `decode`.
+pub(crate) fn encoded_reply(mut payload: Vec<u8>, id: i64, args: usize) -> Result<Message, Error> {
+    payload.drain(..payload.len() - args);
+    if value_len(&payload) != Some(args) {
+        return Err(Error::Protocol(
+            "a reply that is not one msgpack value".into(),
+        ));
+    }
+    Ok(Message::Reply {
+        id,
+        result: Ok(Value::Binary(payload)),
     })
 }
 

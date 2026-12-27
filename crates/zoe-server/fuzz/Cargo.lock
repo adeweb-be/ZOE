@@ -3596,6 +3596,7 @@ dependencies = [
  "zoe-core",
  "zoe-pickle",
  "zoe-vectors",
+ "zoe-wire",
 ]
 
 [[package]]

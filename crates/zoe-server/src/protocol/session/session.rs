@@ -336,7 +336,12 @@ impl Session {
             Op::KvGet => self.kv_get(args),
             Op::KvScan => self.kv_scan(args),
             Op::KvGeneration => self.kv_generation(args),
-            Op::CatalogQuery => self.catalog_query(args),
+            Op::CatalogQuery => {
+                return match self.catalog_query(args) {
+                    Ok(bytes) => Outcome::Encoded(bytes),
+                    Err(fault) => Outcome::Failed(fault),
+                };
+            }
             Op::TextQuery => self.text_query(args),
             Op::TextInfo => self.text_info(args),
             Op::DerivationGet => self.derivation_get(args),
@@ -415,7 +420,8 @@ impl Session {
     /// transaction of the client. A plan or an overlay that does not have
     /// the form of section 8 fails with `ValueError`, and a text clause on
     /// an encrypted store with `Unsupported`. The connection stays open.
-    fn catalog_query(&self, args: Args<'_>) -> Result<Value, Fault> {
+    /// Return the msgpack bytes of the reply.
+    fn catalog_query(&self, args: Args<'_>) -> Result<Vec<u8>, Fault> {
         let [catalog, tid, plan, overlay] = args.exactly::<4>()?;
         let (catalog, tid) = (u64_of(catalog)?, u64_of(tid)?);
         self.storage

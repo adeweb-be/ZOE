@@ -34,7 +34,7 @@ use zoe_core::{Oid, Tid};
 use zoe_wire::{p64, u64_of};
 
 use super::{HEARTBEAT_INTERVAL, Invalidation, bad, merge};
-use crate::protocol::{self, Message};
+use crate::protocol::{self, Message, Payload};
 use crate::runtime::{Runtime, Stream};
 use crate::{Error, lock};
 
@@ -142,27 +142,56 @@ enum Piece {
 struct Pending {
     /// The reply and the position of the connection when the reply came.
     sender: oneshot::Sender<(Result<Value, Error>, Tid)>,
-    /// `true` for `tpc_finish`. The reader raises the last tid to the tid
-    /// of its reply before it gives the reply.
-    finish: bool,
+    /// What the reader does with the reply.
+    want: Want,
+}
+
+/// What the reader does with the reply of a call before it gives the reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Want {
+    /// Decode it.
+    Value,
+    /// Decode it, and raise the last tid to its tid: the reply of a
+    /// `tpc_finish`.
+    Finish,
+    /// Keep the msgpack bytes of the args in a `Value::Binary`.
+    Bytes,
 }
 
 impl Inner {
     /// Call `method` and wait for its reply.
     pub(super) async fn call(&self, method: &str, args: Vec<Value>) -> Result<Value, Error> {
-        self.call_at(&mut Vec::new(), method, args, false).await.0
+        self.call_at(&mut Vec::new(), method, args, Want::Value)
+            .await
+            .0
+    }
+
+    /// Call `method` and wait for its reply. Return the msgpack bytes of the
+    /// args of the reply, one whole value.
+    pub(super) async fn call_encoded(
+        &self,
+        method: &str,
+        args: Vec<Value>,
+    ) -> Result<Vec<u8>, Error> {
+        let reply = self
+            .call_at(&mut Vec::new(), method, args, Want::Bytes)
+            .await;
+        match reply.0? {
+            Value::Binary(bytes) => Ok(bytes),
+            other => Err(bad(method, &other)),
+        }
     }
 
     /// Call `method` and wait for its reply. Return the reply and the
     /// position of the connection when the reader got it. The frames of
-    /// `staged` go out before the call. `finish` marks a `tpc_finish`, whose
-    /// tid the reader adds to the position.
+    /// `staged` go out before the call. `want` tells what the reader does
+    /// with the reply.
     pub(super) async fn call_at(
         &self,
         staged: &mut Vec<u8>,
         method: &str,
         args: Vec<Value>,
-        finish: bool,
+        want: Want,
     ) -> (Result<Value, Error>, Tid) {
         let (sender, reply) = oneshot::channel();
         let id = {
@@ -172,7 +201,7 @@ impl Inner {
             }
             let id = calls.next_id;
             calls.next_id += 1;
-            calls.pending.insert(id, Pending { sender, finish });
+            calls.pending.insert(id, Pending { sender, want });
             id
         };
         // The guard forgets the call when its future is dropped.
@@ -262,7 +291,7 @@ impl Inner {
                         id,
                         Pending {
                             sender,
-                            finish: false,
+                            want: Want::Value,
                         },
                     );
                     let (pieces, receiver) = mpsc::channel(PIECES);
@@ -357,6 +386,25 @@ impl Inner {
         }
     }
 
+    /// Decode a payload from the server. The args of a reply that its call
+    /// wants as bytes stay bytes.
+    fn decode(&self, payload: Payload) -> Result<Message, Error> {
+        let Payload::Whole(bytes) = payload else {
+            return protocol::decode_payload(payload);
+        };
+        let wants_bytes = |id| {
+            let calls = lock(&self.calls);
+            calls.pending.get(&id).map(|call| call.want) == Some(Want::Bytes)
+        };
+        match protocol::reply_args(&bytes) {
+            Some((id, args)) if wants_bytes(id) => {
+                let args = args.len();
+                protocol::encoded_reply(bytes, id, args)
+            }
+            _ => protocol::decode(&bytes),
+        }
+    }
+
     /// Handle one message from the server. An invalidation in a bad shape
     /// fails with `Error::Protocol`: the reader then closes the connection,
     /// so that no receiver misses a commit without a signal.
@@ -387,7 +435,7 @@ impl Inner {
                     self.downloads_done.notify_waiters();
                 }
                 if let Some(pending) = pending {
-                    if pending.finish
+                    if pending.want == Want::Finish
                         && let Ok(reply) = &result
                         && let Some(committed) = u64_of(reply)
                     {
@@ -563,7 +611,10 @@ async fn read(inner: Arc<Inner>, mut stream: ReadHalf<Box<dyn Stream>>, _alive: 
             frame = protocol::read_payload(&mut stream) => frame,
         };
         let Ok(Some(payload)) = frame else { break };
-        match protocol::decode_payload(payload).and_then(|message| inner.dispatch(message)) {
+        match inner
+            .decode(payload)
+            .and_then(|message| inner.dispatch(message))
+        {
             Ok(None) => {}
             Ok(Some((pieces, piece))) => {
                 // A download that stopped drops its receiver: the send then

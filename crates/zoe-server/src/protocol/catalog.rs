@@ -44,7 +44,7 @@ use rmpv::Value;
 use zoe_catalog::counts::{Counters, LATENCY_BUCKETS};
 use zoe_catalog::text::{CallError, clause, engine};
 use zoe_catalog::{
-    Config, Fallback, Mirrors, NAMESPACE, Opener, Query, Reads, Reason, Wire, encode_reply,
+    Config, Fallback, Mirrors, NAMESPACE, Opener, Query, Reads, Reason, Wire, encode_reply_bytes,
     overlay, split,
 };
 use zoe_core::{Flavour, Store};
@@ -181,7 +181,7 @@ impl Catalog {
     /// the form of section 8 is `Malformed`, with its text. A text clause
     /// or a vector clause on an encrypted store is `Unsupported`. A vector
     /// clause of a bad form gives the reason `plan` (ADR 0073, section 6).
-    /// The plan is decoded once.
+    /// The plan is decoded once. Return the msgpack bytes of the reply.
     pub(crate) fn query(
         &self,
         hub: &Invalidations,
@@ -189,7 +189,7 @@ impl Catalog {
         tid: u64,
         plan: &Value,
         overlay: &Value,
-    ) -> Result<Value, CallError> {
+    ) -> Result<Vec<u8>, CallError> {
         let plan = Wire::from_value(plan).map_err(CallError::Malformed)?;
         let plan = split(plan).map_err(CallError::Malformed)?;
         if plan.text.is_some() && self.encrypted {
@@ -229,7 +229,7 @@ impl Catalog {
                 answer
             }
         };
-        Ok(encode_reply(tid, &answer).into_value())
+        Ok(encode_reply_bytes(tid, &answer))
     }
 }
 

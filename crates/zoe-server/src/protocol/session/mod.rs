@@ -81,6 +81,8 @@ const MAX_LOGGED: usize = 1000;
 pub(crate) enum Outcome {
     /// The result of the call.
     Done(Value),
+    /// The result of the call, as the msgpack bytes of one value.
+    Encoded(Vec<u8>),
     /// A `tpc_finish` that committed. Its reply went out with the
     /// invalidations of the commit.
     Published,
@@ -154,7 +156,7 @@ impl Reply {
         let frame = match outcome {
             Outcome::Published | Outcome::Sent => None,
             Outcome::Gone => return false,
-            Outcome::Done(_) if call.oneway => None,
+            Outcome::Done(_) | Outcome::Encoded(_) if call.oneway => None,
             // The text that a client sends goes only into fields, never
             // into the message. The text format quotes and escapes a field
             // of text, so a line feed in it cannot add a log line.
@@ -173,8 +175,11 @@ impl Reply {
                 return false;
             }
             // The call put its reply itself.
-            Outcome::Done(_) | Outcome::Failed(_) if self.sent.is_some() => None,
+            Outcome::Done(_) | Outcome::Encoded(_) | Outcome::Failed(_) if self.sent.is_some() => {
+                None
+            }
             Outcome::Done(value) => Some(message::reply(call.id.clone(), value)),
+            Outcome::Encoded(bytes) => Some(message::encoded_reply(&call.id, &bytes)),
             Outcome::Failed(fault) => {
                 Some(message::error(call.id.clone(), fault.class, fault.args))
             }

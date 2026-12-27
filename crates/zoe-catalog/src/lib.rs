@@ -62,10 +62,9 @@ pub mod vector;
 
 pub use mirrors::{Config, Hooks, Mirrors, Opener, Status};
 pub use order::{Order, OrderList};
-pub use plan::decode_reply;
 pub use plan::{
-    Answer, ClauseKind, PlanError, Split, Wire, decode_ordered, decode_plan, decode_request,
-    decode_typed, encode_reply, split,
+    Answer, ClauseKind, PlanError, Split, Wire, decode_ordered, decode_plan, decode_reply,
+    decode_reply_bytes, decode_request, decode_typed, encode_reply, encode_reply_bytes, split,
 };
 pub use query::{Clause, Columns, Plan, Query, Reply};
 pub use read::{NAMESPACE, Reads};

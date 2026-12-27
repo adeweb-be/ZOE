@@ -383,14 +383,11 @@ pub(crate) fn reply<'py>(
     render(py, tid, answer.map_err(|f| (f.reason.name().into(), f.why)))
 }
 
-/// The reply `value` of `catalog_query` over the wire, as `reply` gives the
-/// reply of the mirrors of the process. A reply of another form raises
-/// `ValueError`.
-pub(crate) fn reply_of_value<'py>(
-    py: Python<'py>,
-    value: &rmpv::Value,
-) -> PyResult<Bound<'py, PyDict>> {
-    let (tid, answer) = zoe_catalog::decode_reply(value).map_err(PyValueError::new_err)?;
+/// The reply of `catalog_query` over the wire, whose msgpack bytes are
+/// `bytes`, as `reply` gives the reply of the mirrors of the process. A
+/// reply of another form raises `ValueError`.
+pub(crate) fn reply_of_bytes<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let (tid, answer) = zoe_catalog::decode_reply_bytes(bytes).map_err(PyValueError::new_err)?;
     render(py, &tid.to_be_bytes(), answer)
 }
 

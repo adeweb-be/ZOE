@@ -21,6 +21,7 @@ The catalog mirror keeps the indexes of each registered ZCatalog of a store in m
 - A path clause follows `ExtendedPathIndex.search` step by step. The `None` of BTrees is not an empty set: an intersection with `None` gives the other set whole.
 - A clause names its kind on the wire. `check_kinds` compares it with the class of the index before the index reads the clause. A new class gets its arm in `ClauseKind::reads`.
 - A row of a reply gives the brain that `Catalog.__getitem__` makes. A record of another length or a cell of another type makes the row nil. Never convert a value to fit a cell.
+- The bytes of a row go into the reply as they are. So `cell::encode` writes the shortest msgpack form of each value, as rmpv does. A form of its own changes the bytes on the wire.
 - Security stays in Plone: the mirror applies the tokens of the plan and gives nobody a right. `ZoeSecurityIndex` resolves an entry as `zoe.plone.security` does.
 - A change set holds the changed inputs of a `ZoeSecurityIndex`, never a resolved value. A change of a folder also changes the rows below it, which no change set names.
 

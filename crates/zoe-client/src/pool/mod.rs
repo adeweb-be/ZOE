@@ -1059,6 +1059,21 @@ impl Pool {
         connection.catalog_query(catalog, tid, plan, overlay).await
     }
 
+    /// Query the catalog mirror, as `Client::catalog_query_encoded` does, on
+    /// any connection of the pool.
+    pub async fn catalog_query_encoded(
+        &self,
+        catalog: Oid,
+        tid: Tid,
+        plan: Value,
+        overlay: Value,
+    ) -> Result<Vec<u8>, Error> {
+        let connection = self.shared.any_connection()?;
+        connection
+            .catalog_query_encoded(catalog, tid, plan, overlay)
+            .await
+    }
+
     /// Answer a text clause, as `Client::text_query` does, on any
     /// connection of the pool.
     pub async fn text_query(
