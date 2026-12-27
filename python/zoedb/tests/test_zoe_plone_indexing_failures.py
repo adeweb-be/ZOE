@@ -462,6 +462,38 @@ def test_the_thread_leaves_the_queue_of_a_read_only_store(db, tmp_path, clock):
         read_only.close()
 
 
+def test_a_request_during_a_batch_gets_the_connection_of_the_last_one(
+    db, service, clock, monkeypatch
+):
+    begin = indexing.Indexer._begin
+    used = []
+    given = []
+
+    def request():
+        """Return the connection of a request that reads the document."""
+        connection = db.open()
+        assert site_of(connection)["folder"]["doc"].title
+        connection.close()
+        return connection
+
+    def asking(self, tm, connection):
+        begin(self, tm, connection)
+        used.append(connection)
+        given.append(request())
+
+    # The thread opens its connection before the requests.
+    serve(service, clock)
+    last = request()
+    monkeypatch.setattr(indexing.Indexer, "_begin", asking)
+    for title in ("new", "newer"):
+        edit(db, "doc", title)
+        serve(service, clock)
+        assert entries(db) == {DOC: title}
+    # Each batch ran on the one connection of the thread.
+    assert given == [last, last]
+    assert used[0] is used[1] is not last
+
+
 def test_retry_failed_puts_an_operation_back(db, service, clock, monkeypatch):
     tries = fail_until(monkeypatch, clock, 200)
     edit(db, "doc", "new")

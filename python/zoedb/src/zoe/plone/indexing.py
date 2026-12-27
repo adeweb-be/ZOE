@@ -61,6 +61,7 @@ Only `install()` and the functions that Plone calls import Plone.
 
 import atexit
 import collections
+import contextlib
 import hashlib
 import itertools
 import json
@@ -78,7 +79,7 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
-from zoe.plone._bases import open_connection, open_storage
+from zoe.plone._bases import open_connection, open_storage, private_connection
 from zoe.plone._sites import candidates, is_mount_point, load_state, through_mount
 
 __all__ = [
@@ -667,10 +668,14 @@ class Indexer:
         each path that failed, or 1 for a failed path without keys. The run
         of a thread also stops at a batch when the lease of the site holds
         the token of another thread."""
+        with private_connection(self._db) as (connection, tm):
+            return self._run(connection, tm)
+
+    def _run(self, connection, tm):
+        """Do `run()` on a connection of the root database, whose
+        transaction manager is `tm`."""
         from Acquisition import aq_base
 
-        tm = transaction.TransactionManager()
-        connection = open_connection(self._db, tm)
         context = _Context()
         applied = 0
         try:
@@ -693,7 +698,6 @@ class Indexer:
         finally:
             tm.abort()
             context.exit()
-            connection.close()
         return applied
 
     def _apply_batch(self, app, site, jar, tm):
@@ -1586,6 +1590,8 @@ class _Service(threading.Thread):
         # The failures of each site: the count and the time of the next
         # try, from `time.monotonic()`.
         self._failures = {}
+        # The connection that the thread keeps, or None.
+        self._connection = None
         self._stopping = False
         # The commits of the other processes wake the thread from now on.
         _bell(db)
@@ -1659,6 +1665,33 @@ class _Service(threading.Thread):
                 else:
                     self._failures.pop(path, None)
 
+    @contextlib.contextmanager
+    def _work(self):
+        """Begin a transaction on the connection of the thread. Yield the
+        connection and its transaction manager, and abort the transaction at
+        the end.
+
+        The thread keeps its connection. The pool gives the connection with
+        the most objects in its cache first: that of the last request, as a
+        rule. If the thread took it from the pool for each batch, the next
+        request would get a connection with an older cache. An error gives
+        the connection back to the pool, and the close of a database of the
+        group ends it: the thread then opens another one."""
+        connection, self._connection = self._connection, None
+        if connection is None or connection._storage is None:
+            manager = transaction.TransactionManager()
+            connection = open_connection(self._root, manager)
+        manager = connection.transaction_manager
+        try:
+            manager.begin()
+            yield connection, manager
+        except BaseException:
+            manager.abort()
+            connection.close()
+            raise
+        manager.abort()
+        self._connection = connection
+
     def _find_sites(self):
         """Search the sites of the database of the thread
         (`zoe.plone._sites`): at the top of the Zope root for the root
@@ -1669,9 +1702,7 @@ class _Service(threading.Thread):
         from Acquisition import aq_base
         from Products.CMFCore.interfaces import ISiteRoot
 
-        tm = transaction.TransactionManager()
-        connection = open_connection(self._root, tm)
-        try:
+        with self._work() as (connection, _tm):
             app = connection.root()["Application"]
             for obj in candidates(app, self._db.database_name):
                 base = aq_base(obj)
@@ -1686,9 +1717,6 @@ class _Service(threading.Thread):
                 service = _service_for(jar.db())
                 if service is not None:
                     service.add(obj.getPhysicalPath())
-        finally:
-            tm.abort()
-            connection.close()
 
     def _serve(self, path):
         """Run the indexer of the site at `path` when its queue holds an
@@ -1696,9 +1724,7 @@ class _Service(threading.Thread):
         writes, and the thread holds the lease."""
         from Acquisition import aq_base
 
-        tm = transaction.TransactionManager()
-        connection = open_connection(self._root, tm)
-        try:
+        with self._work() as (connection, tm):
             try:
                 site = connection.root()["Application"].unrestrictedTraverse(path)
                 catalog = aq_base(aq_base(site).portal_catalog)
@@ -1722,13 +1748,10 @@ class _Service(threading.Thread):
             indexer = Indexer(site)
             indexer._lease = self._token
             indexer._max_batches = THREAD_BATCHES
-            indexer.run()
+            indexer._run(connection, tm)
             if _any_due(queue.scan):
                 # The site has more operations: serve it again at once.
                 self._event.set()
-        finally:
-            tm.abort()
-            connection.close()
 
     def _drop(self, path):
         """Stop to serve the site at `path`, and forget its failures."""

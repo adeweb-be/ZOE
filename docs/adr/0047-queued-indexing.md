@@ -30,7 +30,7 @@ The processor writes one key for each operation in `zoe.plone.indexing:<oid of t
 
 ### 3. The indexer
 
-- `Indexer` uses its own connection and transaction manager, the system user, a `Testing.makerequest` request and the site as local site. It closes the connection when `run()` ends.
+- `Indexer` uses its own connection and transaction manager, the system user, a `Testing.makerequest` request and the site as local site. It closes the connection when `run()` ends. The run of a thread uses the connection of the thread (section 4).
 - Coalescing keeps one entry for each path: the union of the indexes, or all indexes when one operation is an index, an unindex or a reindex of all. A path resolves to an object that has `reindexObject`.
 - The wait for the generation fails as a `TransientError` after 10 s. On a `DemoStorage` the indexer does not wait.
 - A `TransientError`: abort, pause 0.1, 0.2, 0.4, then 0.8 s; after 5 tries `run()` raises it, and the keys stay.
@@ -46,6 +46,7 @@ The processor writes one key for each operation in `zoe.plone.indexing:<oid of t
 - A thread takes a free lease: it writes its token in a commit with no record, reads the key again, and goes on only when it holds its token. It reads the lease before each batch, so two holders overlap by one batch at most, which costs conflicts, not a wrong catalog. After a crash, another process takes the lease within 30 s.
 - A thread reads only the mount points of its own database (`listMountPaths()` of the `dbtab`), so a search does not grow with the number of databases. Amendment (ZOE-446): it also finds the site of each catalog of its database that has a registration key (ADR 0059, section 1), so a site inside a folder is served after a restart when the backend `catalog` registered it.
 - The thread finds the catalog as an attribute of the site, not as a local utility.
+- Amendment (ZOE-652): a thread keeps one connection for all its work. The pool of ZODB gives the connection with the most objects in its cache first, which is that of the last request. A thread that took its connections from the pool for each batch got that one, and the next request of the user got a connection with an older cache. In B5 with one user, the requests of an instance changed their connection 271 times in 407. The connection counts toward `pool-size`. An error gives it back to the pool, and the close of a database of the group ends it: the thread then opens another one.
 
 ### 5. What stays synchronous
 
