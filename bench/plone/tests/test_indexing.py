@@ -35,9 +35,10 @@ def test_the_stacks_with_both_backends_move_the_member_properties():
     assert (in_process.server, in_process.section) == ("none", "zoe")
     conf = stack.zope_conf(in_process, stack.Settings(), Path("/home"), "instance0")
     assert "ZOE_PLONE_BACKENDS indexing,locking" in conf
-    # These two stacks move the properties, and no other one.
-    movers = [name for name, other in stack.STACKS.items() if other.member_properties]
-    assert movers == ["zoe-native-qi-kv", "zoe-qi-kv"]
+    # These stacks move the properties, and no other one.
+    movers = {name for name, other in stack.STACKS.items() if other.member_properties}
+    both = {"zoe-native-qi-kv", "zoe-qi-kv"}
+    assert movers == both | {f"{name}-cat" for name in both}
     assert set(movers) <= set(report.STACK_ORDER)
 
 

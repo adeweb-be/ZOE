@@ -75,6 +75,35 @@ def load_probe(directory: Path) -> tuple[list[dict], list[dict], list[dict]]:
     return requests, snapshots, server
 
 
+def catalog_searches(snapshots: list[dict], start: float, end: float) -> dict | None:
+    """Return the searches of all the instances from `start` to `end` that
+    the mirror of the backend `catalog` answered (`native`) and that ZCatalog
+    answered (`python`), with the reasons of the second ones. The counts come
+    from the last snapshot before `start` and the first one after `end`, so
+    they hold the searches of some seconds more. Return None when no instance
+    has the backend."""
+    by_file = defaultdict(list)
+    for snapshot in snapshots:
+        if snapshot.get("catalog") is not None:
+            by_file[snapshot["file"]].append(snapshot)
+    if not by_file:
+        return None
+    total: dict = {"native": 0, "python": 0, "reasons": {}}
+    for taken in by_file.values():
+        none = {"native": 0, "python": 0, "reasons": {}}
+        before = [s["catalog"] for s in taken if s["t"] <= start]
+        after = [s["catalog"] for s in taken if s["t"] >= end]
+        first = before[-1] if before else none
+        last = after[0] if after else taken[-1]["catalog"]
+        for path in ("native", "python"):
+            total[path] += last[path] - first[path]
+        for reason, count in last["reasons"].items():
+            more = count - first["reasons"].get(reason, 0)
+            if more:
+                total["reasons"][reason] = total["reasons"].get(reason, 0) + more
+    return total
+
+
 def probe_by_op(requests: list[dict]) -> dict[str, list[dict]]:
     by_op = defaultdict(list)
     for record in requests:

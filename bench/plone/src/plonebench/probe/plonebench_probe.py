@@ -35,13 +35,15 @@ query log of the catalog (`plonebench_catalog.py`) at the first request.
 
 A thread of the probe writes a snapshot of the process every 5 seconds:
 the requests in flight, the objects in the caches of the ZODB connections,
-and the size of the storage client cache when the client tells it.
+the size of the storage client cache when the client tells it, and the
+searches that the backend `catalog` of `zoe.plone` counted when it is loaded.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 
@@ -321,6 +323,26 @@ def _client_cache(storage):
     return result or None
 
 
+def _catalog_counts():
+    """Return the searches of the process that the backend `catalog` of
+    zoe.plone counted since its start: those that the mirror answered
+    (`native`), those that ZCatalog answered (`python`), and the reasons of
+    the second ones. Return None in a process without the backend."""
+    backend = sys.modules.get("zoe.plone.catalog")
+    if backend is None:
+        return None
+    counts = backend._counts_now()
+    reasons = {}
+    for (reason, _side), n in counts["fallbacks"].items():
+        reasons[reason] = reasons.get(reason, 0) + n
+    queries = counts["queries"]
+    return {
+        "native": queries.get("native", 0),
+        "python": queries.get("python", 0),
+        "reasons": reasons,
+    }
+
+
 def _snapshots(db, interval):
     while True:
         time.sleep(interval)
@@ -338,6 +360,7 @@ def _snapshots(db, interval):
                 "in_flight": _state["in_flight"],
                 "cache_objects": objects,
                 "client_cache": _client_cache(db.storage),
+                "catalog": _catalog_counts(),
                 "outside": outside,
             }
         )
