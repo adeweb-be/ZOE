@@ -283,6 +283,27 @@ def test_a_path_below_a_mount_point_of_a_closed_database_is_not_gone(group, op):
     }
 
 
+@pytest.mark.usefixtures("mounted")
+def test_the_thread_goes_on_after_the_close_of_a_mounted_database(group):
+    main, other, _last = group
+    service = indexing._Service(main, main)
+    try:
+        # The path below the mount point joins the connection of the thread
+        # with one of `other`.
+        failures.queue(main, "reindex", failures.KEPT)
+        service._serve(("", "site"))
+        assert failures.values(main) == []
+        assert failures.entries(main)[failures.DOC] == "old"
+        other.close()
+        failures.queue(main, "reindex", failures.DOC)
+        service._serve(("", "site"))
+        assert failures.values(main) == []
+        assert failures.entries(main)[failures.DOC] == "new"
+    finally:
+        service.stop()
+        atexit.unregister(service.stop)
+
+
 def test_the_uninstall_of_the_security_index_names_no_closed_database(
     group, cmfcore, monkeypatch
 ):
