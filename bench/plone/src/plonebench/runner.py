@@ -4,8 +4,9 @@
    file of the fixture when it does not have one (`workload.ensure_targets`).
 2. Restore the store of the stack from the fixture: a full copy, synced to
    the disk before the server starts.
-3. Start the server, if the stack has one, and the instances, and wait until
-   each serves the site.
+3. Start the server, if the stack has one. Write the settings of the run
+   into the store, through a client of its own. Start the instances, and
+   wait until each serves the site.
 4. Warm up with the `warmup` scenario, unless the run is a cold start.
 5. Run the scenario, with the server counters read before and after. With
    queued indexing, wait until the indexer applied the queue of the site.
@@ -21,6 +22,7 @@ and the software.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import shutil
@@ -32,6 +34,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from benchcommon import disk
 from benchcommon import servers as common
 
 from plonebench import (
@@ -53,6 +56,11 @@ SCHEMA = "plonebench-result/1"
 # measured steps, in seconds.
 DRAIN_TIMEOUT = 300.0
 
+# The folder levels in the global navigation of a site of units. Each page
+# holds the navigation, and the first three levels, the default of Plone,
+# are 8,190 folders on `xlarge`: 7 MB and seconds of CPU in each page.
+NAVIGATION_DEPTH = 1
+
 
 @dataclass
 class RunOptions:
@@ -71,11 +79,33 @@ class RunOptions:
     label: str = ""
     settings: stack.Settings = field(default_factory=stack.Settings)
     out: Path | None = None
+    # The seed of the users and of the hashes in the instances. Each
+    # repetition adds its number.
     seed: int = 1
+    # Read the disk all the time during the measured steps, so that it stays
+    # out of its power saving states (`benchcommon.disk`).
+    keep_awake: bool = False
     # A GenericSetup profile, such as `zoe.plone:default`, that a client of
     # the run imports into each site of the store before the instances
     # start. None imports nothing.
     profile: str | None = None
+
+
+def hash_seed(options: RunOptions) -> int:
+    """Return the PYTHONHASHSEED of the instances: one for all the stacks of
+    a repetition, and another one for each repetition."""
+    return options.seed + options.repetition
+
+
+def stack_of(options: RunOptions, run: Path, store: Path) -> stack.Stack:
+    """Return the stack of a run, before its start."""
+    return stack.Stack(
+        stack.STACKS[options.stack],
+        options.settings,
+        run,
+        store,
+        hash_seed=hash_seed(options),
+    )
 
 
 def locust_command(
@@ -177,9 +207,7 @@ def run(options: RunOptions) -> Path:
         "run_id": run_id,
         "label": options.label,
         "started": time.time(),
-        "stack": stack.Stack(
-            config, options.settings, run_dir, run_dir / "store"
-        ).describe(),
+        "stack": stack_of(options, run_dir, run_dir / "store").describe(),
         "scenario": {
             "name": scenario.name,
             "description": scenario.description,
@@ -197,6 +225,8 @@ def run(options: RunOptions) -> Path:
         "think": options.think,
         "client_retries": options.client_retries,
         "repetition": options.repetition,
+        "hash_seed": hash_seed(options),
+        "keep_awake": options.keep_awake,
         "fixture": {
             "name": options.fixture,
             "spec": json.loads((fixture_dir / "spec.json").read_text()),
@@ -208,8 +238,13 @@ def run(options: RunOptions) -> Path:
         "exclusions": [],
     }
     result["restore"] = {}
-    store = fixture.restore(fixture_dir, config, run_dir, result["restore"])
-    st = stack.Stack(config, options.settings, run_dir, store)
+    try:
+        store = fixture.restore(fixture_dir, config, run_dir, result["restore"])
+    except BaseException:
+        # A part of a copy is of no use.
+        shutil.rmtree(run_dir / "store", ignore_errors=True)
+        raise
+    st = stack_of(options, run_dir, store)
     sample = sampler.Sampler(
         run_dir / "samples.jsonl",
         sampler.disk_of(store),
@@ -257,6 +292,14 @@ def run(options: RunOptions) -> Path:
             result["merge_policy"] = json.loads(lines[-1])
             result["properties_seconds"] = time.time() - written
             t0 += result["properties_seconds"]
+        if corpus.SiteSpec.from_json(result["fixture"]["spec"]).units:
+            written = time.time()
+            out = st.run_script(
+                "navigation.py", str(NAVIGATION_DEPTH), name="navigation"
+            )
+            result["navigation_depth"] = json.loads(out.strip().splitlines()[-1])
+            result["navigation_seconds"] = time.time() - written
+            t0 += result["navigation_seconds"]
         sample.start()
         st.start_instances()
         for name, process in st.processes.items():
@@ -289,9 +332,11 @@ def run(options: RunOptions) -> Path:
             fixture_dir,
             run_dir / "locust",
         )
-        code, locust_started = run_locust(
-            command, env, run_dir / "log" / "locust.log", sample
-        )
+        awake = disk.awake(store) if options.keep_awake else contextlib.nullcontext()
+        with awake:
+            code, locust_started = run_locust(
+                command, env, run_dir / "log" / "locust.log", sample
+            )
         locust_ended = time.time()
         after = _counters(config, options.settings)
         result["locust_exit"] = code
@@ -305,19 +350,21 @@ def run(options: RunOptions) -> Path:
         result["stop_codes"] = st.stop_instances()
         if options.verify:
             result["verification"] = _verify(st, run_dir, fixture_dir)
-    except Exception as exc:  # keep the files of the run for the diagnosis
+    except Exception as exc:  # the result and the logs keep the error
         error = exc
         result["error"] = "".join(traceback.format_exception(exc))
     finally:
         sample.stop()
         result.setdefault("stop_codes", {}).update(st.stop())
         result["ended"] = time.time()
+        # Also after an error or Ctrl-C: the stores of a few failed runs on
+        # a large fixture fill a disk.
+        if not options.keep_store:
+            shutil.rmtree(store, ignore_errors=True)
 
     if "measured" in result:
         _analyse(result, run_dir, options)
     (run_dir / "result.json").write_text(json.dumps(result, indent=1, default=str))
-    if not options.keep_store and error is None:
-        shutil.rmtree(store, ignore_errors=True)
     if error is not None:
         print(f"plonebench: run {run_id} failed: {error}", flush=True)
         raise error

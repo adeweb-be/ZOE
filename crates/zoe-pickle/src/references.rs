@@ -9,6 +9,8 @@
 //! `noload` of ZODB's `referencesf` does. It builds only the values that a
 //! persistent id can hold: strings, tuples and lists. Every other value is
 //! a placeholder. Each BINPERSID and PERSID gives one persistent id.
+//! A GLOBAL keeps its place in the record, so [`classed_ids`] can also
+//! give the class that a persistent id names.
 //!
 //! The machine keeps tuples and lists in two arenas and refers to them by
 //! index. So a value never owns another value, and a deep or a recursive
@@ -74,6 +76,35 @@ impl PersistentId {
 /// string, or a list is an error, as it is for `referencesf`. So is a text
 /// oid that is not ASCII, and a protocol-0 text oid with escapes.
 pub fn persistent_ids(record: &[u8]) -> Result<Vec<PersistentId>, Error> {
+    let ids = scan(record)?;
+    Ok(ids.into_iter().map(|(id, _)| id).collect())
+}
+
+/// A persistent id, with the module and the name of its class.
+pub type ClassedId<'a> = (PersistentId, Option<(&'a str, &'a str)>);
+
+/// Returns the persistent ids of a record as [`persistent_ids`] does, each
+/// with the module and the name of the class that it names. Only an
+/// `(oid, class)` whose class is a GLOBAL names one: each other persistent
+/// id gives `None`.
+pub fn classed_ids(record: &[u8]) -> Result<Vec<ClassedId<'_>>, Error> {
+    let class = |(start, end): (usize, usize)| {
+        let lines = std::str::from_utf8(&record[start..end]).ok()?;
+        lines.strip_suffix('\n')?.split_once('\n')
+    };
+    let ids = scan(record)?;
+    Ok(ids
+        .into_iter()
+        .map(|(id, global)| (id, global.and_then(class)))
+        .collect())
+}
+
+/// A persistent id, with the start and the end of the GLOBAL of its class.
+type ScannedId = (PersistentId, Option<(usize, usize)>);
+
+/// Returns the persistent ids of both pickles of `record`, in pickle
+/// order.
+fn scan(record: &[u8]) -> Result<Vec<ScannedId>, Error> {
     let limits = Limits {
         node_budget: record.len(),
     };
@@ -114,6 +145,8 @@ enum Value {
     Tuple(usize),
     /// A list: an index in the list arena.
     List(usize),
+    /// A GLOBAL: the start and the end of its two lines in the record.
+    Global(usize, usize),
     /// Any other value.
     Other,
 }
@@ -134,7 +167,7 @@ struct Scanner<'a> {
     tuples: Vec<Vec<Value>>,
     /// The items of each list. APPEND and APPENDS add to them.
     lists: Vec<Vec<Value>>,
-    ids: Vec<PersistentId>,
+    ids: Vec<ScannedId>,
 }
 
 impl Scanner<'_> {
@@ -176,6 +209,7 @@ impl Scanner<'_> {
                 BINUNICODE => Value::Text(arg.start + 4, arg.end, Form::Utf8),
                 STRING => Value::Text(arg.start, arg.end - 1, Form::Quoted),
                 UNICODE => Value::Text(arg.start, arg.end - 1, Form::Raw),
+                GLOBAL => Value::Global(arg.start, arg.end),
                 EMPTY_TUPLE => self.tuple(Vec::new()),
                 TUPLE1 | TUPLE2 | TUPLE3 => {
                     let n = usize::from(opcode - TUPLE1) + 1;
@@ -226,13 +260,13 @@ impl Scanner<'_> {
                     // reads it as it is, with no escapes.
                     let line = Value::Text(arg.start, arg.end - 1, Form::Binary);
                     let oid = self.oid(&line, at)?;
-                    self.ids.push(PersistentId::Oid(oid));
+                    self.ids.push((PersistentId::Oid(oid), None));
                     Value::Other
                 }
                 BINPERSID => {
                     let pid = pop_values(&mut stack, 1, at)?[0];
                     let id = self.persistent_id(&pid, at)?;
-                    self.ids.push(id);
+                    self.ids.push((id, self.class(&pid)));
                     Value::Other
                 }
                 BINPUT | LONG_BINPUT | PUT => {
@@ -284,10 +318,22 @@ impl Scanner<'_> {
                 _ => Err(error(at, "a persistent id is a tuple without an oid first")),
             },
             Value::List(list) => Ok(self.list_id(*list)),
-            Value::Other => Err(error(
+            Value::Global(..) | Value::Other => Err(error(
                 at,
                 "a persistent id is not a string, a tuple or a list",
             )),
+        }
+    }
+
+    /// Returns the place of the GLOBAL of the class of the persistent id
+    /// `pid`, `(oid, class)`.
+    fn class(&self, pid: &Value) -> Option<(usize, usize)> {
+        let Value::Tuple(tuple) = pid else {
+            return None;
+        };
+        match self.tuples[*tuple][..] {
+            [_, Value::Global(start, end)] => Some((start, end)),
+            _ => None,
         }
     }
 
@@ -465,6 +511,40 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 95);
+    }
+
+    #[test]
+    fn a_classed_id_names_the_class_of_its_reference() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        for (stem, module, name) in [
+            ("iitreeset-2", "BTrees.IIBTree", "IISet"),
+            ("iiset-2", "BTrees.IIBTree", "IISet"),
+            ("oobtree-2", "BTrees.OOBTree", "OOBucket"),
+            ("oobucket-3", "BTrees.OOBTree", "OOBucket"),
+        ] {
+            let record = std::fs::read(dir.join(format!("{stem}.record"))).unwrap();
+            let classed = classed_ids(&record).unwrap();
+            let ids: Vec<_> = classed.iter().map(|(id, _)| id.clone()).collect();
+            assert_eq!(ids, persistent_ids(&record).unwrap(), "{stem}");
+            assert!(!ids.is_empty(), "{stem}");
+            for (_, class) in classed {
+                assert_eq!(class, Some((module, name)), "{stem}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reference_without_a_class_names_none() {
+        // The oid alone, then a weak reference.
+        let record = b"\x80\x03cm\nC\nq\x00.\x80\x03}(X\x01\x00\x00\x00aC\x08\x00\x00\x00\x00\x00\x00\x00\x01QX\x01\x00\x00\x00w](X\x01\x00\x00\x00wC\x08\x00\x00\x00\x00\x00\x00\x00\x05\x85eQu.";
+        let oid = |n: u64| n.to_be_bytes().to_vec();
+        assert_eq!(
+            classed_ids(record).unwrap(),
+            [
+                (PersistentId::Oid(oid(1)), None),
+                (PersistentId::Weak(oid(5)), None),
+            ]
+        );
     }
 
     #[test]

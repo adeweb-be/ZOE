@@ -7,6 +7,7 @@
   whether the tree differs from it (ADR 0054).
 - `lock`: the bench lock, so that one benchmark runs at a time.
 - `files`: the atomic write of a JSON file.
+- `disk`: the reads that keep a disk out of its power saving states.
 - `pins`: the check that the harnesses pin the forks of python/.
 - `zoebench`: `zoe-bench` against `zoe serve` on a new store, for
   `just bench load` and `just bench saturate`.

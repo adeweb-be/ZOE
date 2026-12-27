@@ -103,6 +103,18 @@ _zoe profile:
     cargo build "${flags[@]}" --locked -p zoe-server --bin zoe >&2
     echo "$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/{{ profile }}/zoe"
 
+# Build the zoedb wheel and install it into target/plone/zoedb. The Zope
+# instances of every scenario import zoedb from there.
+_zoedb:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="{{ justfile_directory() }}/target/plone"
+    rm -rf "$target/wheels" "$target/zoedb"
+    uv build --directory python --package zoedb --wheel --python 3.13 \
+        --out-dir "$target/wheels" >&2
+    uv pip install --python 3.13 --no-deps --target "$target/zoedb" \
+        "$target"/wheels/zoedb-*.whl >&2
+
 # Run tests and the race canary under ThreadSanitizer. `just tsan` runs the
 # tests of zoe-core, and `just tsan zoe-core FILTER` only those whose name
 # holds FILTER. `just tsan zoe-server FILTER` runs the tests of the library
@@ -456,15 +468,10 @@ plone scenario="zoe" command="start" *args:
         uv venv --python 3.13 "$venv"
         uv pip install --python "$venv/bin/python" -r plone/requirements.txt
     fi
-    # Build the zoedb wheel and install it into target/plone/zoedb. A link in
-    # the develop eggs of the scenario points there. Buildout then takes this
-    # zoedb, with the files of this build, and does not look for it in the
-    # index. The version of zoedb does not change between builds.
-    rm -rf "$target/wheels" "$target/zoedb"
-    uv build --directory python --package zoedb --wheel --python 3.13 \
-        --out-dir "$target/wheels"
-    uv pip install --python 3.13 --no-deps --target "$target/zoedb" \
-        "$target"/wheels/zoedb-*.whl
+    just _zoedb
+    # A link in the develop eggs of the scenario points to the zoedb of the
+    # checkout. Buildout then takes this zoedb, and does not look for it in
+    # the index. The version of zoedb does not change between builds.
     mkdir -p "$target/{{ scenario }}/develop-eggs"
     printf '%s\n.' "$target/zoedb" >"$target/{{ scenario }}/develop-eggs/zoedb.egg-link"
     # The cache of the extended files lets a later build run without the
@@ -1065,6 +1072,13 @@ _bench-plone *args:
         shift
         exec "${plonebench[@]}" pytest -q "${@:-bench/plone/tests}"
     fi
+    # The commands that run the interpreter of an instance use the zoedb of
+    # the checkout.
+    case "${1:-} ${2:-}" in
+        "prepare "* | "run "* | "campaign "* | "serve "* | "catalog prepare" | "catalog replay" | "catalog plans")
+            just _zoedb
+            ;;
+    esac
     case "${1:-} ${2:-}" in
         "prepare "* | "run "* | "campaign "* | "serve "* | "catalog prepare" | "catalog replay")
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
@@ -1132,6 +1146,7 @@ _bench-replay *args:
     fi
     if [ "${1:-}" = conflicts ]; then
         shift
+        just _zoedb
         ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
         export ZOE_BINARY
         # B5 runs in the environment of bench/plone, which finds the
@@ -1151,9 +1166,10 @@ _bench-replay *args:
         ls "$run"/probe/instance*.jsonl >/dev/null 2>&1 || { echo "just bench replay: $run has no probe records in probe/" >&2; exit 1; }
         # The interpreter of the instance has the eggs of the site, so
         # the resolver of ZODB has the classes of Plone. It runs the
-        # package zoe of the last `just plone zoeclient build`.
+        # package zoe of the checkout.
         interpreter="target/plone/zoeclient/parts/instance/bin/interpreter"
         [ -x "$interpreter" ] || { echo "just bench replay: run just plone zoeclient build first" >&2; exit 1; }
+        just _zoedb
     fi
     ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
     export ZOE_BINARY

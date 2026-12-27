@@ -40,19 +40,18 @@ program count too.
 import contextlib
 import datetime
 import json
-import mmap
 import os
-import random
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TextIO
+
+from benchcommon import disk
 
 from shootout import KB, environment, gil, native, publish, versus
 from shootout.storages import STORAGES, reset_database, server_versions, zconfig
@@ -197,7 +196,7 @@ def _run(cell, name, settings: Settings, number, directory, records, dsn) -> dic
         "seed": number,
         "threads": cell.threads,
     }
-    awake = _awake(directory) if settings.keep_awake else contextlib.nullcontext()
+    awake = disk.awake(directory) if settings.keep_awake else contextlib.nullcontext()
     os.sync()
     before = environment.disk_writes(directory)
     with (
@@ -224,34 +223,6 @@ def _run(cell, name, settings: Settings, number, directory, records, dsn) -> dic
         "bytes": written,
         "flushes": flushes,
     }
-
-
-@contextlib.contextmanager
-def _awake(directory: Path):
-    """Read 4 KB from the disk of directory each millisecond, past the cache
-    of the system. Only Linux has such reads."""
-    path = directory / "awake"
-    if not path.exists():
-        with path.open("wb") as file:
-            file.write(os.urandom(16 * 1024 * KB))
-            os.fsync(file.fileno())
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECT)
-    stop = threading.Event()
-
-    def read():
-        # A direct read needs memory that starts at a page.
-        page = mmap.mmap(-1, 4 * KB)
-        while not stop.wait(0.001):
-            os.preadv(descriptor, [page], random.randrange(4096) * len(page))
-
-    thread = threading.Thread(target=read)
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join()
-        os.close(descriptor)
 
 
 def _worker(command: str, config: str, job: dict, records: Path) -> dict:

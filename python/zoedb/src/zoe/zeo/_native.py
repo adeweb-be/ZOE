@@ -455,7 +455,9 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
     objects that its record refers to, as `prefetch` does, after the
     record went to the caller: at most 256 of them, for a record of at
     most 16 KB, and only the objects of the same database, not the weak
-    references. A record that this prefetch brings prefetches nothing. So a
+    references. A node of BTrees prefetches no other node of BTrees but the
+    next bucket or set of its chain. A record that this prefetch brings
+    prefetches nothing. So a
     Connection that touches the children of an object after its load finds
     them in the cache. `_prefetch_references` false turns it off. None, the
     default, takes the value of `ZOE_PREFETCH_REFERENCES`, else true. The

@@ -48,6 +48,7 @@ RUN_SETTINGS = (
     "trim_seconds",
     "think",
     "client_retries",
+    "keep_awake",
 )
 
 
@@ -140,9 +141,11 @@ def _python_build(result: dict) -> str:
 
 def _settings(result: dict) -> dict:
     stack_settings = result["stack"]["settings"]
-    return {key: stack_settings.get(key) for key in STACK_SETTINGS} | {
-        key: result.get(key) for key in RUN_SETTINGS
-    }
+    return (
+        {key: stack_settings.get(key) for key in STACK_SETTINGS}
+        | {key: result.get(key) for key in RUN_SETTINGS}
+        | {"keep_awake": bool(result.get("keep_awake"))}
+    )
 
 
 def _machine(result: dict, name: str) -> dict:

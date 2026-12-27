@@ -126,7 +126,8 @@
         "warmup_users": { "type": "integer", "minimum": 0 },
         "trim_seconds": { "description": "The seconds left out at the start of each step.", "type": "number", "minimum": 0 },
         "think": { "description": "The min,max seconds between the operations of a user.", "type": "string" },
-        "client_retries": { "description": "The retries that Locust gives a failed write.", "type": "integer", "minimum": 0 }
+        "client_retries": { "description": "The retries that Locust gives a failed write.", "type": "integer", "minimum": 0 },
+        "keep_awake": { "description": "True when small reads kept the disk out of its power saving states. A summary without it did not do so.", "type": "boolean" }
       }
     },
     "stacks": {

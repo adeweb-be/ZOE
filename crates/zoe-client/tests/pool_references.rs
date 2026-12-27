@@ -7,7 +7,9 @@
 //! database that the cache does not hold for the tid of the load, as
 //! `Pool::prefetch` does. A record that a prefetch brings is not scanned.
 //! Weak references and references into another database are not
-//! prefetched. A record that does not decode prefetches nothing. One
+//! prefetched. A record that does not decode prefetches nothing. A node
+//! of BTrees prefetches no other node of BTrees but the next bucket or set
+//! of its chain, and it prefetches the other objects that it holds. One
 //! record prefetches at most `PREFETCH_REFERENCES` oids, and a record of
 //! more than `PREFETCH_SCAN_LIMIT` bytes is not scanned.
 //!
@@ -39,11 +41,17 @@ const SETTLE: Duration = Duration::from_millis(300);
 const MODULE: &str = "persistent.mapping";
 const CLASS: &str = "PersistentMapping";
 
+/// The module of the nodes of BTrees of the tests.
+const BTREES: &str = "BTrees.IIBTree";
+
 /// A persistent id of a test record.
 #[derive(Clone, Copy)]
 enum Ref {
     /// `(oid, class)`: an object of the same database.
     Oid(Oid),
+    /// `(oid, class)`: an object of the same database, of a class of the
+    /// module `BTrees.IIBTree`.
+    Node(Oid, &'static str),
     /// `['w', (oid,)]`: a weak reference.
     Weak(Oid),
     /// `['m', (database, oid, class)]`: an object of another database.
@@ -86,6 +94,11 @@ fn reference(heap: &mut Heap, reference: Ref) -> Value {
         Ref::Oid(oid) => {
             let oid = bytes(heap, oid);
             let class = heap.new_class(MODULE, CLASS);
+            heap.new_tuple(vec![oid, class])
+        }
+        Ref::Node(oid, name) => {
+            let oid = bytes(heap, oid);
+            let class = heap.new_class(BTREES, name);
             heap.new_tuple(vec![oid, class])
         }
         Ref::Weak(oid) => {
@@ -135,6 +148,33 @@ fn mapping(refs: &[Ref], padding: usize) -> Vec<u8> {
     pickler.dump(class).unwrap();
     pickler.dump(state).unwrap();
     pickler.into_bytes()
+}
+
+/// Return the record of an object of the class `name` of `module` whose
+/// state is what `state` builds.
+fn node(module: &str, name: &str, state: impl FnOnce(&mut Heap) -> Value) -> Vec<u8> {
+    let mut heap = Heap::new();
+    let class = heap.new_class(module, name);
+    let state = state(&mut heap);
+    let mut pickler = Pickler::new(&heap);
+    pickler.dump(class).unwrap();
+    pickler.dump(state).unwrap();
+    pickler.into_bytes()
+}
+
+/// Return the state of a BTree or a tree set with a separate record for
+/// each of its `children`: `((child, key, child, ...), firstbucket)`.
+fn split_tree(heap: &mut Heap, children: &[Ref]) -> Value {
+    let mut items = Vec::new();
+    for (n, &child) in children.iter().enumerate() {
+        if n > 0 {
+            items.push(Value::Int(n as i128 * 100));
+        }
+        items.push(reference(heap, child));
+    }
+    let children_and_keys = heap.new_tuple(items);
+    let first = reference(heap, children[0]);
+    heap.new_tuple(vec![children_and_keys, first])
 }
 
 /// Commit `stores` (oid and data) as new objects through a client of
@@ -257,6 +297,88 @@ async fn the_references_of_a_prefetched_record_are_not_followed() {
     );
     assert_eq!(cached(&pool), [a, b]);
     assert_eq!(loads(&server) - counted, 2);
+}
+
+#[tokio::test]
+async fn a_tree_of_an_index_prefetches_none_of_its_nodes() {
+    let server = start("index-tree");
+    let oids = new_oids(&server, 5).await;
+    let (tree, buckets, set) = (oids[0], &oids[1..4], oids[4]);
+    let refs: Vec<_> = buckets
+        .iter()
+        .map(|&oid| Ref::Node(oid, "IIBucket"))
+        .collect();
+    let data = node(BTREES, "IIBTree", |heap| split_tree(heap, &refs));
+    // A bucket of an index whose values are the sets of the index.
+    let values = node("BTrees.OOBTree", "OOBucket", |heap| {
+        let key = heap.new_str("value");
+        let value = reference(heap, Ref::Node(buckets[0], "IITreeSet"));
+        let items = heap.new_tuple(vec![key, value]);
+        heap.new_tuple(vec![items])
+    });
+    let mut stores = vec![(tree, data.clone()), (set, values.clone())];
+    stores.extend(buckets.iter().map(|&oid| (oid, record(b"bucket"))));
+    let before = commit_new(&server, &stores).await;
+
+    let pool = open(&server, true).await;
+    let counted = loads(&server);
+    load(&pool, tree, before, &data).await;
+    load(&pool, set, before, &values).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(cached(&pool), [tree, set]);
+    assert_eq!(loads(&server) - counted, 2);
+}
+
+#[tokio::test]
+async fn a_bucket_prefetches_the_next_of_its_chain() {
+    let server = start("chain");
+    let oids = new_oids(&server, 4).await;
+    let chain = |name, next| {
+        node(BTREES, name, move |heap| {
+            let items = heap.new_tuple(vec![Value::Int(1), Value::Int(2)]);
+            let next = reference(heap, Ref::Node(next, name));
+            heap.new_tuple(vec![items, next])
+        })
+    };
+    let (bucket, set) = (chain("IIBucket", oids[1]), chain("IISet", oids[3]));
+    let stores = [
+        (oids[0], bucket.clone()),
+        (oids[1], record(b"next bucket")),
+        (oids[2], set.clone()),
+        (oids[3], record(b"next set")),
+    ];
+    let before = commit_new(&server, &stores).await;
+
+    let pool = open(&server, true).await;
+    load(&pool, oids[0], before, &bucket).await;
+    load(&pool, oids[2], before, &set).await;
+    wait_until(|| cached(&pool) == oids, "prefetch of the chains").await;
+}
+
+#[tokio::test]
+async fn the_tree_of_a_container_prefetches_the_objects_in_it() {
+    let server = start("container");
+    let oids = new_oids(&server, 21).await;
+    let (tree, children) = (oids[0], &oids[1..]);
+    // The tree of a small container holds its only bucket inline.
+    let data = node("BTrees.OOBTree", "OOBTree", |heap| {
+        let mut items = Vec::new();
+        for (n, &oid) in children.iter().enumerate() {
+            items.push(heap.new_str(&format!("child-{n:02}")));
+            items.push(reference(heap, Ref::Oid(oid)));
+        }
+        let items = heap.new_tuple(items);
+        let bucket = heap.new_tuple(vec![items]);
+        let inline = heap.new_tuple(vec![bucket]);
+        heap.new_tuple(vec![inline])
+    });
+    let mut stores = vec![(tree, data.clone())];
+    stores.extend(children.iter().map(|&oid| (oid, record(b"child"))));
+    let before = commit_new(&server, &stores).await;
+
+    let pool = open(&server, true).await;
+    load(&pool, tree, before, &data).await;
+    wait_until(|| cached(&pool) == oids, "prefetch of the children").await;
 }
 
 #[tokio::test]

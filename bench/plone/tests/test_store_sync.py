@@ -8,6 +8,7 @@ the commits.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -104,5 +105,48 @@ def test_a_run_syncs_its_copy_before_the_server_starts(tmp_path, monkeypatch):
     assert events == ["copy filestorage", "copy blobstorage", "sync", "server"]
     result = json.loads((tmp_path / "run" / "result.json").read_text())
     assert sorted(result["restore"]) == ["bytes", "copy_seconds", "sync_seconds"]
+    # A failed run keeps its result, and not its copy of the store.
+    assert "no instances" in result["error"]
+    assert not (tmp_path / "run" / "store").exists()
     # The run wrote the targets file of the fixture before it started.
     assert (source / "targets.sqlite").exists()
+
+
+def test_a_copy_that_would_fill_the_disk_does_not_start(tmp_path, monkeypatch):
+    source = make_store(tmp_path / "fixture")
+    config = stack.STACKS["zoe-native"]
+    size = sum(BLOCK for f in FILES if f.startswith(parts("zoe-native")))
+    usage = shutil.disk_usage(tmp_path)
+    room = size + fixture.DISK_RESERVE
+    disk = usage._replace(free=room - 1)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: disk)
+    with pytest.raises(fixture.DiskFull, match="GB free"):
+        fixture.restore(source, config, tmp_path / "run")
+    assert not (tmp_path / "run" / "store").exists()
+    disk = usage._replace(free=room)
+    assert files(fixture.restore(source, config, tmp_path / "run"))
+
+
+def test_a_copy_that_fails_leaves_no_part_of_the_store(tmp_path, monkeypatch):
+    source = make_store(tmp_path / "fixture")
+    write_like_the_build(corpus.plan_site(corpus.PRESETS["small"]), source)
+    (source / "equivalence.json").write_text(json.dumps({"equivalent": True}))
+
+    def copy_store(origin, destination):
+        destination.mkdir(parents=True)
+        (destination / "part").write_bytes(b"part")
+        raise OSError("no space left")
+
+    monkeypatch.setattr(fixture, "fixture_dir", lambda name: source)
+    monkeypatch.setattr(stack, "missing_prerequisites", lambda config: [])
+    monkeypatch.setattr(stack, "copy_store", copy_store)
+    options = runner.RunOptions(
+        stack="zeo",
+        scenario="edit",
+        fixture="test",
+        steps=[(1, 1.0)],
+        out=tmp_path / "run",
+    )
+    with pytest.raises(OSError, match="no space left"):
+        runner.run(options)
+    assert not (tmp_path / "run" / "store").exists()

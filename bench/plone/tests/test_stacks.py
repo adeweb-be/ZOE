@@ -6,6 +6,7 @@ The tests run no Zope. One test starts a PostgreSQL, and is skipped in a
 shell without one."""
 
 import dataclasses
+import json
 import os
 import shutil
 import subprocess
@@ -13,13 +14,16 @@ import sys
 import time
 
 import pytest
+from manifests import write_like_the_build
 
-from plonebench import fixture, report, runner, sampler, stack
+from plonebench import corpus, fixture, report, runner, sampler, stack
+from plonebench.stack import processes
 
-IN_PROCESS = ("filestorage", "zoe")
+IN_PROCESS = ("filestorage", "zoe", "zoe-qi-kv")
 STORES = {
     "filestorage": {"filestorage", "blobstorage"},
     "zoe": {"zoe"},
+    "zoe-qi-kv": {"zoe"},
     "zeo": {"filestorage", "blobstorage"},
     "zoe-native": {"zoe"},
     "relstorage": {"postgresql"},
@@ -96,6 +100,65 @@ def test_a_stack_without_a_server_starts_none(tmp_path, name):
     assert st.processes == {}
     assert sample.pids == {}
     assert set(runner._counters(st.config, settings)) == {"t"}
+
+
+def test_the_instances_of_one_repetition_share_their_hash_seed(tmp_path, monkeypatch):
+    seeds = []
+
+    class Started:
+        def __init__(self, command, env, **options):
+            seeds.append(env.get("PYTHONHASHSEED"))
+
+    monkeypatch.setattr(processes.subprocess, "Popen", Started)
+    monkeypatch.setattr(processes, "wait_for", lambda *args: None)
+    monkeypatch.setattr(processes, "zope_serve_script", lambda: tmp_path / "serve")
+    for repetition in (0, 1):
+        for name in ("zeo", "zoe-native"):
+            options = runner.RunOptions(
+                name, "edit", "small", [], repetition=repetition
+            )
+            home = tmp_path / f"{name}{repetition}"
+            st = runner.stack_of(options, home, home / "store")
+            st.start_instances()
+            for log in st.logs:
+                log.close()
+    assert seeds == ["1"] * 4 + ["2"] * 4
+
+
+@pytest.mark.parametrize("name", ["filestorage", "zeo", "zoe-native"])
+@pytest.mark.parametrize(("preset", "depth"), [("xlarge-mini", 1), ("small", None)])
+def test_only_a_site_of_units_gets_a_flat_navigation(
+    built, tmp_path, monkeypatch, name, preset, depth
+):
+    write_like_the_build(corpus.plan_site(corpus.PRESETS[preset]), built)
+    (built / "equivalence.json").write_text(json.dumps({"equivalent": True}))
+    events = []
+
+    def start_server(self, timeout=120.0):
+        self.processes["server"] = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"]
+        )
+
+    def run_script(self, script, *args, name="script", timeout=None):
+        events.append((script, *args))
+        return f"a line of Zope\n{args[0]}\n"
+
+    def start_instances(self, timeout=300.0):
+        events.append("instances")
+        raise RuntimeError("no instances in this test")
+
+    monkeypatch.setattr(fixture, "fixture_dir", lambda name: built)
+    monkeypatch.setattr(stack, "missing_prerequisites", lambda config: [])
+    monkeypatch.setattr(stack.Stack, "start_server", start_server)
+    monkeypatch.setattr(stack.Stack, "run_script", run_script)
+    monkeypatch.setattr(stack.Stack, "start_instances", start_instances)
+    run = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="no instances"):
+        runner.run(runner.RunOptions(name, "edit", "test", [(1, 1.0)], out=run))
+    scripts = [("navigation.py", "1")] if depth else []
+    assert events == [*scripts, "instances"]
+    result = json.loads((run / "result.json").read_text())
+    assert result.get("navigation_depth") == depth
 
 
 def test_a_step_without_a_server_has_no_cpu_of_a_server():
