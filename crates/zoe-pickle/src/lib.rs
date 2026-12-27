@@ -51,7 +51,7 @@ pub use decode::{
 };
 pub use encode::{encode_record, encode_with_state};
 pub use error::Error;
-pub use references::{PersistentId, persistent_ids};
+pub use references::{ClassedId, PersistentId, classed_ids, persistent_ids};
 pub use rename::{Named, Renamed, Renames, Renaming, rename_record};
 pub use text::{raw_unicode, unquote};
 pub use tree::{

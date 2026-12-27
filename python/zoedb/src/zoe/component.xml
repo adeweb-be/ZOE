@@ -567,9 +567,11 @@
       <description>
         If true, a load that the server serves also prefetches the objects
         that its record refers to, at most 256, into the client cache of
-        the native client. The asyncio client of ZEO ignores it. Without
-        the key, the variable ZOE_PREFETCH_REFERENCES gives the value, and
-        without the variable it is true.
+        the native client. A node of BTrees prefetches no other node of
+        BTrees but the next bucket or set of its chain. The asyncio client
+        of ZEO ignores it. Without the key, the variable
+        ZOE_PREFETCH_REFERENCES gives the value, and without the variable it
+        is true.
       </description>
     </key>
     <key name="read-sets" datatype="float">

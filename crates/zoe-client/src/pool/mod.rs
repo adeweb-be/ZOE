@@ -713,9 +713,10 @@ impl Pool {
     /// record. The record returns without a wait for the task. A record of
     /// more than `PREFETCH_SCAN_LIMIT` bytes, or that does not decode,
     /// prefetches nothing, and neither do weak references and references
-    /// into another database. The loads of the prefetch do not prefetch
-    /// the references of their records. A prefetch that fails changes
-    /// nothing.
+    /// into another database. A node of BTrees prefetches no other node of
+    /// BTrees but the next bucket or set of its chain. The loads of the
+    /// prefetch do not prefetch the references of their records. A
+    /// prefetch that fails changes nothing.
     ///
     /// When a load of `oid` at `tid` is in flight, a load of the pool or of
     /// a prefetch, the call waits for its reply and sends nothing: it gets
