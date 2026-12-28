@@ -110,6 +110,10 @@ def summarize(results: list[dict]) -> dict:
         groups[(result["scenario"]["name"], stack)].append(result)
     summary = {}
     for (scenario, stack), group in sorted(groups.items()):
+        # RelStorage gives each connection a storage of its own, and the
+        # probe counts the calls of the shared one. Its count of 0 says
+        # nothing.
+        counted = group[0]["stack"]["stack"]["section"] != "relstorage"
         steps = []
         for index, (users, _seconds) in enumerate(group[0]["steps"]):
             per = [
@@ -221,10 +225,10 @@ def summarize(results: list[dict]) -> dict:
                     [sum(s.get("zope_busy", {}).values()) for s in per]
                 ),
                 "objects_loaded_per_second": _median(
-                    [_per_second(s, "loads") for s in per]
+                    [_per_second(s, "loads") for s in per if counted]
                 ),
                 "objects_stored_per_second": _median(
-                    [_per_second(s, "stores") for s in per]
+                    [_per_second(s, "stores") for s in per if counted]
                 ),
                 "conflict_classes": _merge(
                     [s["all"]["server"]["conflict_classes"] for s in per]

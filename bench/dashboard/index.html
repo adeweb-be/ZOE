@@ -203,7 +203,7 @@
 <main>
   <header>
     <h1>ZOE benchmarks</h1>
-    <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6, FileStorage and RelStorage. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
+    <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6, FileStorage and RelStorage. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo, or to filestorage in a document without zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
     <nav class="toc" aria-label="Sections">
       <a href="#plone">Plone end-to-end</a>
       <a href="#native">Native gate</a>
@@ -226,7 +226,7 @@
 
   <section class="family" id="plone" hidden>
     <h2>Plone end-to-end (B5)</h2>
-    <p class="note">Locust against a Plone site: each simulated user waits for its response before its next operation. Each stack runs the same Plone on the same machine. One result per fixture.</p>
+    <p class="note">Locust against a Plone site: each simulated user waits for its response before its next operation. Each stack runs the same Plone on the same machine. Each fixture has a result for the storages behind a server, and one for the storages in the process of Zope.</p>
     <div id="plone-body"></div>
   </section>
 
