@@ -11,11 +11,21 @@ from plonebench import corpus, fixture, stack
 
 ROOT = stack.REPO / "target" / "bench" / "showcase"
 
-# The stacks of B5, and the profile that each imports before its instances
-# start. A decision of the human: the ZOE stack runs with the merge policy
-# that the profile of zoe.plone gives a new site.
-STACKS = ("zeo", "zoe-native-qi-kv")
-PROFILES = {"zeo": None, "zoe-native-qi-kv": "zoe.plone:default"}
+# The stacks of the default set, a decision of the human: ZOE as a storage
+# alone and with the backends of zoe.plone, against each rival. The storages
+# in the process of Zope take other settings, and one summary holds one
+# group of settings, so each group gives a summary of its own.
+SERVER_STACKS = ("zeo", "relstorage", "zoe-native", "zoe-native-qi-kv-cat")
+PROCESS_STACKS = ("filestorage", "zoe", "zoe-qi-kv-cat")
+# The stacks of the capacity set.
+CAPACITY_STACKS = ("zeo", "zoe-native-qi-kv")
+# The profile that a stack imports before its instances start. A decision of
+# the human: a ZOE stack with backends runs with the merge policy that the
+# profile of zoe.plone gives a new site.
+PROFILES = {
+    "zoe-native-qi-kv": "zoe.plone:default",
+    "zoe-native-qi-kv-cat": "zoe.plone:default",
+}
 
 TWO = (4, 16)
 # The users of the curve of the dashboard.
@@ -55,7 +65,8 @@ CAPACITY = (
     ("catalog", CAPACITY_TWO),
     ("mixed", CAPACITY_TWO),
 )
-BUILDS = ("zoe", "plone-zeo", "plone-zoeclient")
+# The Plone scenarios, in the order of their builds.
+SCENARIOS = ("zeo", "zoeclient", "relstorage", "filestorage", "zoe")
 PYTHONS = ("3.13", "3.14t")
 KINDS = ("build", "prepare", "b5", "summary", "native", "client")
 
@@ -75,10 +86,12 @@ MAX_LOAD = 8.0
 
 @dataclasses.dataclass(frozen=True)
 class Set:
-    """One set of the showcase: the scenarios of each of its fixtures, and
-    the defaults of its options."""
+    """One set of the showcase: the scenarios of each of its fixtures, its
+    stacks, and the defaults of its options."""
 
     fixtures: dict[str, tuple]
+    # The stacks of each summary of a fixture, by the end of its name.
+    groups: dict[str, tuple[str, ...]]
     default_fixtures: tuple[str, ...]
     # True when the set runs the native gate and the client benchmark.
     shootout: bool
@@ -92,6 +105,7 @@ class Set:
 SETS = {
     "default": Set(
         fixtures=SET,
+        groups={"": SERVER_STACKS, "-process": PROCESS_STACKS},
         default_fixtures=tuple(SET),
         shootout=True,
         instances=2,
@@ -106,6 +120,7 @@ SETS = {
     # 11) free for the system. `xlarge-mini` is for the tests.
     "capacity": Set(
         fixtures={"xlarge": CAPACITY, "xlarge-mini": CAPACITY},
+        groups={"": CAPACITY_STACKS},
         default_fixtures=("xlarge",),
         shootout=False,
         instances=4,
@@ -117,20 +132,15 @@ SETS = {
 }
 
 # The estimates in seconds, from runs on the reference machine.
-BUILD_SECONDS = {"zoe": 60, "plone-zeo": 35, "plone-zoeclient": 35}
+ZOE_BUILD_SECONDS = 60
+PLONE_BUILD_SECONDS = 35
 PREPARE_SECONDS = {"small": 90, "medium": 343, "xlarge-mini": 240, "xlarge": 23_400}
 # A B5 run takes its warmup and its steps, a fixed time (the copy of the
 # store and its sync, the start and the stop), and a time for each second
 # of warmup and steps (the drain of the queue and the verification of the
-# operations). The fixed time depends on the server of the stack: the ZOE
-# store of a fixture is larger than its FileStorage.
-B5_SECONDS = {
-    "small": {"zeo": 15, "zoe": 15},
-    "medium": {"zeo": 45, "zoe": 45},
-    "xlarge-mini": {"zeo": 10, "zoe": 10},
-    "xlarge": {"zeo": 120, "zoe": 180},
-}
-B5_SECONDS_PER_SECOND = 1.25
+# operations).
+B5_SECONDS = {"small": 10, "medium": 15, "xlarge-mini": 10, "xlarge": 95}
+B5_SECONDS_PER_SECOND = 0.1
 SUMMARY_SECONDS = 5
 NATIVE_SECONDS = 300
 CLIENT_SECONDS = 180
@@ -157,14 +167,6 @@ class SetOptions:
     def to_json(self) -> dict:
         return json.loads(json.dumps(dataclasses.asdict(self)))
 
-    def pinning(self) -> dict:
-        """The pinning of a B5 run, as in the settings of the B5 summary."""
-        return {
-            "server_cpus": self.server_cpus,
-            "zope_cpus": list(self.zope_cpus),
-            "locust_cpus": self.locust_cpus,
-        }
-
     def settings(self, port_offset: int = 0) -> stack.Settings:
         defaults = stack.Settings()
         return dataclasses.replace(
@@ -184,11 +186,26 @@ def fixture_name(preset: str) -> str:
     return fixture.default_name(corpus.PRESETS[preset], preset)
 
 
+def settings_of(name: str, settings: stack.Settings) -> stack.Settings:
+    """Return the settings of a run of the stack `name`: `settings`, as the
+    stack can take them."""
+    config = stack.STACKS[name]
+    return stack.campaign_settings(config, stack.stack_settings(config, settings))
+
+
+def pinning(settings: stack.Settings) -> dict:
+    """The pinning of a B5 run, as in the settings of the B5 summary."""
+    return {
+        "server_cpus": settings.server_cpus,
+        "zope_cpus": list(settings.zope_cpus),
+        "locust_cpus": settings.locust_cpus,
+    }
+
+
 def switches(name: str, settings: stack.Settings) -> dict:
     """Return the switches of the stack `name`, in the shape of the B5
     summary (ADR 0054)."""
     config = stack.STACKS[name]
-    settings = stack.campaign_settings(config, settings)
     return {
         "backends": [backend for backend in config.backends.split(",") if backend],
         "member_properties": config.member_properties,
@@ -197,13 +214,34 @@ def switches(name: str, settings: stack.Settings) -> dict:
     }
 
 
+def stacks_of(definition: Set) -> list[stack.StackConfig]:
+    """Return each stack of the set."""
+    return [
+        stack.STACKS[name] for group in definition.groups.values() for name in group
+    ]
+
+
+def builds(definition: Set) -> list[str]:
+    """Return what the set builds: the binary, and the Plone scenario of
+    each of its stacks. The fixtures need `zeo` and `zoeclient`, which each
+    set has."""
+    needed = {config.scenario for config in stacks_of(definition)}
+    return ["zoe", *(f"plone-{name}" for name in SCENARIOS if name in needed)]
+
+
+def missing_tools(name: str) -> list[str]:
+    """Return what the stacks of the set `name` need and no build makes."""
+    servers = {config.server for config in stacks_of(SETS[name])}
+    return stack.missing_postgresql() if "postgresql" in servers else []
+
+
 def entries(options: SetOptions) -> list[dict]:
     """Return the entries of the set, in the order of their runs, without
     their state."""
     definition = SETS[options.set]
     runs = [
         {"id": f"build-{target}", "kind": "build", "target": target}
-        for target in BUILDS
+        for target in builds(definition)
     ]
     settings = options.settings()
     turn = 0
@@ -211,43 +249,46 @@ def entries(options: SetOptions) -> list[dict]:
         name = fixture_name(preset)
         prepare = {"id": f"prepare-{preset}", "kind": "prepare"}
         runs.append({**prepare, "fixture": name, "preset": preset})
-        measured = []
-        for scenario, users in definition.fixtures[preset]:
-            # With one repetition, the stack that goes first changes from
-            # one scenario to the next, so a drift of the machine does not
-            # favour one stack.
-            order = STACKS if turn % 2 == 0 else tuple(reversed(STACKS))
-            turn += 1
-            for name_of_stack in order:
-                measured.append(
-                    {
-                        "id": f"b5-{preset}-{scenario}-{name_of_stack}",
-                        "kind": "b5",
-                        "fixture": name,
-                        "preset": preset,
-                        "stack": name_of_stack,
-                        "scenario": scenario,
-                        "users": list(users),
-                        "step_seconds": options.step_seconds,
-                        "warmup_seconds": options.warmup,
-                        "trim_seconds": options.trim,
-                        "instances": options.instances,
-                        "threads": options.threads,
-                        "pinning": options.pinning(),
-                        "profile": PROFILES[name_of_stack],
-                        "switches": switches(name_of_stack, settings),
-                    }
-                )
-        runs += measured
-        runs.append(
-            {
-                "id": f"summary-{preset}",
-                "kind": "summary",
-                "fixture": name,
-                "preset": preset,
-                "runs": [run["id"] for run in measured],
-            }
-        )
+        for suffix, stacks in definition.groups.items():
+            measured = []
+            for scenario, users in definition.fixtures[preset]:
+                # With one repetition, the stack that goes first changes
+                # from one scenario to the next, so a drift of the machine
+                # does not favour one stack.
+                first = turn % len(stacks)
+                turn += 1
+                for name_of_stack in (*stacks[first:], *stacks[:first]):
+                    own = settings_of(name_of_stack, settings)
+                    measured.append(
+                        {
+                            "id": f"b5-{preset}-{scenario}-{name_of_stack}",
+                            "kind": "b5",
+                            "fixture": name,
+                            "preset": preset,
+                            "stack": name_of_stack,
+                            "scenario": scenario,
+                            "users": list(users),
+                            "step_seconds": options.step_seconds,
+                            "warmup_seconds": options.warmup,
+                            "trim_seconds": options.trim,
+                            "instances": own.instances,
+                            "threads": own.threads,
+                            "pinning": pinning(own),
+                            "profile": PROFILES.get(name_of_stack),
+                            "switches": switches(name_of_stack, own),
+                        }
+                    )
+            runs += measured
+            runs.append(
+                {
+                    "id": f"summary-{preset}{suffix}",
+                    "kind": "summary",
+                    "fixture": name,
+                    "preset": preset,
+                    "stacks": list(stacks),
+                    "runs": [run["id"] for run in measured],
+                }
+            )
     if not definition.shootout:
         return runs
     for kind in ("native", "client"):
@@ -263,15 +304,14 @@ def estimate(run: dict) -> int:
     """Return the estimate of the duration of a run, in seconds."""
     kind = run["kind"]
     if kind == "build":
-        return BUILD_SECONDS[run["target"]]
+        return ZOE_BUILD_SECONDS if run["target"] == "zoe" else PLONE_BUILD_SECONDS
     if kind == "prepare":
         if (fixture.fixture_dir(run["fixture"]) / "equivalence.json").exists():
             return 0
         return PREPARE_SECONDS[run["preset"]]
     if kind == "b5":
         load = run["warmup_seconds"] + run["step_seconds"] * len(run["users"])
-        fixed = B5_SECONDS[run["preset"]][stack.STACKS[run["stack"]].server]
-        return round(fixed + (1 + B5_SECONDS_PER_SECOND) * load)
+        return round(B5_SECONDS[run["preset"]] + (1 + B5_SECONDS_PER_SECOND) * load)
     if kind == "summary":
         return SUMMARY_SECONDS
     if kind == "native":
@@ -331,7 +371,7 @@ def describe(run: dict) -> str:
             text += f", profile {run['profile']}"
         return text
     if kind == "summary":
-        return f"the B5 summary of {run['fixture']}"
+        return f"the B5 summary of {run['fixture']}: {', '.join(run['stacks'])}"
     if kind == "native":
         return f"the native gate on CPython {run['python']}"
     return f"the client benchmark on CPython {run['python']}, {run['objects']} objects"

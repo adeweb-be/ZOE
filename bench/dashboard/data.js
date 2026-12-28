@@ -6,10 +6,17 @@
 // the parsed JSON of a file of the site, by a path relative to the page.
 //
 // The model holds only numbers of the documents, with one exception: the
-// ratio of each number of a B5 step to the number of zeo in the same step.
+// ratio of each number of a B5 step to the number of the baseline of the
+// document in the same step.
 
-// The stack that each ratio of a B5 table compares to.
-export const BASELINE = "zeo";
+// The stacks that the ratios of a B5 table compare to. A document takes the
+// first one that it holds: filestorage stands for zeo among the storages in
+// the process of Zope.
+export const BASELINES = ["zeo", "filestorage"];
+
+function baselineOf(stacks) {
+  return BASELINES.find((name) => stacks.includes(name)) ?? null;
+}
 
 // The numbers of a row of a B5 table, by their name in a step.
 export const COLUMNS = [
@@ -91,7 +98,8 @@ function describe(entry, source) {
     document.method[key] = source[key];
   }
   if (entry.family === "plone") {
-    document.tables = ploneTables(source);
+    document.baseline = baselineOf(source.stacks.map((stack) => stack.name));
+    document.tables = ploneTables(source, document.baseline);
     document.series = ploneSeries(source);
   } else if (entry.family === "native") {
     document.cells = pairCells(source.cells);
@@ -120,7 +128,7 @@ function ratio(number, base) {
 
 // One table per scenario and step, with one row per stack that ran the
 // step, in the order of the stacks of the document.
-function ploneTables(source) {
+function ploneTables(source, baseline) {
   const order = source.stacks.map((stack) => stack.name);
   const tables = [];
   for (const scenario of source.scenarios) {
@@ -131,7 +139,7 @@ function ploneTables(source) {
       for (const step of steps) {
         if (step.step === number && !ran.has(step.stack)) ran.set(step.stack, step);
       }
-      const base = ran.get(BASELINE);
+      const base = ran.get(baseline);
       const rows = order
         .filter((name) => ran.has(name))
         .map((name) => {
@@ -288,10 +296,10 @@ function shootoutCharts(entries, sources) {
 }
 
 // One group per family of SELECTED, machine, Python build and, for plone,
-// catalog and vectors, fixture, for vectors the scenarios, and for versus the
-// rival, the first of its stacks: the newest document and the others, newest
-// first. A catalog document and a vectors document have no Python build:
-// their python is null.
+// catalog and vectors, fixture, for plone the baseline, for vectors the
+// scenarios, and for versus the rival, the first of its stacks: the newest
+// document and the others, newest first. A catalog document and a vectors
+// document have no Python build: their python is null.
 function selection(entries) {
   const groups = new Map();
   for (const entry of entries) {
@@ -303,11 +311,14 @@ function selection(entries) {
     if (scenarios !== null) parts.push(scenarios);
     const rival = entry.family === "versus" ? entry.stacks[0] : null;
     if (rival !== null) parts.push(rival);
+    const baseline = entry.family === "plone" ? baselineOf(entry.stacks) : null;
+    if (baseline !== null) parts.push(baseline);
     const key = JSON.stringify(parts);
     if (!groups.has(key)) {
       const group = { family: entry.family, machine: entry.machine, python, fixture };
       if (scenarios !== null) group.scenario = scenarios;
       if (rival !== null) group.rival = rival;
+      if (baseline !== null) group.baseline = baseline;
       groups.set(key, { ...group, members: [] });
     }
     groups.get(key).members.push(entry);

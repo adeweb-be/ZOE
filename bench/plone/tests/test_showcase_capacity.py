@@ -296,7 +296,9 @@ def test_the_set_default_is_the_set_without_the_option(capsys):
     assert named["options"]["instances"] == 2
     assert named["options"]["threads"] == 2
     b5 = [run for run in named["runs"] if run["kind"] == "b5"]
-    assert {(run["instances"], run["threads"]) for run in b5} == {(2, 2)}
+    # A storage in the process of Zope has one instance with the threads of
+    # all.
+    assert {(run["instances"], run["threads"]) for run in b5} == {(2, 2), (1, 4)}
 
 
 def test_the_options_of_the_capacity_set_change_its_runs(capsys):
@@ -382,7 +384,8 @@ def test_a_zope_cpu_list_shorter_than_the_instances_is_refused(
     # One list for each instance is accepted.
     document = plan(capsys, *accepted)
     b5 = [run for run in document["runs"] if run["kind"] == "b5"]
-    assert {run["instances"] for run in b5} == {instances}
+    served = [run for run in b5 if stack.STACKS[run["stack"]].server != "none"]
+    assert {run["instances"] for run in served} == {instances}
 
 
 def test_a_run_refuses_a_zope_cpu_list_shorter_than_the_instances(capsys):

@@ -3,26 +3,31 @@ command.
 
 The set:
 
-- the builds: the release `zoe` binary and the Plone instances `zeo` and
-  `zoeclient`;
+- the builds: the release `zoe` binary and the Plone instance of each
+  stack;
 - the fixtures `small` and `medium`, prepared when they are missing;
-- B5 on `small`, on the stacks `zeo` and `zoe-native-qi-kv`: `browse`,
-  `catalog` and `mixed` at 4 and 16 users; `edit` and `create-spread` at
-  1, 4, 8, 16 and 32 users; `contention-folder`, `contention-fields` and
-  `contention-same` at 4 and 16 users;
-- B5 on `medium`, on the same stacks: `browse`, `catalog`, `edit`,
-  `create-spread` and `mixed` at 4 and 16 users;
-- one B5 summary for each fixture (`report --json`, ADR 0054);
+- B5 on `small`: `browse`, `catalog` and `mixed` at 4 and 16 users; `edit`
+  and `create-spread` at 1, 4, 8, 16 and 32 users; `contention-folder`,
+  `contention-fields` and `contention-same` at 4 and 16 users;
+- B5 on `medium`: `browse`, `catalog`, `edit`, `create-spread` and `mixed`
+  at 4 and 16 users;
+- each scenario on the stacks with a server, `zeo`, `relstorage`,
+  `zoe-native` and `zoe-native-qi-kv-cat`, and on the stacks in the process
+  of Zope, `filestorage`, `zoe` and `zoe-qi-kv-cat`;
+- two B5 summaries for each fixture (`report --json`, ADR 0054), one for
+  each group of stacks, because one summary holds one group of settings;
 - the native gate and the client benchmark, each on CPython 3.13 and on
   3.14t.
 
-Before the instances of a run of `zoe-native-qi-kv` start, a script in
+Before the instances of a run of `zoe-native-qi-kv-cat` start, a script in
 the interpreter of the zoeclient instance imports the profile
 `zoe.plone:default` into the copy of the store, as the owner of a site
-does. The result records the policy that the import gives. The stack
-`zeo` imports no profile and runs with no switch. Both stacks run on
-separate physical cores of the reference machine: the server on CPU 0,
-the instances on CPUs 1 and 3, Locust on CPU 6.
+does. The result records the policy that the import gives. The other
+stacks import no profile, and the stacks without backends run with no
+switch. The stacks run on separate physical cores of the reference
+machine: the server on CPU 0, the instances on CPUs 1 and 3, Locust on
+CPU 6. A storage in the process of Zope has one instance, with 4 threads
+on CPUs 0, 1 and 3.
 
 `python -m plonebench showcase [OPTIONS]` calls
 `plonebench.showcase.main(OPTIONS)`. `just bench showcase OPTIONS` runs it
@@ -101,7 +106,12 @@ from plonebench import corpus, fixture, stack
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 
-STACKS = ("zeo", "zoe-native-qi-kv")
+# The stacks of each summary of a fixture, by the end of its id.
+GROUPS = {
+    "": ["zeo", "relstorage", "zoe-native", "zoe-native-qi-kv-cat"],
+    "-process": ["filestorage", "zoe", "zoe-qi-kv-cat"],
+}
+STACKS = [name for group in GROUPS.values() for name in group]
 TWO = [4, 16]
 CURVE = [1, 4, 8, 16, 32]
 SET = {
@@ -123,19 +133,25 @@ SET = {
         "mixed": TWO,
     },
 }
-# The switches of `zeo`. The profile gives the policy of the ZOE stack, so
-# the test reads only its backends.
-ZEO_SWITCHES = {
+# The switches of a stack without backends. The profile gives the policy of
+# a ZOE stack with backends, so the test reads only its backends.
+NO_SWITCHES = {
     "backends": [],
     "member_properties": False,
     "split_merges": None,
     "folder_orders": None,
 }
-BACKENDS = {"zeo": [], "zoe-native-qi-kv": ["indexing", "locking"]}
-PROFILE = {"zeo": None, "zoe-native-qi-kv": "zoe.plone:default"}
+THREE = ["indexing", "locking", "catalog"]
+BACKENDS = {"zoe-native-qi-kv-cat": THREE, "zoe-qi-kv-cat": THREE}
+PROFILE = {"zoe-native-qi-kv-cat": "zoe.plone:default"}
 # A decision of the human: separate physical cores on the reference
-# machine, for both stacks.
-PINNING = {"server_cpus": "0", "zope_cpus": ["1", "3"], "locust_cpus": "6"}
+# machine. A storage in the process of Zope has one instance, with the
+# threads and the CPUs of the server and of the two instances of the others.
+PINNING = {
+    "": {"server_cpus": "0", "zope_cpus": ["1", "3"], "locust_cpus": "6"},
+    "-process": {"server_cpus": "0", "zope_cpus": ["0,1,3"], "locust_cpus": "6"},
+}
+LAYOUT = {"": (2, 2), "-process": (1, 4)}
 PYTHONS = {"3.13", "3.14t"}
 KINDS = {"build", "prepare", "b5", "summary", "native", "client"}
 
@@ -270,7 +286,10 @@ def check_set(document, presets, step_seconds=60, warmup=60, trim=5):
 
     builds = [run for run in runs if run["kind"] == "build"]
     assert sorted(run["target"] for run in builds) == [
+        "plone-filestorage",
+        "plone-relstorage",
         "plone-zeo",
+        "plone-zoe",
         "plone-zoeclient",
         "zoe",
     ]
@@ -292,11 +311,14 @@ def check_set(document, presets, step_seconds=60, warmup=60, trim=5):
     assert len(b5) == len(wanted)
     for run in b5:
         assert run["fixture"] == fixture_name(run["preset"])
-        assert run["switches"]["backends"] == BACKENDS[run["stack"]], run
-        if run["stack"] == "zeo":
-            assert run["switches"] == ZEO_SWITCHES, run
-        assert run["profile"] == PROFILE[run["stack"]], run
-        assert run["pinning"] == PINNING, run
+        backends = BACKENDS.get(run["stack"], [])
+        assert run["switches"]["backends"] == backends, run
+        if not backends:
+            assert run["switches"] == NO_SWITCHES, run
+        assert run["profile"] == PROFILE.get(run["stack"]), run
+        group = "" if run["stack"] in GROUPS[""] else "-process"
+        assert run["pinning"] == PINNING[group], run
+        assert (run["instances"], run["threads"]) == LAYOUT[group], run
         assert run["step_seconds"] == step_seconds
         assert run["warmup_seconds"] == warmup
         assert run["trim_seconds"] == trim
@@ -310,22 +332,31 @@ def check_set(document, presets, step_seconds=60, warmup=60, trim=5):
             for i, run in enumerate(runs)
             if run["kind"] == "prepare" and run["fixture"] == name
         ]
+        assert len(prepares) == 1, f"one prepare entry for {name}"
+        assert runs[prepares[0]]["preset"] == preset
         summaries = [
-            i
-            for i, run in enumerate(runs)
+            run["id"]
+            for run in runs
             if run["kind"] == "summary" and run["fixture"] == name
         ]
-        measured = [
-            i
-            for i, run in enumerate(runs)
-            if run["kind"] == "b5" and run["fixture"] == name
-        ]
-        assert len(prepares) == 1, f"one prepare entry for {name}"
-        assert len(summaries) == 1, f"one summary entry for {name}"
-        assert prepares[0] < min(measured)
-        assert max(measured) < summaries[0]
-        assert runs[prepares[0]]["preset"] == preset
-        assert runs[summaries[0]]["preset"] == preset
+        assert summaries == [f"summary-{preset}{group}" for group in GROUPS]
+        for group, stacks in GROUPS.items():
+            measured = [
+                i
+                for i, run in enumerate(runs)
+                if run["kind"] == "b5"
+                and run["fixture"] == name
+                and run["stack"] in stacks
+            ]
+            summary = ids.index(f"summary-{preset}{group}")
+            assert runs[summary]["preset"] == preset
+            # One summary holds the runs of its group, and only these.
+            assert runs[summary]["runs"] == [ids[i] for i in measured]
+            assert prepares[0] < min(measured)
+            assert max(measured) < summary
+            # Each stack goes first in some scenarios.
+            firsts = {runs[i]["stack"] for i in measured[:: len(stacks)]}
+            assert firsts == set(stacks), (preset, group)
     for kind in ("prepare", "summary"):
         presets_of_kind = {run["preset"] for run in runs if run["kind"] == kind}
         assert presets_of_kind == set(presets)

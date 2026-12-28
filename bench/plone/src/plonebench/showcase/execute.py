@@ -16,7 +16,7 @@ from benchcommon import lock
 from benchcommon import servers as common
 
 from plonebench import corpus, fixture, runner, stack
-from plonebench.showcase.plan import SetOptions
+from plonebench.showcase.plan import SetOptions, settings_of
 from plonebench.summary import ZOPE_CPUS_KEYS
 
 
@@ -158,7 +158,6 @@ class Execute:
             failed = directory / "failed" / f"{run['id']}-{stamp}"
             failed.parent.mkdir(parents=True, exist_ok=True)
             out.rename(failed)
-        config = stack.STACKS[run["stack"]]
         options = runner.RunOptions(
             stack=run["stack"],
             scenario=run["scenario"],
@@ -166,7 +165,11 @@ class Execute:
             steps=[(users, run["step_seconds"]) for users in run["users"]],
             warmup=run["warmup_seconds"],
             trim=run["trim_seconds"],
-            settings=stack.campaign_settings(config, self.settings),
+            settings=settings_of(run["stack"], self.settings),
+            # Without it, the disk of a laptop sleeps between the commits of
+            # some runs and not of others. It needs direct reads, which
+            # macOS does not have.
+            keep_awake=hasattr(os, "O_DIRECT"),
             out=out,
             profile=run["profile"],
         )

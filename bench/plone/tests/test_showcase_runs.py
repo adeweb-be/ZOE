@@ -18,6 +18,7 @@ from conftest import start
 
 from plonebench import __main__ as cli
 from plonebench import runner, showcase, stack
+from plonebench.showcase.plan import missing_tools
 
 OPTIONS = showcase.SetOptions(
     fixtures=("small",),
@@ -159,8 +160,20 @@ def test_a_truncated_result_is_a_failed_run(tmp_path, monkeypatch, kind):
     assert list(tmp_path.glob("*.json")) == []
 
 
+def test_a_start_without_postgresql_writes_nothing(tmp_path, monkeypatch, capsys):
+    """The default set runs RelStorage, so it needs the programs of
+    PostgreSQL. The capacity set does not."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    directory = tmp_path / "showcase"
+    assert showcase.main(["--dir", str(directory)]) == 2
+    error = capsys.readouterr().err
+    assert "initdb" in error and "--profile postgresql" in error
+    assert not directory.exists()
+    assert missing_tools("capacity") == []
+
+
 def test_a_b5_run_keeps_the_directory_of_an_earlier_attempt(tmp_path, monkeypatch):
-    run = entry("b5", stack="zoe-native-qi-kv", scenario="edit")
+    run = entry("b5", stack="zoe-native-qi-kv-cat", scenario="edit")
     earlier = tmp_path / "runs" / run["id"]
     (earlier / "store").mkdir(parents=True)
     (earlier / "result.json").write_text('{"error": "an earlier attempt"}')
@@ -184,11 +197,33 @@ def test_a_b5_run_keeps_the_directory_of_an_earlier_attempt(tmp_path, monkeypatc
     assert (options.warmup, options.trim) == (0.0, 1.0)
     assert options.settings.zope_cpus == ("1", "3")
     assert options.settings.server_port == stack.Settings().server_port + 460
+    assert options.keep_awake is sys.platform.startswith("linux")
     (failed,) = (tmp_path / "failed").iterdir()
     assert failed.name.startswith(run["id"] + "-")
     assert "an earlier attempt" in (failed / "result.json").read_text()
     # Only the last attempt keeps a copy of the store.
     assert not (failed / "store").exists()
+
+
+def test_a_storage_in_the_process_of_zope_gets_the_cpus_of_all(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run(options):
+        seen.append(options)
+        options.out.mkdir(parents=True)
+        (options.out / "result.json").write_text("{}")
+
+    monkeypatch.setattr(runner, "run", fake_run)
+    run = entry("b5", stack="filestorage", scenario="edit")
+    showcase.Execute(OPTIONS, 0, "c" * 40)(run, tmp_path)
+
+    (options,) = seen
+    assert options.profile is None
+    assert (options.settings.instances, options.settings.threads) == (1, 4)
+    assert options.settings.zope_cpus == ("0,1,3",)
+    # The plan tells what the run gets.
+    assert run["pinning"]["zope_cpus"] == ["0,1,3"]
+    assert (run["instances"], run["threads"]) == (1, 4)
 
 
 def test_a_directory_of_other_options_names_them(tmp_path):

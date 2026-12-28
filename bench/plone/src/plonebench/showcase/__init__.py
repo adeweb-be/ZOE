@@ -7,31 +7,36 @@
 `--set` chooses the set: `default` (also without the option) or
 `capacity`. The default set, in the order of its runs:
 
-1. the builds: the release `zoe` binary, and the Plone instances `zeo` and
-   `zoeclient`;
+1. the builds: the release `zoe` binary, and the Plone instances of its
+   stacks;
 2. for each fixture, `small` then `medium`: the fixture, when it is
-   missing; the B5 runs of the fixture on the stacks `zeo` and
-   `zoe-native-qi-kv`; the B5 summary of the fixture (`report --json`,
-   ADR 0054);
+   missing; the B5 runs of the fixture on the stacks `zeo`, `relstorage`,
+   `zoe-native` and `zoe-native-qi-kv-cat`, and their B5 summary (`report
+   --json`, ADR 0054); then the same on the stacks in the process of Zope:
+   `filestorage`, `zoe` and `zoe-qi-kv-cat`;
 3. the native gate and the client benchmark, each on CPython 3.13 and on
    3.14t.
 
-The capacity set has the builds, then the same three steps for the
-fixture `xlarge` (or `xlarge-mini`), with 4 instances of 2 threads, and
-no native gate and no client benchmark.
+The default set needs PostgreSQL: run it in `devenv --profile postgresql
+shell`.
 
-Before the instances of a run of `zoe-native-qi-kv` start, a client of
-the run imports the profile `zoe.plone:default` into the copy of the
-store, so the stack runs with the merge policy of a new site. The stack
-`zeo` imports nothing.
+The capacity set has the builds, then the fixture `xlarge` (or
+`xlarge-mini`), its B5 runs on `zeo` and `zoe-native-qi-kv` with 4
+instances of 2 threads, and their summary, and no native gate and no
+client benchmark.
+
+Before the instances of a run of a stack of `zoe serve` with backends
+start, a client of the run imports the profile `zoe.plone:default` into the
+copy of the store, so the stack runs with the merge policy of a new site.
+The other stacks import nothing.
 
 The directory of a showcase, DIR, holds:
 
     showcase.log            one line for each start and end of a run
     <id>.json               the documents that `just bench publish` takes:
-                            the B5 summary of each fixture, and the result
-                            of each native gate and client benchmark
-    <id>.md                 the report of the B5 summary of a fixture
+                            each B5 summary, and the result of each native
+                            gate and client benchmark
+    <id>.md                 the report of a B5 summary
     logs/<id>.log           the output of each run
     runs/<id>/              the directory of each B5 run
     failed/<id>-<started>/  the directory of a B5 run that failed
@@ -90,6 +95,7 @@ from plonebench.showcase.plan import (
     entries,
     estimate,
     fixtures_of,
+    missing_tools,
     plan,
     print_plan,
     refusal,
@@ -289,6 +295,11 @@ def main(
             print_plan(document)
         return 0
 
+    missing = missing_tools(args.set) if execute is None else []
+    if missing:
+        text = "\n  ".join(missing)
+        print(f"showcase: missing prerequisites:\n  {text}", file=sys.stderr)
+        return 2
     if directory is None:
         directory = ROOT / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     why = refusal(directory, commit, options)

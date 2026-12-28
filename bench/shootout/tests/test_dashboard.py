@@ -25,8 +25,10 @@ Pages serves the checkout. It has no build step:
     `ratios` and `verification`. `values` holds each name of `COLUMNS`
     with the number of the step (`ok_per_second` is the median).
     `ratios` holds each name of `COLUMNS` with the value divided by the
-    value of the row of `zeo` in the same step, or null when either value
-    is null or the value of `zeo` is 0. `verification` lists the verdict of
+    value of the row of the baseline in the same step, or null when either
+    value is null or the value of the baseline is 0. `baseline` of the
+    document names that stack: `zeo`, or `filestorage` in a document of the
+    storages in the process of Zope. `verification` lists the verdict of
     each run of the scenario and stack, in the order of `runs`.
   - `plone`: `series`, one per stack and scenario of `CURVES` that the
     document holds. A series holds `scenario`, `stack` and `points`: one
@@ -62,7 +64,8 @@ Pages serves the checkout. It has no build step:
 
   `selection`: the documents of the tables, for the selectors of the page.
   One group per family `native`, `client`, `plone` and `catalog`, machine,
-  Python build and, for `plone` and `catalog`, fixture. A group holds
+  Python build and, for `plone` and `catalog`, fixture, and for `plone` the
+  baseline of its documents. A group of `plone` holds `baseline`. A group holds
   `family`, `machine`, `python` (null for `catalog`, whose runs have no
   Python on their measured path), `fixture` (null except for `plone` and
   `catalog`), `latest` (the path of
@@ -93,7 +96,8 @@ under node, which devenv gives (`dashboard_model.mjs`). The documents of
 - a second run of the client benchmark, so a group has an earlier
   document;
 - B5 on `medium`, with the curves of `edit` and `create-spread` at 1, 4,
-  8, 16 and 32 users;
+  8, 16 and 32 users. The test makes a second document of it, with the
+  names of two storages in the process of Zope;
 - a second run of the catalog benchmark on the same machine and fixture,
   with `text-rebuild`, so the catalog group has an earlier document.
 
@@ -101,6 +105,7 @@ They hold numbers about a synthetic corpus, and the first commit of the
 repository. The test runs no benchmark.
 """
 
+import datetime
 import json
 import math
 import pathlib
@@ -123,7 +128,9 @@ CATALOG = TESTS / "data" / "catalog"
 EXTRA = TESTS / "data" / "dashboard"
 DRIVER = TESTS / "dashboard_model.mjs"
 FAMILIES = ("shootout", "native", "client", "plone", "catalog")
-BASELINE = "zeo"
+BASELINES = ("zeo", "filestorage")
+# The names of the stacks in the second document of `medium`.
+IN_PROCESS = {"zeo": "filestorage", "zoe-native-qi-kv": "zoe-qi-kv-cat"}
 CURVES = ("edit", "create-spread")
 # The families of the tables. The page shows the latest document of each
 # group, and a selector gives the earlier ones.
@@ -185,6 +192,20 @@ def output(done):
     return done.stdout + done.stderr
 
 
+def in_process(document):
+    """Return a B5 document with the names of storages in the process of
+    Zope, one minute before `document`."""
+    started = datetime.datetime.fromisoformat(document["run"]["started"])
+    started -= datetime.timedelta(minutes=1)
+    document["run"]["started"] = started.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for stack in document["stacks"]:
+        stack["name"] = IN_PROCESS[stack["name"]]
+        stack["server"] = "none"
+    for entry in (*document["steps"], *document["runs"]):
+        entry["stack"] = IN_PROCESS[entry["stack"]]
+    return document
+
+
 @pytest.fixture(scope="module")
 def site(tmp_path_factory):
     """A checkout of the results repository after a publish of every sample."""
@@ -193,7 +214,10 @@ def site(tmp_path_factory):
     (root / "index.json").write_text(
         json.dumps({"index_version": 1, "results": []}, indent=2) + "\n"
     )
-    publish = ("publish", "--main", "HEAD", SAMPLES, CATALOG, EXTRA, root)
+    process = tmp_path_factory.mktemp("process")
+    text = json.dumps(in_process(json.loads((EXTRA / "plone-medium.json").read_text())))
+    (process / "plone-medium-process.json").write_text(text)
+    publish = ("publish", "--main", "HEAD", SAMPLES, CATALOG, EXTRA, process, root)
     done = run(sys.executable, "-m", "shootout", *map(str, publish))
     assert done.returncode == 0, output(done)
     return root
@@ -350,15 +374,18 @@ def test_the_method_holds_the_run_of_each_document(page, docs):
             assert method[key] == source[key], (document["path"], key)
 
 
-def test_a_b5_table_per_step_holds_its_numbers_and_their_ratio_to_zeo(page, docs):
+def test_a_b5_table_per_step_holds_its_numbers_and_their_ratios(page, docs):
     campaigns = entries(page, "plone")
     assert {d["method"]["fixture"]["name"] for d in campaigns} == {
         "small-ba01ff255313",
         "medium-8ecaa36fc3c4",
     }
+    assert {d["baseline"] for d in campaigns} == set(BASELINES)
     for document in campaigns:
         source = docs[document["path"]]
         order = [stack["name"] for stack in source["stacks"]]
+        baseline = next(name for name in BASELINES if name in order)
+        assert document["baseline"] == baseline, document["path"]
         expected = []
         for scenario in source["scenarios"]:
             steps = [s for s in source["steps"] if s["scenario"] == scenario["name"]]
@@ -374,7 +401,7 @@ def test_a_b5_table_per_step_holds_its_numbers_and_their_ratio_to_zeo(page, docs
             assert table["users"] == next(iter(ran.values()))["users"], where
             stacks = [name for name in order if name in ran]
             assert [row["stack"] for row in table["rows"]] == stacks, where
-            base = ran.get(BASELINE)
+            base = ran.get(baseline)
             for row in table["rows"]:
                 step = ran[row["stack"]]
                 verdicts = [
@@ -386,8 +413,9 @@ def test_a_b5_table_per_step_holds_its_numbers_and_their_ratio_to_zeo(page, docs
                 for name in COLUMNS:
                     cell = (*where, row["stack"], name)
                     assert row["values"][name] == value(step, name), cell
-                    zeo = value(base, name) if base else None
-                    assert close(row["ratios"][name], ratio(value(step, name), zeo)), (
+                    of_base = value(base, name) if base else None
+                    wanted = ratio(value(step, name), of_base)
+                    assert close(row["ratios"][name], wanted), (
                         cell,
                         row["ratios"][name],
                     )
@@ -606,9 +634,12 @@ def test_the_selection_gives_the_latest_document_of_each_group(page, index):
     for entry in index["results"]:
         if entry["family"] in SELECTED:
             key = (entry["family"], entry["machine"], entry["python"], entry["fixture"])
+            # The storages in the process of Zope have a group of their own.
+            baselines = [name for name in BASELINES if name in entry["stacks"]]
+            key += (baselines[0] if entry["family"] == "plone" else None,)
             groups.setdefault(key, []).append(entry)
     selection = {
-        (g["family"], g["machine"], g["python"], g["fixture"]): g
+        (g["family"], g["machine"], g["python"], g["fixture"], g.get("baseline")): g
         for g in page["model"]["selection"]
     }
     assert set(selection) == set(groups)
@@ -617,6 +648,8 @@ def test_the_selection_gives_the_latest_document_of_each_group(page, index):
         newest = [e["path"] for e in reversed(members)]
         assert selection[key]["latest"] == newest[0], key
         assert selection[key]["earlier"] == newest[1:], key
+    medium = [g for g in selection.values() if g["fixture"] == "medium-8ecaa36fc3c4"]
+    assert {g["baseline"] for g in medium} == set(BASELINES)
     # Two runs of the client benchmark give a group with an earlier document.
     assert any(group["earlier"] for group in selection.values())
 
