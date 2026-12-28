@@ -36,9 +36,10 @@
 //! | the marks | nothing: a mark is a write of its commit, in the log |
 //! | the rows that a sweep removed | nothing: they were expired, or read by each consumer |
 //!
-//! The next oid and the object count come from the tables and the log, so
-//! they go back by themselves. A direct batch is in the tables, so a store
-//! with one after E is refused: it needs a new copy.
+//! The next oid, the object count and the count of the stored bytes come
+//! from the tables and the log, so they go back by themselves. A direct
+//! batch is in the tables, so a store with one after E is refused: it needs
+//! a new copy.
 
 use std::io;
 use std::path::{Path, PathBuf};

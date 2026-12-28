@@ -522,7 +522,8 @@ pub trait Backend: Send + Sync {
 
     /// Return the bytes that the store holds, as its quota counts them,
     /// and the state of the walk of the tables. Start the walk on a thread
-    /// of `clock` when it did not start. This default gives `None`. A
+    /// of `clock` when it did not start and the store keeps no count that is
+    /// right. This default gives `None`. A
     /// backend that keeps no such number uses this default.
     fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
         let _ = clock;

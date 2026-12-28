@@ -21,7 +21,7 @@ use common::pickles::{BLOB_PICKLE, content};
 use support::fresh_dir;
 use tracing::Level;
 use zoe_core::testing::TempDir;
-use zoe_core::testing::{Captured, capture_events, commit, events, open_with_clock};
+use zoe_core::testing::{Captured, capture_events, commit, events, open_with_clock, remove_meta};
 use zoe_core::{Oid, Options, SizeLimit, Store, Tid, ZoeError};
 
 /// A text in every pickle of this test. No log line and no error may hold
@@ -552,6 +552,11 @@ fn the_number_after_a_reopen_equals_the_number_before_the_close() {
         store.count_stored_bytes().unwrap()
     };
     assert!(before > empty + 100_000, "{before}, empty {empty}");
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.count_stored_bytes().unwrap(), before);
+    // Without the count that the store keeps, a walk gives the number.
+    remove_meta(&store, "stored_bytes").unwrap();
+    drop(store);
     let store = Store::open(&dir).unwrap();
     assert_eq!(store.count_stored_bytes().unwrap(), before);
 }

@@ -2,8 +2,8 @@
 //! (`Store::stored_bytes`).
 //!
 //! In each case, the number before a close equals the number after the
-//! reopen, which a walk of the tables gives, and it returns to its first
-//! value when the content goes:
+//! reopen, which the store keeps, and the number of a new walk of the
+//! tables. It returns to its first value when the content goes:
 //!
 //! - a blob of an encrypted store counts the plain size of its file, on the
 //!   path of the write-ahead log and on the direct path;
@@ -14,10 +14,12 @@
 //! A blob takes an encrypted store to its quota.
 
 mod common;
+mod support;
 
 use common::blobs::commit_blob_as;
 use common::pickles::BLOB_PICKLE as PICKLE;
 use common::stores::DAY;
+use support::{WalkCounter, recounted};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{self, ManualClock};
 use zoe_core::vfs::MemVfs;
@@ -33,7 +35,7 @@ const SIZE: u64 = 100_000;
 /// A store in memory that a test closes and opens again.
 struct Files {
     vfs: MemVfs,
-    clock: ManualClock,
+    clock: WalkCounter<ManualClock>,
     options: Options,
 }
 
@@ -41,13 +43,26 @@ impl Files {
     fn new(options: Options) -> Self {
         Self {
             vfs: MemVfs::new(),
-            clock: ManualClock::new(),
+            clock: WalkCounter::new(ManualClock::new()),
             options,
         }
     }
 
     fn open(&self) -> Store {
         Store::open_full(self.vfs.clone(), self.clock.clone(), self.options.clone()).unwrap()
+    }
+
+    /// Close `store`, whose number is `bytes`, and open it again. Check that
+    /// the open knows the number without a walk, and that a walk gives the
+    /// same.
+    fn reopen(&self, store: Store, bytes: u64) -> Store {
+        drop(store);
+        assert_eq!(recounted(&self.vfs.durable_copy(), &self.options), bytes);
+        let walks = self.clock.walks();
+        let store = self.open();
+        assert_eq!(store.stored_bytes(), bytes);
+        assert_eq!(self.clock.walks(), walks, "the open walked");
+        store
     }
 
     /// Tell if the store has a blob file.
@@ -108,14 +123,13 @@ fn the_number_counts_the_blob_files_of_an_encrypted_store() {
         let serial = put_blob(&store);
         let full = number(&store);
         assert!(full >= first + SIZE, "log {enabled}: {full}, first {first}");
-        drop(store);
-        let store = files.open();
+        let store = files.reopen(store, full);
         assert_eq!(number(&store), full, "log {enabled}");
 
         delete_and_pack(&store, serial);
         assert_eq!(number(&store), first, "log {enabled}");
-        drop(store);
-        assert_eq!(number(&files.open()), first, "log {enabled}");
+        let store = files.reopen(store, first);
+        assert_eq!(number(&store), first, "log {enabled}");
     }
 }
 
@@ -129,7 +143,7 @@ fn the_number_counts_the_rows_of_a_retention_window_and_not_its_blob_files() {
         let store = files.open();
         let serial = put_blob(&store);
         delete_and_pack(&store, serial);
-        files.clock.advance(DAY);
+        files.clock.clock.advance(DAY);
         assert_eq!(store.close_windows().unwrap().windows.len(), 1);
         assert!(!files.has_blob_file());
         let first = number(&store);
@@ -145,8 +159,7 @@ fn the_number_counts_the_rows_of_a_retention_window_and_not_its_blob_files() {
             windowed >= first + windows[0].bytes && windowed < first + SIZE,
             "encrypted {encrypted}: {windowed}, first {first}, {windows:?}"
         );
-        drop(store);
-        let store = files.open();
+        let store = files.reopen(store, windowed);
         assert_eq!(number(&store), windowed, "encrypted {encrypted}");
 
         // The revert gives back the blob record, which counts its file.
@@ -156,22 +169,20 @@ fn the_number_counts_the_rows_of_a_retention_window_and_not_its_blob_files() {
             reverted >= first + SIZE,
             "encrypted {encrypted}: {reverted}, first {first}"
         );
-        drop(store);
-        let store = files.open();
+        let store = files.reopen(store, reverted);
         assert_eq!(number(&store), reverted, "encrypted {encrypted}");
         store.pack(store.last_transaction()).unwrap();
         assert_eq!(number(&store), windowed, "encrypted {encrypted}");
 
         // The close removes the rows and the blob file.
-        drop(store);
-        let store = files.open();
-        files.clock.advance(DAY);
+        let store = files.reopen(store, windowed);
+        files.clock.clock.advance(DAY);
         assert_eq!(store.close_windows().unwrap().windows.len(), 1);
         assert!(testing::window_keys(&store).unwrap().is_empty());
         assert!(!files.has_blob_file());
         assert_eq!(number(&store), first, "encrypted {encrypted}");
-        drop(store);
-        assert_eq!(number(&files.open()), first, "encrypted {encrypted}");
+        let store = files.reopen(store, first);
+        assert_eq!(number(&store), first, "encrypted {encrypted}");
     }
 }
 
@@ -204,15 +215,14 @@ fn the_number_counts_the_vectors() {
     put(&store, &[passage]);
     let full = number(&store);
     assert!(full >= first + 4 * 256, "{full}, first {first}");
-    drop(store);
-    let store = files.open();
+    let store = files.reopen(store, full);
     assert_eq!(number(&store), full);
 
     // A put with no passage removes the vectors of the delta.
     put(&store, &[]);
     assert_eq!(number(&store), first);
-    drop(store);
-    assert_eq!(number(&files.open()), first);
+    let store = files.reopen(store, first);
+    assert_eq!(number(&store), first);
 }
 
 #[test]

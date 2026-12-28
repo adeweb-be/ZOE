@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use zoe_core::testing::{HeldClock, TempDir};
-use zoe_core::{Clock, Observer, SystemClock, Waiter};
+use zoe_core::testing::{HeldClock, TempDir, remove_meta};
+use zoe_core::vfs::MemVfs;
+use zoe_core::{Clock, Observer, Options, Store, SystemClock, Waiter};
 
 /// Return a new empty directory for the test `name` of this test binary.
 /// The drop of the directory removes it.
@@ -78,6 +79,64 @@ impl Waiter for Counted {
     fn wake(&self) {
         self.inner.wake();
     }
+}
+
+/// A clock that counts the walks of the tables that a store starts to count
+/// its bytes. The rest is the clock `clock`.
+#[derive(Clone, Default)]
+pub struct WalkCounter<C> {
+    pub clock: C,
+    walks: Arc<AtomicUsize>,
+}
+
+impl<C> WalkCounter<C> {
+    /// Return a counter over `clock`.
+    pub fn new(clock: C) -> Self {
+        Self {
+            clock,
+            walks: Arc::default(),
+        }
+    }
+
+    /// Return the number of walks so far.
+    pub fn walks(&self) -> usize {
+        self.walks.load(Ordering::SeqCst)
+    }
+}
+
+impl<C: Clock> Clock for WalkCounter<C> {
+    fn now(&self) -> SystemTime {
+        self.clock.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.clock.monotonic()
+    }
+
+    fn waiter(&self) -> Arc<dyn Waiter> {
+        self.clock.waiter()
+    }
+
+    fn spawn(&self, name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        if name == "zoe-count" {
+            self.walks.fetch_add(1, Ordering::SeqCst);
+        }
+        self.clock.spawn(name, work)
+    }
+}
+
+/// Return the bytes that the closed store in `vfs` holds, from a new walk of
+/// its tables: the call removes the count that the store keeps. `vfs` is a
+/// copy that nothing else uses.
+pub fn recounted(vfs: &MemVfs, options: &Options) -> u64 {
+    let store = Store::open_full(vfs.clone(), SystemClock, options.clone()).unwrap();
+    remove_meta(&store, "stored_bytes").unwrap();
+    drop(store);
+    let clock = WalkCounter::new(SystemClock);
+    let store = Store::open_full(vfs.clone(), clock.clone(), options.clone()).unwrap();
+    let bytes = store.count_stored_bytes().unwrap();
+    assert_eq!(clock.walks(), 1, "the store kept its count");
+    bytes
 }
 
 /// An observer that moves the clock of the store at the end of each slice

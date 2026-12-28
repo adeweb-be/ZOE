@@ -54,10 +54,10 @@ pub(super) struct RedbWrite<'a> {
     compression: Compression,
     /// The bytes of the rows of the store.
     rows: &'a Rows,
-    /// The change of the bytes of the rows of the tables that the write
+    /// The change of the rows of the tables and of their bytes that the write
     /// makes, from the lengths of the rows that it puts and removes, and
     /// of the old rows that redb gives back.
-    change: i64,
+    change: rows::Change,
     /// The bytes of the rows that the write-ahead log counted already for
     /// the frames of a slice of the fold.
     logged: u64,
@@ -105,7 +105,7 @@ impl<'a> RedbWrite<'a> {
             before_sync: &backend.before_sync,
             compression: backend.compression,
             rows: &backend.rows,
-            change: 0,
+            change: rows::Change::default(),
             logged: 0,
             counted: 0,
             written_tid: None,
@@ -193,7 +193,8 @@ impl<'a> RedbWrite<'a> {
             .map_err(backend)?
             .map(|old| (old.value().len(), blob_size(key, old.value(), self.frames)));
         let file = size as i64 - old.map_or(0, |(_, size)| size) as i64;
-        self.change += rows::put(key.len(), frame.len(), old.map(|(len, _)| len)) + file;
+        self.change += rows::put(key.len(), frame.len(), old.map(|(len, _)| len));
+        self.change.bytes += file;
         Ok(())
     }
 
@@ -334,6 +335,12 @@ impl<'a> RedbWrite<'a> {
                     .map(|old| old.value().len());
                 self.change += rows::removed(META_PACK_WATERMARK.len(), old);
             }
+            // A write that changes no row and no last tid leaves the count
+            // as it is, and writes nothing here.
+            if self.change != rows::Change::default() || self.written_tid.is_some() {
+                let tables = self.rows.tables().map(|tables| tables + self.change);
+                self.change += rows::put_count(&mut meta, tables)?;
+            }
         }
         match mode {
             // Set before the commit: a durable commit that takes the writer
@@ -346,15 +353,8 @@ impl<'a> RedbWrite<'a> {
         }
         // The change counts from here on, also when the commit fails: the
         // outcome of a failed commit is unknown.
-        let counts_rows = self.change != 0 || self.logged != 0;
-        if counts_rows {
-            self.rows.writes(self.change, self.logged);
-        }
-        let committed = self.txn.commit();
-        if counts_rows {
-            self.rows.wrote();
-        }
-        committed.map_err(backend)?;
+        self.rows.writes(self.change, self.logged);
+        self.txn.commit().map_err(backend)?;
         if mode == Mode::Durable {
             self.unsynced.store(false, Ordering::Release);
         }
@@ -539,7 +539,8 @@ impl WriteTxn for RedbWrite<'_> {
             .map_err(backend)?
             .map(|old| (old.value().len(), blob_size(&key, old.value(), self.frames)));
         let file = old.map_or(0, |(_, size)| size) as i64;
-        self.change += rows::removed(key.len(), old.map(|(len, _)| len)) - file;
+        self.change += rows::removed(key.len(), old.map(|(len, _)| len));
+        self.change.bytes -= file;
         Ok(())
     }
 

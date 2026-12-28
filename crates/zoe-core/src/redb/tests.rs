@@ -1475,13 +1475,21 @@ fn a_sequence_row_of_a_newer_format_is_a_format_error() {
 }
 
 /// Open the store in `vfs` with the clock `clock`, and return it with its
-/// number after the walk of its tables.
+/// number after a walk of its tables: the call removes the count that the
+/// store keeps.
 fn counted(vfs: &MemVfs, clock: &crate::testing::ManualClock) -> (Store, u64) {
     let options = crate::store::Options {
         pack_gc: false,
         ..crate::store::Options::default()
     };
+    let store = Store::open_full(vfs.clone(), clock.clone(), options.clone()).unwrap();
+    crate::testing::remove_meta(&store, "stored_bytes").unwrap();
+    drop(store);
     let store = Store::open_full(vfs.clone(), clock.clone(), options).unwrap();
+    assert_ne!(
+        store.backend.stored_bytes(&store.clock).unwrap().1,
+        Walk::Idle
+    );
     let bytes = store.count_stored_bytes().unwrap();
     (store, bytes)
 }
@@ -1568,4 +1576,35 @@ fn the_number_follows_each_kind_of_write_and_equals_a_new_walk() {
     drop(store);
     let (_, walked) = counted(&vfs, &clock);
     assert_eq!(walked, bytes);
+}
+
+#[test]
+fn a_walk_waits_for_a_write_between_its_change_and_its_commit() {
+    let backend = empty();
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
+    let counted = |rows: &Arc<rows::Rows>| {
+        crate::testing::wait_until(|| rows.walk() == Walk::Counted);
+        rows.tables().unwrap()
+    };
+    // The write added its change and did not commit yet.
+    let number = rows::Number::new(1);
+    let txn = backend.database().begin_write().unwrap();
+    txn.open_table(SEQUENCES)
+        .unwrap()
+        .insert("intids", &[1; 40][..])
+        .unwrap();
+    number.writes(rows::put(6, 40, None), 0);
+    number.start(&backend.db, &backend.frames, &clock);
+    // A walk that does not wait takes its snapshot in this time, and counts
+    // the change without the row.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(number.walk(), Walk::Walking);
+    txn.commit().unwrap();
+
+    let other = rows::Number::new(1);
+    let expected = {
+        other.start(&backend.db, &backend.frames, &clock);
+        counted(&other)
+    };
+    assert_eq!(counted(&number), expected);
 }

@@ -224,13 +224,13 @@ Each table of a store is a *key space*, with its own keys and one kind of value.
 - **Texts.** `text_deltas` holds each change of an indexed text (F18, ADR 0060), and `text_txn` the changes of each transaction. `vectors` holds the embeddings (ADR 0071).
 - **Work after the commit** (F34, ADR 0064). `outbox` holds the messages, `outbox_consumers` the position of each consumer, and `derivations` the values computed from records.
 - **Pack** (ADR 0066). `pack_window` holds the retention window, `pack_marks` the marks, and `pack_kept` the marked revisions that a pack moved.
-- **The store itself.** `meta` holds the format name, the last tid and the next oid of the tables, the pack watermark, the object count (ADR 0033), the wrapped data key (ADR 0065), the base of a fork (ADR 0063), the identity of the store and the rows of a pair of servers (ADR 0075).
+- **The store itself.** `meta` holds the format name, the last tid and the next oid of the tables, the pack watermark, the object count (ADR 0033), the wrapped data key (ADR 0065), the base of a fork (ADR 0063), the identity of the store, the rows of a pair of servers and the count of the stored bytes (ADR 0075).
 
 **Why this layout.** The versions of one object are neighbours, in tid order. So `loadBefore` is one scan back from a tid, `loadSerial` is one lookup, and MVCC and `history()` need no structure of their own.
 
 **The log.** The directory `wal/` holds the commits that the tables do not hold yet (see "The write-ahead log").
 
-**The format name.** A change of these tables or of their bytes takes a new format name. An open takes `ZOE format 7` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 6, 5, 4 or 3. ADR 0067, ADR 0071 and ADR 0075 declare the formats 5, 6 and 7, and the module docs of `crates/zoe-core/src/format/` give the bytes.
+**The format name.** A change of these tables or of their bytes takes a new format name. The row of the count of the stored bytes has none: a build that does not know it reads and writes the store as before, and the next build sees that the count is old. An open takes `ZOE format 7` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 6, 5, 4 or 3. ADR 0067, ADR 0071 and ADR 0075 declare the formats 5, 6 and 7, and the module docs of `crates/zoe-core/src/format/` give the bytes.
 
 **The identity** (ADR 0075). Each store has an identity, 16 random bytes, and its blob directory holds the same one. The creation of a store makes it, and so does `zoe migrate` for a store of an older format. A fork, a restore, a conversion and the revert of a pack make a new one, because the store no longer has the history of the other. A copy of the files keeps it: [`zoe new-identity`](../reference/cli.md#zoe-new-identity) gives the copy its own.
 
@@ -484,7 +484,7 @@ N16 asks for limits that keep one site from filling a server. None is set by def
 - **What never checks it:** a read, a pack, an undo, a deletion, a sweep, a put of a derivation, such as a scale, and a transaction that writes only namespace rows, text deltas or outbox messages. The rows that they write count, so they can take the store past its quota.
 - **What gives room:** a pack, by the rows and the blob files that it removes. With `pack-retention`, the rows count until their window closes.
 
-A thread counts the tables once after the open (N7). Until it ends, the length of the database file stands in, so a store near its quota can refuse votes. See the [guide](../guide/server.md#quotas).
+The store keeps the count of its tables in `meta`, and each write of the tables updates it in the same transaction. So an open knows the number at once, also after a crash. A store without a right count gets one from a thread that reads every row, once in its life: a store of a build that kept no count, or one that such a build wrote to. Until the thread ends, the length of the database file stands in, so a store near its quota can refuse votes. See the [guide](../guide/server.md#quotas).
 
 ### The storage trait
 

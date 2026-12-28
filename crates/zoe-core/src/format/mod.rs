@@ -52,6 +52,7 @@
 //! | `fork_base`, `fork_tid`, `fork_base_txn`, `fork_branch`, `fork_base_blob_dir` | in a fork only (`fork`) |
 //! | `identity` | the identity of the store, 16 random bytes (`pair`) |
 //! | `terms`, `standby`, `solo` | in a store of a pair of servers only (`pair`) |
+//! | `stored_bytes` | the count of the bytes of the rows, when the store counted them (`count`) |
 //!
 //! A frame is a 32-byte header, the typed-field slots, then the payload.
 //! The header fields are little-endian:
@@ -144,6 +145,7 @@
 //! space.
 
 pub mod blob;
+pub(crate) mod count;
 pub mod declared;
 pub mod fork;
 pub mod outbox;

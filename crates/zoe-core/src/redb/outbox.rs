@@ -41,14 +41,14 @@ pub(super) fn put(
     payload: &[u8],
     frames: &Frames,
     compression: Compression,
-) -> Result<i64> {
+) -> Result<rows::Change> {
     let frame = frames.encode(KeySpace::Outbox, key, Tid::ZERO, payload, compression);
     put_frame(txn, key, &frame)
 }
 
 /// Stage the message `key` with its stored frame `frame` in `txn`. Return
 /// the change of the bytes of the rows.
-pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<i64> {
+pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<rows::Change> {
     let mut table = txn.open_table(OUTBOX).map_err(backend)?;
     let old = table
         .insert(key, frame)
@@ -82,7 +82,7 @@ pub(super) fn keys(
 
 /// Stage the removal of the message `key` in `txn`. Return the change of
 /// the bytes of the rows.
-pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
+pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<rows::Change> {
     remove_row(txn, OUTBOX, outbox::MESSAGES, key).map(|(_, change)| change)
 }
 
@@ -117,7 +117,7 @@ pub(super) fn put_consumer(
     key: &[u8],
     payload: &[u8],
     frames: &Frames,
-) -> Result<i64> {
+) -> Result<rows::Change> {
     let frame = new_frame(KeySpace::OutboxConsumers, key, frames, payload);
     let mut table = txn.open_table(OUTBOX_CONSUMERS).map_err(backend)?;
     let old = table
@@ -129,7 +129,7 @@ pub(super) fn put_consumer(
 
 /// Stage the removal of the consumer `key` in `txn`. Return true when the
 /// row existed, and the change of the bytes of the rows.
-pub(super) fn remove_consumer(txn: &WriteTransaction, key: &[u8]) -> Result<(bool, i64)> {
+pub(super) fn remove_consumer(txn: &WriteTransaction, key: &[u8]) -> Result<(bool, rows::Change)> {
     remove_row(txn, OUTBOX_CONSUMERS, outbox::CONSUMERS, key)
 }
 
@@ -140,9 +140,9 @@ fn remove_row(
     definition: Table,
     name: &str,
     key: &[u8],
-) -> Result<(bool, i64)> {
+) -> Result<(bool, rows::Change)> {
     if !has_table(txn, name)? {
-        return Ok((false, 0));
+        return Ok((false, rows::Change::default()));
     }
     let mut table = txn.open_table(definition).map_err(backend)?;
     let old = table
