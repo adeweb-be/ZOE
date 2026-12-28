@@ -509,6 +509,17 @@ def zoe_binary() -> Path:
     return servers.zoe_path()
 
 
+def missing_postgresql() -> list[str]:
+    """Return the programs of PostgreSQL that are not on PATH, each with the
+    way to get it."""
+    return [
+        f"{name}: run in the profile of the shell that has it, "
+        "`devenv --profile postgresql shell`"
+        for name in ("initdb", "postgres", "createdb")
+        if shutil.which(name) is None
+    ]
+
+
 def missing_prerequisites(config: StackConfig) -> list[str]:
     missing = []
     if not interpreter(config).exists():
@@ -518,12 +529,7 @@ def missing_prerequisites(config: StackConfig) -> list[str]:
     if config.server == "zeo" and not interpreter(STACKS["zeo"]).exists():
         missing.append("the zeo scenario: run `just plone zeo build`")
     if config.server == "postgresql":
-        missing += [
-            f"{name}: run in the profile of the shell that has it, "
-            "`devenv --profile postgresql shell`"
-            for name in ("initdb", "postgres", "createdb")
-            if shutil.which(name) is None
-        ]
+        missing += missing_postgresql()
     if config.server == "zoe":
         try:
             servers.zoe_binary()

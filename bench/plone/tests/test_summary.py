@@ -140,6 +140,17 @@ def test_a_step_without_the_probe_has_no_objects_per_second(results):
     assert {step["objects_stored_per_second"] for step in steps} == {None}
 
 
+def test_a_stack_on_relstorage_has_no_objects_per_second(results):
+    """The probe does not see the calls of RelStorage, so its counts are 0."""
+    for result in results:
+        result["stack"]["stack"]["section"] = "relstorage"
+    steps = summary.document(results)["steps"]
+    assert steps
+    for step in steps:
+        assert step["objects_loaded_per_second"] is None
+        assert step["objects_stored_per_second"] is None
+
+
 def test_a_store_write_a_little_below_0_is_valid(results):
     # The sampler reads wchar and the socket bytes one after the other. On a
     # step that writes almost nothing, the difference can be below 0.

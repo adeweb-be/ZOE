@@ -6,7 +6,7 @@ Status: accepted. It changes no on-disk format, no wire protocol and no public P
 
 The results repository, `adeweb-be/zoe-bench-results`, must publish every family of results: zodbshootout (B1), the native gate, the client benchmark (B7) and B5. Its layout of version 1, `results/<machine>/<python>/<storage>/<started>-<commit>.json`, fits zodbshootout only. The `result.json` of a B5 run holds paths and tracebacks, and no number over the repetitions, so it is not a document to publish.
 
-The page shows every result as plain tables, and does not apply the rule of the native gate. On B5 it shows `zoe-native-qi-kv` beside `zeo`. A push to the public repository needs the approval of the human.
+The page shows every result as plain tables, and does not apply the rule of the native gate. On B5 it shows ZOE as a storage alone and with the backends of `zoe.plone`, beside each rival (the last amendment). A push to the public repository needs the approval of the human.
 
 ## Decision
 
@@ -172,3 +172,17 @@ Status: accepted. Card ZOE-593, which asks for a published comparison with FileS
 
 - **More storages in the native gate.** Its acceptance test fixes its pair, `zeo` and `zoe-native`, and its 30 cells.
 - **The runs of zodbshootout.** The family `shootout` holds each storage already. Its storages run one after the other, and the time of a sync on one disk changes between runs by more than most of the differences.
+
+## Amendment: the stacks of B5
+
+Status: accepted, a decision of the human. Card ZOE-656. It changes no schema, no on-disk format, no wire protocol and no public Python API.
+
+1. **The set.** `just bench showcase` runs each B5 scenario on seven stacks. With a server: `zeo`, `relstorage`, `zoe-native` and `zoe-native-qi-kv-cat`. In the process of Zope: `filestorage`, `zoe` and `zoe-qi-kv-cat`. `zoe-native` and `zoe` show what a site gets from the change of its storage alone. The two others add the backends `indexing`, `locking` and `catalog` of `zoe.plone`, which a site turns on. The capacity set keeps `zeo` and `zoe-native-qi-kv`.
+2. **Two documents for each fixture.** A storage in the process of Zope has one instance, with the threads and the CPUs of all, and the `settings` of a summary hold for all its runs (section 6). So the stacks with a server give one document, and the stacks in the process of Zope another one, with the same key and another start.
+3. **The dashboard** (section 5). The ratios of a document compare with its baseline: `zeo`, or `filestorage` in a document without `zeo`. For each machine, Python build, fixture and baseline, the dashboard shows the latest document, with the earlier ones a selector away.
+4. **The disk.** The runs of the set keep the disk awake on Linux, and `keep_awake` of the settings records it.
+
+### Alternatives of the amendment
+
+- **One document with all seven stacks.** Its settings would differ from one stack to another, so the schema would need settings for each stack, and the page could compare a storage in the process of Zope with a server.
+- **`zoe-native-qi-kv` beside the others.** A site that turns on two of the backends can turn on the third, and each stack adds about an hour to the set.

@@ -1,17 +1,17 @@
 """End-to-end test of `just bench showcase`, on demand.
 
 It runs the set on the fixture `small` alone, with short steps: the
-builds, the fixture when it is missing, the 16 B5 runs of `small` on
-`zeo` and on `zoe-native-qi-kv` (5 s a step, no warmup, 1 s of trim),
-the B5 summary of `small`, and the native gate and the client benchmark
+builds, the fixture when it is missing, the 56 B5 runs of `small` on the
+seven stacks of the set (5 s a step, no warmup, 1 s of trim), the two B5
+summaries of `small`, and the native gate and the client benchmark
 (50 objects for each worker), each on CPython 3.13 and on 3.14t. Then
 `just bench publish --main HEAD` takes the directory of the showcase into
 an empty checkout, and the test reads what it published:
 
-- one B5 summary of `small`, with the two stacks, the scenarios of the
-  set, the users of each step and the pinning on separate physical
-  cores;
-- the stack `zoe-native-qi-kv` with the merge policy that the import of
+- two B5 summaries of `small`, one of the stacks with a server and one of
+  the stacks in the process of Zope, each with the scenarios of the set,
+  the users of each step and the pinning on separate physical cores;
+- the stack `zoe-native-qi-kv-cat` with the merge policy that the import of
   the profile `zoe.plone:default` gives: `split_merges` and
   `folder_orders` on; tier 2 on for the two container classes of stock
   Plone, with `modification_date: max`, and for `PrincipalProperties`;
@@ -21,9 +21,10 @@ an empty checkout, and the test reads what it published:
 - a result of the native gate and a result of the client benchmark for
   each of the two interpreters.
 
-It takes about 100 minutes and the CPUs of the machine. Run nothing else
-beside it. It needs a clean tree at a commit of HEAD, because
-`just bench publish` refuses a run of a dirty tree:
+It takes the CPUs of the machine. Run nothing else beside it. It needs
+PostgreSQL (`devenv --profile postgresql shell`) and a clean tree at a
+commit of HEAD, because `just bench publish` refuses a run of a dirty
+tree:
 
     ZOE_BENCH_SHOWCASE_SMOKE=1 just bench plone test \
         bench/plone/tests/test_showcase_smoke.py
@@ -49,8 +50,8 @@ REPO = pathlib.Path(__file__).resolve().parents[3]
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("ZOE_BENCH_SHOWCASE_SMOKE") != "1",
-    reason="runs Plone, the native gate and the client benchmark for about "
-    "90 minutes: set ZOE_BENCH_SHOWCASE_SMOKE=1",
+    reason="runs Plone, the native gate and the client benchmark for a long "
+    "time: set ZOE_BENCH_SHOWCASE_SMOKE=1",
 )
 
 SMALL = {
@@ -63,7 +64,11 @@ SMALL = {
     "contention-fields": [4, 16],
     "contention-same": [4, 16],
 }
-STACKS = ["zeo", "zoe-native-qi-kv"]
+# The stacks of each B5 summary, by the CPUs of its instances.
+STACKS = {
+    ("1", "3"): ["relstorage", "zeo", "zoe-native", "zoe-native-qi-kv-cat"],
+    ("0,1,3",): ["filestorage", "zoe", "zoe-qi-kv-cat"],
+}
 OPTIONS = [
     "--fixtures",
     "small",
@@ -146,7 +151,7 @@ def test_a_short_showcase_on_small_gives_a_tree_that_publish_takes(tmp_path):
     families = [entry["family"] for entry in index["results"]]
     name = fixture.default_name(corpus.PRESETS["small"], "small")
     plone = [entry for entry in index["results"] if entry["family"] == "plone"]
-    assert [entry["fixture"] for entry in plone] == [name]
+    assert [entry["fixture"] for entry in plone] == [name, name]
     assert set(families) == {"plone", "native", "client"}
     for family in ("native", "client"):
         pythons = sorted(
@@ -154,21 +159,47 @@ def test_a_short_showcase_on_small_gives_a_tree_that_publish_takes(tmp_path):
         )
         assert pythons == ["cp313", "cp314t"], (family, pythons)
 
-    summary = json.loads((checkout / plone[0]["path"]).read_text())
+    summaries = [json.loads((checkout / entry["path"]).read_text()) for entry in plone]
+    groups = {tuple(one["settings"]["zope_cpus"]): one for one in summaries}
+    assert set(groups) == set(STACKS)
+    for cpus, summary in groups.items():
+        check_summary(summary, name, STACKS[cpus])
+    check_policy(groups[("1", "3")])
+
+
+def check_summary(summary, name, names_of_stacks):
+    """Check that a summary holds the set of `small` on its stacks."""
     assert summary["fixture"]["name"] == name
     assert summary["fixture"]["preset"] == "small"
     assert summary["settings"]["warmup_seconds"] == 0
     assert summary["settings"]["trim_seconds"] == 1
-    # A decision of the human: separate physical cores, for both stacks.
+    assert summary["settings"]["keep_awake"] is True
+    # A decision of the human: separate physical cores.
     assert summary["settings"]["server_cpus"] == "0"
-    assert summary["settings"]["zope_cpus"] == ["1", "3"]
     assert summary["settings"]["locust_cpus"] == "6"
+    assert sorted(entry["name"] for entry in summary["stacks"]) == names_of_stacks
 
+    assert {scenario["name"] for scenario in summary["scenarios"]} == set(SMALL)
+    for scenario, users in SMALL.items():
+        for name_of_stack in names_of_stacks:
+            got = sorted(
+                step["users"]
+                for step in summary["steps"]
+                if step["scenario"] == scenario and step["stack"] == name_of_stack
+            )
+            assert got == users, (scenario, name_of_stack, got)
+    pairs = sorted((run["scenario"], run["stack"]) for run in summary["runs"])
+    assert pairs == sorted((s, n) for s in SMALL for n in names_of_stacks)
+    assert {run["verification"] for run in summary["runs"]} == {"pass"}
+
+
+def check_policy(summary):
+    """Check the merge policy of the stacks with a server: the import of
+    the profile gives one to the stack with backends."""
     stacks = {entry["name"]: entry for entry in summary["stacks"]}
-    assert sorted(stacks) == STACKS
     assert stacks["zeo"]["merge_policy"] is None
-    zoe = stacks["zoe-native-qi-kv"]
-    assert zoe["switches"]["backends"] == ["indexing", "locking"]
+    zoe = stacks["zoe-native-qi-kv-cat"]
+    assert zoe["switches"]["backends"] == ["indexing", "locking", "catalog"]
     policy = zoe["merge_policy"]
     assert policy is not None, "the result records no policy of the ZOE stack"
     assert policy["split_merges"] == "on"
@@ -188,16 +219,3 @@ def test_a_short_showcase_on_small_gives_a_tree_that_publish_takes(tmp_path):
         if entry.get("tier2") == "shadow"
     ]
     assert shadow, "the policy has no derived entry in shadow mode"
-
-    assert {scenario["name"] for scenario in summary["scenarios"]} == set(SMALL)
-    for scenario, users in SMALL.items():
-        for name_of_stack in STACKS:
-            got = sorted(
-                step["users"]
-                for step in summary["steps"]
-                if step["scenario"] == scenario and step["stack"] == name_of_stack
-            )
-            assert got == users, (scenario, name_of_stack, got)
-    pairs = sorted((run["scenario"], run["stack"]) for run in summary["runs"])
-    assert pairs == sorted((s, n) for s in SMALL for n in STACKS)
-    assert {run["verification"] for run in summary["runs"]} == {"pass"}

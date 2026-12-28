@@ -203,7 +203,7 @@
 <main>
   <header>
     <h1>ZOE benchmarks</h1>
-    <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6, FileStorage and RelStorage. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
+    <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6, FileStorage and RelStorage. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo, or to filestorage in a document without zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
     <nav class="toc" aria-label="Sections">
       <a href="#plone">Plone end-to-end</a>
       <a href="#native">Native gate</a>
@@ -226,7 +226,7 @@
 
   <section class="family" id="plone" hidden>
     <h2>Plone end-to-end (B5)</h2>
-    <p class="note">Locust against a Plone site: each simulated user waits for its response before its next operation. Each stack runs the same Plone on the same machine. One result per fixture.</p>
+    <p class="note">Locust against a Plone site: each simulated user waits for its response before its next operation. Each stack runs the same Plone on the same machine. Each fixture has a result for the storages behind a server, and one for the storages in the process of Zope.</p>
     <div id="plone-body"></div>
   </section>
 
@@ -277,7 +277,7 @@
   <section class="family" id="reproduce">
     <h2>Reproduce</h2>
     <div class="reproduce">
-      <p>In a checkout of the ZOE repository, inside <code>devenv shell</code>, one command runs the published set on one machine: B5 on the fixtures <code>small</code> and <code>medium</code> with the stacks <code>zeo</code> and <code>zoe-native-qi-kv</code>, the native gate and the client benchmark. It resumes after a stop.</p>
+      <p>In a checkout of the ZOE repository, inside <code>devenv shell</code>, one command runs the published set on one machine: B5 on the fixtures <code>small</code> and <code>medium</code>, with ZOE as a storage alone and with the backends of <code>zoe.plone</code>, beside ZEO, RelStorage and FileStorage; then the native gate and the client benchmark. It needs PostgreSQL, which <code>devenv --profile postgresql shell</code> gives. It resumes after a stop.</p>
       <pre><code>just bench showcase --plan    # each run of the set and its estimate; runs nothing
 just bench showcase           # writes target/bench/showcase/&lt;started&gt;/</code></pre>
       <p>zodbshootout runs on its own: <code>just bench</code> writes <code>target/bench/results</code>. The comparison with FileStorage and RelStorage too: <code>just bench versus</code> writes one document for each rival to <code>target/bench/versus</code>. The catalog benchmark too: <code>just bench catalog</code> runs its default set on <code>catalog-1m</code> and writes <code>target/bench/catalog/&lt;started&gt;.json</code>. And the retrieval benchmark: <code>just bench vectors</code> writes one document for each scenario to <code>target/bench/vectors/results</code>. Then <code>just bench publish</code> checks each document and copies it into a checkout of the results repository, with this page:</p>
@@ -293,12 +293,13 @@ just bench showcase           # writes target/bench/showcase/&lt;started&gt;/</c
 </main>
 
 <script type="module">
-import { load, BASELINE, COLUMNS, CURVES } from "./data.js";
+import { load, COLUMNS, CURVES } from "./data.js";
 
 const COMMIT_URL = "https://github.com/adeweb-be/ZOE/commit/";
 const DASH = "–";
 const FAMILIES = ["plone", "native", "versus", "client", "catalog", "vectors", "shootout"];
-// The colour slot of each stack and storage. A colour follows its name.
+// The colour slot of each stack and storage. A colour follows its name. Two
+// names that no document holds together can share one.
 const SLOT = {
   "zoe-native": 1,
   zeo: 2,
@@ -306,6 +307,8 @@ const SLOT = {
   filestorage: 4,
   relstorage: 5,
   "zoe-server": 6,
+  "zoe-native-qi-kv-cat": 6,
+  "zoe-qi-kv-cat": 6,
   "zoe-native-qi-kv": 7,
   "relstorage-hf": 8,
 };
@@ -569,7 +572,7 @@ function methodBlock(document) {
 // One block per group of documents: the latest document, and a selector of
 // the earlier ones.
 function groupBlock(group, title, render) {
-  const key = JSON.stringify([group.family, group.machine, group.python, group.fixture, group.scenario ?? group.rival ?? null]);
+  const key = JSON.stringify([group.family, group.machine, group.python, group.fixture, group.scenario ?? group.rival ?? group.baseline ?? null]);
   const paths = [group.latest, ...group.earlier];
   const select = h("select", { "aria-label": `Run of ${title}` });
   paths.forEach((path, at) => {
@@ -639,7 +642,7 @@ function usersChart(document, scenario, metric) {
     }),
   }, "The tables below hold the same numbers.");
 }
-function b5Cell(row, column, base) {
+function b5Cell(row, column, base, baseline) {
   const scale = B5[column][1];
   const value = row.values[column];
   let text = num(value, scale);
@@ -650,7 +653,7 @@ function b5Cell(row, column, base) {
   if (column === "ok_per_second" && range.min !== null && range.max !== null && range.min !== range.max) {
     cell.append(h("span", { class: "sub" }, `${num(range.min)}–${num(range.max)}`));
   }
-  if (row.stack !== BASELINE && row.ratios[column] !== null) {
+  if (row.stack !== baseline && row.ratios[column] !== null) {
     const mark = rough && (row.p99_reliable === false || base?.p99_reliable === false) ? "~" : "";
     cell.append(h("span", { class: "sub ratio" }, `${mark}×${ratioText(row.ratios[column])}`));
   }
@@ -664,14 +667,14 @@ function scenarioTable(document, scenario) {
     header("verification", { class: "text" }),
     COLUMNS.map((column) => header(B5[column][0]))));
   const bodies = tables.map((table) => {
-    const base = table.rows.find((row) => row.stack === BASELINE);
+    const base = table.rows.find((row) => row.stack === document.baseline);
     return h("tbody", {},
       h("tr", { class: "group-row" }, h("th", { scope: "rowgroup", colspan: COLUMNS.length + 2 },
         h("span", {}, `${table.users} ${table.users === 1 ? "user" : "users"} · step ${table.step}`))),
       table.rows.map((row) => h("tr", {},
         h("th", { scope: "row" }, stackName(row.stack)),
         h("td", { class: "text" }, row.verification.length ? row.verification.map(verdictTag) : DASH),
-        COLUMNS.map((column) => b5Cell(row, column, base)))));
+        COLUMNS.map((column) => b5Cell(row, column, base, document.baseline)))));
   });
   return h("section", {},
     h("h4", {}, h("code", {}, scenario.name)),
@@ -697,16 +700,22 @@ function ploneDocument(document) {
       : null,
     h("p", { class: "note" },
       "One table per scenario, one group of rows per step. ok operations / s is the median of the repetitions, with their range below it when they differ. ",
-      "Below each number of a stack other than zeo: its ratio, the number of the stack divided by the number of zeo in the same step. ",
+      document.baseline === null
+        ? null
+        : `Below each number of a stack other than ${document.baseline}: its ratio, the number of the stack divided by the number of ${document.baseline} in the same step. `,
       "For ok operations / s and first-attempt successes, a larger number is better; for latency, ConflictErrors, exhausted retries, CPU and store KB written, a smaller number is better. ",
       "The objects loaded and stored per second show the work of the storage. ~ marks a p99 of fewer than 200 operations, and a ratio of such a p99."),
     (method.scenarios ?? []).map((scenario) => scenarioTable(document, scenario)),
     methodBlock(document));
 }
+function ploneTitle(group) {
+  const place = group.baseline === "filestorage" ? ", the storage in the process of Zope" : "";
+  return `Fixture ${group.fixture}${place}`;
+}
 function renderPlone(machine, python) {
   const groups = groupsOf("plone", machine, python);
   $("plone-body").replaceChildren(...(groups.length
-    ? groups.map((group) => groupBlock(group, `Fixture ${group.fixture}`, ploneDocument))
+    ? groups.map((group) => groupBlock(group, ploneTitle(group), ploneDocument))
     : [empty("plone")]));
 }
 

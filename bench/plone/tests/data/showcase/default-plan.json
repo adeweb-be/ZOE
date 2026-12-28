@@ -13,33 +13,67 @@
    "1",
    "3"
   ],
-  "locust_cpus": "6"
+  "locust_cpus": "6",
+  "set": "default",
+  "instances": 2,
+  "threads": 2
  },
  "runs": [
   {
    "id": "build-zoe",
    "kind": "build",
+   "state": "todo",
+   "estimate_seconds": 60,
    "target": "zoe"
   },
   {
    "id": "build-plone-zeo",
    "kind": "build",
+   "state": "todo",
+   "estimate_seconds": 35,
    "target": "plone-zeo"
   },
   {
    "id": "build-plone-zoeclient",
    "kind": "build",
+   "state": "todo",
+   "estimate_seconds": 35,
    "target": "plone-zoeclient"
+  },
+  {
+   "id": "build-plone-relstorage",
+   "kind": "build",
+   "state": "todo",
+   "estimate_seconds": 35,
+   "target": "plone-relstorage"
+  },
+  {
+   "id": "build-plone-filestorage",
+   "kind": "build",
+   "state": "todo",
+   "estimate_seconds": 35,
+   "target": "plone-filestorage"
+  },
+  {
+   "id": "build-plone-zoe",
+   "kind": "build",
+   "state": "todo",
+   "estimate_seconds": 35,
+   "target": "plone-zoe"
   },
   {
    "id": "prepare-small",
    "kind": "prepare",
+   "state": "todo",
+   "estimate_seconds": 90,
    "fixture": "small-ba01ff255313",
    "preset": "small"
   },
   {
    "id": "b5-small-browse-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -51,6 +85,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -68,11 +104,13 @@
    }
   },
   {
-   "id": "b5-small-browse-zoe-native-qi-kv",
+   "id": "b5-small-browse-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "browse",
    "users": [
     4,
@@ -81,6 +119,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-browse-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-browse-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -93,7 +201,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -101,11 +210,13 @@
    }
   },
   {
-   "id": "b5-small-catalog-zoe-native-qi-kv",
+   "id": "b5-small-catalog-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "catalog",
    "users": [
     4,
@@ -114,6 +225,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-catalog-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-catalog-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -126,7 +307,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -136,6 +318,8 @@
   {
    "id": "b5-small-catalog-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -147,6 +331,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -164,8 +350,82 @@
    }
   },
   {
+   "id": "b5-small-mixed-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-mixed-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": "zoe.plone:default",
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
    "id": "b5-small-mixed-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -177,6 +437,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -194,11 +456,13 @@
    }
   },
   {
-   "id": "b5-small-mixed-zoe-native-qi-kv",
+   "id": "b5-small-mixed-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "mixed",
    "users": [
     4,
@@ -207,6 +471,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -215,23 +481,22 @@
     ],
     "locust_cpus": "6"
    },
-   "profile": "zoe.plone:default",
+   "profile": null,
    "switches": {
-    "backends": [
-     "indexing",
-     "locking"
-    ],
-    "member_properties": true,
+    "backends": [],
+    "member_properties": false,
     "split_merges": null,
     "folder_orders": null
    }
   },
   {
-   "id": "b5-small-edit-zoe-native-qi-kv",
+   "id": "b5-small-edit-zoe-native-qi-kv-cat",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "zoe-native-qi-kv-cat",
    "scenario": "edit",
    "users": [
     1,
@@ -243,6 +508,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -255,7 +522,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -265,6 +533,8 @@
   {
    "id": "b5-small-edit-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -279,6 +549,82 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-edit-relstorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "relstorage",
+   "scenario": "edit",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-edit-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "edit",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -298,6 +644,8 @@
   {
    "id": "b5-small-create-spread-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -312,6 +660,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -329,11 +679,13 @@
    }
   },
   {
-   "id": "b5-small-create-spread-zoe-native-qi-kv",
+   "id": "b5-small-create-spread-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "create-spread",
    "users": [
     1,
@@ -345,6 +697,82 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-create-spread-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "create-spread",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-create-spread-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "create-spread",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -357,7 +785,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -365,11 +794,13 @@
    }
   },
   {
-   "id": "b5-small-contention-folder-zoe-native-qi-kv",
+   "id": "b5-small-contention-folder-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "contention-folder",
    "users": [
     4,
@@ -378,6 +809,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-folder-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "contention-folder",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-folder-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "contention-folder",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -390,7 +891,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -400,6 +902,8 @@
   {
    "id": "b5-small-contention-folder-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -411,6 +915,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -428,8 +934,82 @@
    }
   },
   {
+   "id": "b5-small-contention-fields-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "contention-fields",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-fields-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "contention-fields",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": "zoe.plone:default",
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
    "id": "b5-small-contention-fields-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -441,6 +1021,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -458,11 +1040,13 @@
    }
   },
   {
-   "id": "b5-small-contention-fields-zoe-native-qi-kv",
+   "id": "b5-small-contention-fields-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "contention-fields",
    "users": [
     4,
@@ -471,6 +1055,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -479,23 +1065,22 @@
     ],
     "locust_cpus": "6"
    },
-   "profile": "zoe.plone:default",
+   "profile": null,
    "switches": {
-    "backends": [
-     "indexing",
-     "locking"
-    ],
-    "member_properties": true,
+    "backends": [],
+    "member_properties": false,
     "split_merges": null,
     "folder_orders": null
    }
   },
   {
-   "id": "b5-small-contention-same-zoe-native-qi-kv",
+   "id": "b5-small-contention-same-zoe-native-qi-kv-cat",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
-   "stack": "zoe-native-qi-kv",
+   "stack": "zoe-native-qi-kv-cat",
    "scenario": "contention-same",
    "users": [
     4,
@@ -504,6 +1089,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -516,7 +1103,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -526,6 +1114,8 @@
   {
    "id": "b5-small-contention-same-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
    "fixture": "small-ba01ff255313",
    "preset": "small",
    "stack": "zeo",
@@ -537,6 +1127,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-same-relstorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "relstorage",
+   "scenario": "contention-same",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-same-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-native",
+   "scenario": "contention-same",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -556,36 +1216,945 @@
   {
    "id": "summary-small",
    "kind": "summary",
+   "state": "todo",
+   "estimate_seconds": 5,
    "fixture": "small-ba01ff255313",
    "preset": "small",
+   "stacks": [
+    "zeo",
+    "relstorage",
+    "zoe-native",
+    "zoe-native-qi-kv-cat"
+   ],
    "runs": [
     "b5-small-browse-zeo",
-    "b5-small-browse-zoe-native-qi-kv",
-    "b5-small-catalog-zoe-native-qi-kv",
+    "b5-small-browse-relstorage",
+    "b5-small-browse-zoe-native",
+    "b5-small-browse-zoe-native-qi-kv-cat",
+    "b5-small-catalog-relstorage",
+    "b5-small-catalog-zoe-native",
+    "b5-small-catalog-zoe-native-qi-kv-cat",
     "b5-small-catalog-zeo",
+    "b5-small-mixed-zoe-native",
+    "b5-small-mixed-zoe-native-qi-kv-cat",
     "b5-small-mixed-zeo",
-    "b5-small-mixed-zoe-native-qi-kv",
-    "b5-small-edit-zoe-native-qi-kv",
+    "b5-small-mixed-relstorage",
+    "b5-small-edit-zoe-native-qi-kv-cat",
     "b5-small-edit-zeo",
+    "b5-small-edit-relstorage",
+    "b5-small-edit-zoe-native",
     "b5-small-create-spread-zeo",
-    "b5-small-create-spread-zoe-native-qi-kv",
-    "b5-small-contention-folder-zoe-native-qi-kv",
+    "b5-small-create-spread-relstorage",
+    "b5-small-create-spread-zoe-native",
+    "b5-small-create-spread-zoe-native-qi-kv-cat",
+    "b5-small-contention-folder-relstorage",
+    "b5-small-contention-folder-zoe-native",
+    "b5-small-contention-folder-zoe-native-qi-kv-cat",
     "b5-small-contention-folder-zeo",
+    "b5-small-contention-fields-zoe-native",
+    "b5-small-contention-fields-zoe-native-qi-kv-cat",
     "b5-small-contention-fields-zeo",
-    "b5-small-contention-fields-zoe-native-qi-kv",
-    "b5-small-contention-same-zoe-native-qi-kv",
-    "b5-small-contention-same-zeo"
+    "b5-small-contention-fields-relstorage",
+    "b5-small-contention-same-zoe-native-qi-kv-cat",
+    "b5-small-contention-same-zeo",
+    "b5-small-contention-same-relstorage",
+    "b5-small-contention-same-zoe-native"
+   ]
+  },
+  {
+   "id": "b5-small-browse-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-browse-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-browse-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-catalog-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-catalog-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-catalog-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-mixed-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-mixed-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-mixed-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-edit-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "edit",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-edit-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "edit",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-edit-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "edit",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-create-spread-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "create-spread",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-create-spread-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "create-spread",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-create-spread-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 406,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "create-spread",
+   "users": [
+    1,
+    4,
+    8,
+    16,
+    32
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-folder-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "contention-folder",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-folder-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "contention-folder",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-folder-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "contention-folder",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-fields-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "contention-fields",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-fields-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "contention-fields",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-fields-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "contention-fields",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-same-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "filestorage",
+   "scenario": "contention-same",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-same-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe",
+   "scenario": "contention-same",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-small-contention-same-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 208,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "contention-same",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "summary-small-process",
+   "kind": "summary",
+   "state": "todo",
+   "estimate_seconds": 5,
+   "fixture": "small-ba01ff255313",
+   "preset": "small",
+   "stacks": [
+    "filestorage",
+    "zoe",
+    "zoe-qi-kv-cat"
+   ],
+   "runs": [
+    "b5-small-browse-zoe-qi-kv-cat",
+    "b5-small-browse-filestorage",
+    "b5-small-browse-zoe",
+    "b5-small-catalog-filestorage",
+    "b5-small-catalog-zoe",
+    "b5-small-catalog-zoe-qi-kv-cat",
+    "b5-small-mixed-zoe",
+    "b5-small-mixed-zoe-qi-kv-cat",
+    "b5-small-mixed-filestorage",
+    "b5-small-edit-zoe-qi-kv-cat",
+    "b5-small-edit-filestorage",
+    "b5-small-edit-zoe",
+    "b5-small-create-spread-filestorage",
+    "b5-small-create-spread-zoe",
+    "b5-small-create-spread-zoe-qi-kv-cat",
+    "b5-small-contention-folder-zoe",
+    "b5-small-contention-folder-zoe-qi-kv-cat",
+    "b5-small-contention-folder-filestorage",
+    "b5-small-contention-fields-zoe-qi-kv-cat",
+    "b5-small-contention-fields-filestorage",
+    "b5-small-contention-fields-zoe",
+    "b5-small-contention-same-filestorage",
+    "b5-small-contention-same-zoe",
+    "b5-small-contention-same-zoe-qi-kv-cat"
    ]
   },
   {
    "id": "prepare-medium",
    "kind": "prepare",
+   "state": "todo",
+   "estimate_seconds": 343,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium"
   },
   {
    "id": "b5-medium-browse-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
    "stack": "zeo",
@@ -597,6 +2166,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -614,11 +2185,13 @@
    }
   },
   {
-   "id": "b5-medium-browse-zoe-native-qi-kv",
+   "id": "b5-medium-browse-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "browse",
    "users": [
     4,
@@ -627,6 +2200,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-browse-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-browse-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -639,7 +2282,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -647,11 +2291,13 @@
    }
   },
   {
-   "id": "b5-medium-catalog-zoe-native-qi-kv",
+   "id": "b5-medium-catalog-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "catalog",
    "users": [
     4,
@@ -660,6 +2306,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-catalog-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-catalog-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -672,7 +2388,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -682,6 +2399,8 @@
   {
    "id": "b5-medium-catalog-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
    "stack": "zeo",
@@ -693,6 +2412,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -710,8 +2431,82 @@
    }
   },
   {
+   "id": "b5-medium-edit-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native",
+   "scenario": "edit",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-edit-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "edit",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": "zoe.plone:default",
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
    "id": "b5-medium-edit-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
    "stack": "zeo",
@@ -723,6 +2518,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -740,11 +2537,13 @@
    }
   },
   {
-   "id": "b5-medium-edit-zoe-native-qi-kv",
+   "id": "b5-medium-edit-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "edit",
    "users": [
     4,
@@ -753,6 +2552,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -761,23 +2562,22 @@
     ],
     "locust_cpus": "6"
    },
-   "profile": "zoe.plone:default",
+   "profile": null,
    "switches": {
-    "backends": [
-     "indexing",
-     "locking"
-    ],
-    "member_properties": true,
+    "backends": [],
+    "member_properties": false,
     "split_merges": null,
     "folder_orders": null
    }
   },
   {
-   "id": "b5-medium-create-spread-zoe-native-qi-kv",
+   "id": "b5-medium-create-spread-zoe-native-qi-kv-cat",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
-   "stack": "zoe-native-qi-kv",
+   "stack": "zoe-native-qi-kv-cat",
    "scenario": "create-spread",
    "users": [
     4,
@@ -786,6 +2586,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -798,7 +2600,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -808,6 +2611,8 @@
   {
    "id": "b5-medium-create-spread-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
    "stack": "zeo",
@@ -819,6 +2624,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-create-spread-relstorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "relstorage",
+   "scenario": "create-spread",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-create-spread-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native",
+   "scenario": "create-spread",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -838,6 +2713,8 @@
   {
    "id": "b5-medium-mixed-zeo",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
    "stack": "zeo",
@@ -849,6 +2726,8 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -866,11 +2745,13 @@
    }
   },
   {
-   "id": "b5-medium-mixed-zoe-native-qi-kv",
+   "id": "b5-medium-mixed-relstorage",
    "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
-   "stack": "zoe-native-qi-kv",
+   "stack": "relstorage",
    "scenario": "mixed",
    "users": [
     4,
@@ -879,6 +2760,76 @@
    "step_seconds": 60.0,
    "warmup_seconds": 60.0,
    "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-mixed-zoe-native",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "1",
+     "3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-mixed-zoe-native-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-native-qi-kv-cat",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 2,
+   "threads": 2,
    "pinning": {
     "server_cpus": "0",
     "zope_cpus": [
@@ -891,7 +2842,8 @@
    "switches": {
     "backends": [
      "indexing",
-     "locking"
+     "locking",
+     "catalog"
     ],
     "member_properties": true,
     "split_merges": null,
@@ -901,40 +2853,611 @@
   {
    "id": "summary-medium",
    "kind": "summary",
+   "state": "todo",
+   "estimate_seconds": 5,
    "fixture": "medium-8ecaa36fc3c4",
    "preset": "medium",
+   "stacks": [
+    "zeo",
+    "relstorage",
+    "zoe-native",
+    "zoe-native-qi-kv-cat"
+   ],
    "runs": [
     "b5-medium-browse-zeo",
-    "b5-medium-browse-zoe-native-qi-kv",
-    "b5-medium-catalog-zoe-native-qi-kv",
+    "b5-medium-browse-relstorage",
+    "b5-medium-browse-zoe-native",
+    "b5-medium-browse-zoe-native-qi-kv-cat",
+    "b5-medium-catalog-relstorage",
+    "b5-medium-catalog-zoe-native",
+    "b5-medium-catalog-zoe-native-qi-kv-cat",
     "b5-medium-catalog-zeo",
+    "b5-medium-edit-zoe-native",
+    "b5-medium-edit-zoe-native-qi-kv-cat",
     "b5-medium-edit-zeo",
-    "b5-medium-edit-zoe-native-qi-kv",
-    "b5-medium-create-spread-zoe-native-qi-kv",
+    "b5-medium-edit-relstorage",
+    "b5-medium-create-spread-zoe-native-qi-kv-cat",
     "b5-medium-create-spread-zeo",
+    "b5-medium-create-spread-relstorage",
+    "b5-medium-create-spread-zoe-native",
     "b5-medium-mixed-zeo",
-    "b5-medium-mixed-zoe-native-qi-kv"
+    "b5-medium-mixed-relstorage",
+    "b5-medium-mixed-zoe-native",
+    "b5-medium-mixed-zoe-native-qi-kv-cat"
+   ]
+  },
+  {
+   "id": "b5-medium-browse-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "filestorage",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-browse-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-browse-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "browse",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-catalog-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-catalog-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-catalog-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "filestorage",
+   "scenario": "catalog",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-edit-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "edit",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-edit-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "filestorage",
+   "scenario": "edit",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-edit-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe",
+   "scenario": "edit",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-create-spread-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "filestorage",
+   "scenario": "create-spread",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-create-spread-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe",
+   "scenario": "create-spread",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-create-spread-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "create-spread",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-mixed-zoe",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-mixed-zoe-qi-kv-cat",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "zoe-qi-kv-cat",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [
+     "indexing",
+     "locking",
+     "catalog"
+    ],
+    "member_properties": true,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "b5-medium-mixed-filestorage",
+   "kind": "b5",
+   "state": "todo",
+   "estimate_seconds": 213,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stack": "filestorage",
+   "scenario": "mixed",
+   "users": [
+    4,
+    16
+   ],
+   "step_seconds": 60.0,
+   "warmup_seconds": 60.0,
+   "trim_seconds": 5.0,
+   "instances": 1,
+   "threads": 4,
+   "pinning": {
+    "server_cpus": "0",
+    "zope_cpus": [
+     "0,1,3"
+    ],
+    "locust_cpus": "6"
+   },
+   "profile": null,
+   "switches": {
+    "backends": [],
+    "member_properties": false,
+    "split_merges": null,
+    "folder_orders": null
+   }
+  },
+  {
+   "id": "summary-medium-process",
+   "kind": "summary",
+   "state": "todo",
+   "estimate_seconds": 5,
+   "fixture": "medium-8ecaa36fc3c4",
+   "preset": "medium",
+   "stacks": [
+    "filestorage",
+    "zoe",
+    "zoe-qi-kv-cat"
+   ],
+   "runs": [
+    "b5-medium-browse-filestorage",
+    "b5-medium-browse-zoe",
+    "b5-medium-browse-zoe-qi-kv-cat",
+    "b5-medium-catalog-zoe",
+    "b5-medium-catalog-zoe-qi-kv-cat",
+    "b5-medium-catalog-filestorage",
+    "b5-medium-edit-zoe-qi-kv-cat",
+    "b5-medium-edit-filestorage",
+    "b5-medium-edit-zoe",
+    "b5-medium-create-spread-filestorage",
+    "b5-medium-create-spread-zoe",
+    "b5-medium-create-spread-zoe-qi-kv-cat",
+    "b5-medium-mixed-zoe",
+    "b5-medium-mixed-zoe-qi-kv-cat",
+    "b5-medium-mixed-filestorage"
    ]
   },
   {
    "id": "native-3.13",
    "kind": "native",
+   "state": "todo",
+   "estimate_seconds": 300,
    "python": "3.13"
   },
   {
    "id": "native-3.14t",
    "kind": "native",
+   "state": "todo",
+   "estimate_seconds": 300,
    "python": "3.14t"
   },
   {
    "id": "client-3.13",
    "kind": "client",
+   "state": "todo",
+   "estimate_seconds": 780,
    "python": "3.13",
    "objects": 1000
   },
   {
    "id": "client-3.14t",
    "kind": "client",
+   "state": "todo",
+   "estimate_seconds": 780,
    "python": "3.14t",
    "objects": 1000
   }
