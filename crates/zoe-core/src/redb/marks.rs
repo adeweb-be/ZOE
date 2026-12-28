@@ -36,14 +36,14 @@ pub(super) fn put(
     key: &[u8],
     payload: &[u8],
     frames: &Frames,
-) -> Result<i64> {
+) -> Result<rows::Change> {
     let frame = new_frame(KeySpace::PackMarks, key, frames, payload);
     put_frame(txn, key, &frame)
 }
 
 /// Stage the mark `key` with its stored frame `frame` in `txn`. Return the
 /// change of the bytes of the rows.
-pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<i64> {
+pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<rows::Change> {
     let mut table = txn.open_table(PACK_MARKS).map_err(backend)?;
     let old = table
         .insert(key, frame)
@@ -54,9 +54,9 @@ pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Res
 
 /// Stage the removal of the mark `key` in `txn`. Return the change of the
 /// bytes of the rows.
-pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
+pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<rows::Change> {
     if !has_table(txn, window::MARKS)? {
-        return Ok(0);
+        return Ok(rows::Change::default());
     }
     let mut table = txn.open_table(PACK_MARKS).map_err(backend)?;
     let old = table
@@ -79,7 +79,7 @@ pub(super) fn keep(
     tid: Tid,
     pack: Tid,
     frames: &Frames,
-) -> Result<i64> {
+) -> Result<rows::Change> {
     let key = window::kept_key(oid, tid);
     let record = {
         let records = txn.open_table(RECORDS).map_err(backend)?;
@@ -102,7 +102,11 @@ pub(super) fn keep(
 /// Stage the kept revision `key` with its stored frame `frame` in `txn`.
 /// Return the change of the bytes of the rows. The quota does not count
 /// the blob file of a kept revision (ADR 0066, section 10).
-pub(super) fn put_kept(txn: &WriteTransaction, key: &[u8; 16], frame: &[u8]) -> Result<i64> {
+pub(super) fn put_kept(
+    txn: &WriteTransaction,
+    key: &[u8; 16],
+    frame: &[u8],
+) -> Result<rows::Change> {
     let mut table = txn.open_table(PACK_KEPT).map_err(backend)?;
     let old = table
         .insert(key, frame)
@@ -113,9 +117,9 @@ pub(super) fn put_kept(txn: &WriteTransaction, key: &[u8; 16], frame: &[u8]) -> 
 
 /// Stage the removal of the kept revision `key` in `txn`. Return the
 /// change of the bytes of the rows.
-pub(super) fn remove_kept(txn: &WriteTransaction, key: &[u8; 16]) -> Result<i64> {
+pub(super) fn remove_kept(txn: &WriteTransaction, key: &[u8; 16]) -> Result<rows::Change> {
     if !has_table(txn, window::KEPT)? {
-        return Ok(0);
+        return Ok(rows::Change::default());
     }
     let mut table = txn.open_table(PACK_KEPT).map_err(backend)?;
     let old = table

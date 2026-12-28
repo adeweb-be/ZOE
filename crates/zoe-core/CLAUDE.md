@@ -31,7 +31,7 @@ In `crates/zoe-core/src/`:
 
 - The commit sequencer is the mutex `Store::sequencer`. It holds the last tid, or nothing in a halted store. Take it with `Store::lock_sequencer`, which also halts a store whose fold failed.
 - Only the leader of a commit batch gives a tid. It gives it under the sequencer, after the last tid and after `GroupCommit::given`: the blob files of a commit that failed can still be in the tree under a given tid. A backend never gives a tid. A client gives one only to a restore transaction.
-- On an open store, write records, blob records, transaction rows and `meta` only under the sequencer. The one exception is a slice of the fold: it writes commits of the log, which have their tids. No other write outside the sequencer touches these rows.
+- On an open store, write records, blob records, transaction rows and `meta` only under the sequencer. There are two exceptions. A slice of the fold writes commits of the log, which have their tids. Each write of the tables writes the row `stored_bytes` of `meta`, also a write of the derivations or of the vectors: the writer of redb orders these. No other write outside the sequencer touches these rows.
 - A write under the sequencer that fails leaves the sequencer empty, so the store halts. Take the last tid out before the write and put it back after it: then a panic halts the store too.
 
 ### The outcome of a finish
@@ -165,6 +165,8 @@ In `crates/zoe-core/src/`:
 ### The sizes and the quota
 
 - A new table joins `rows::count`, and each write of its rows adds its change (`rows::put`, `rows::removed`).
+- `RedbWrite::finish` writes the row `stored_bytes` after every other row, in the same transaction. A write that goes past `RedbWrite` makes the row wrong for ever: end it with `rows::put_count`, or keep the bytes and the rows as they are.
+- The row counts only with the last tid and the number of rows of the tables (`rows::stored`): a build that does not know the row leaves an old one.
 - A restore transaction checks the quota and no size limit: a copy never refuses what its source took.
 - Only a vote that stores a record or a blob, and a put of vectors, check the quota, before any lock or read. A deletion and a pack never check it, so a full store can free space.
 
@@ -373,7 +375,7 @@ In `crates/zoe-core/src/`:
 - A row of the base that does not decode, or a commit of the base during the copy of a namespace, halts the store of the fork. No acknowledged commit is lost.
 - `kv_restore_durable` on a fork writes no generation row that the dump does not hold. The reads of that namespace then go on to the base.
 - After a killed writer, the next open reads every page of `zoe.redb`. A second kill before a clean close repairs again: the repair writes no free-space map.
-- `meta` has no frames. A read does not detect a flip in `object_count`, `last_tid` or `next_oid`. A flip in `identity` makes the store refuse its own blob directory. `zoe verify` compares the count.
+- `meta` has no frames. A read does not detect a flip in `object_count`, `stored_bytes`, `last_tid` or `next_oid`. A flip in `identity` makes the store refuse its own blob directory. `zoe verify` compares the count.
 - redb has four faults with a damaged file. Do not file them from a card. redb verifies its page checksums only in `check_integrity`. The walk of `prepare_leaf` can loop, so a read hangs. The commit of the close can panic twice and abort the process. A lookup in `sequences` or `meta` panics on a `&str` key that is not UTF-8. Give a new table byte keys.
 
 ## Tests

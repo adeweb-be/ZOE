@@ -117,7 +117,7 @@ pub(super) fn put(
     row: &[u8],
     payload: &[u8],
     frames: &Frames,
-) -> Result<i64> {
+) -> Result<super::rows::Change> {
     let frame = new_frame(flavour.space(), row, frames, payload);
     put_frame(txn, flavour, row, &frame)
 }
@@ -130,7 +130,7 @@ pub(super) fn put_frame(
     flavour: Flavour,
     row: &[u8],
     frame: &[u8],
-) -> Result<i64> {
+) -> Result<super::rows::Change> {
     let mut table = txn.open_table(table(flavour)).map_err(backend)?;
     let old = table
         .insert(row, frame)
@@ -141,7 +141,11 @@ pub(super) fn put_frame(
 
 /// Stage the removal of the row `row` of the namespaces of `flavour` in
 /// `txn`. Return the change of the bytes of the rows.
-pub(super) fn remove(txn: &WriteTransaction, flavour: Flavour, row: &[u8]) -> Result<i64> {
+pub(super) fn remove(
+    txn: &WriteTransaction,
+    flavour: Flavour,
+    row: &[u8],
+) -> Result<super::rows::Change> {
     let mut table = txn.open_table(table(flavour)).map_err(backend)?;
     let old = table
         .remove(row)
@@ -152,7 +156,7 @@ pub(super) fn remove(txn: &WriteTransaction, flavour: Flavour, row: &[u8]) -> Re
 
 /// Stage `key` in the index of the expiries in `txn`. Return the change of
 /// the bytes of the rows.
-pub(super) fn put_expiry(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
+pub(super) fn put_expiry(txn: &WriteTransaction, key: &[u8]) -> Result<super::rows::Change> {
     let mut index = txn.open_table(KV_EXPIRY).map_err(backend)?;
     let old = index.insert(key, ()).map_err(backend)?.map(|_| 0);
     Ok(super::rows::put(key.len(), 0, old))
@@ -166,7 +170,7 @@ pub(super) fn sweep(
     now: u64,
     limit: usize,
     frames: &Frames,
-) -> Result<(Swept, i64)> {
+) -> Result<(Swept, super::rows::Change)> {
     let mut index = txn.open_table(KV_EXPIRY).map_err(backend)?;
     // A key of the index starts with its expiry, big-endian. So the
     // keys before the first key of `now + 1` have an expiry at or before
@@ -193,7 +197,7 @@ pub(super) fn sweep(
     }
     let mut rows = txn.open_table(KV_EPHEMERAL).map_err(backend)?;
     let mut swept = Swept::default();
-    let mut change = 0;
+    let mut change = super::rows::Change::default();
     for key in &keys {
         let old = index.remove(key.as_slice()).map_err(backend)?.map(|_| 0);
         change += super::rows::removed(key.len(), old);

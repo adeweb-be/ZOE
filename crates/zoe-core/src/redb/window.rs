@@ -29,7 +29,7 @@ pub(super) fn put(
     key: &[u8],
     payload: &[u8],
     frames: &Frames,
-) -> Result<i64> {
+) -> Result<rows::Change> {
     let frame = new_frame(KeySpace::PackWindow, key, frames, payload);
     let mut table = txn.open_table(PACK_WINDOW).map_err(backend)?;
     let old = table
@@ -41,9 +41,9 @@ pub(super) fn put(
 
 /// Stage the removal of the row `key` of `pack_window` in `txn`. Return
 /// the change of the bytes of the rows.
-pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
+pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<rows::Change> {
     if !has_table(txn, window::WINDOW)? {
-        return Ok(0);
+        return Ok(rows::Change::default());
     }
     let mut table = txn.open_table(PACK_WINDOW).map_err(backend)?;
     let old = table

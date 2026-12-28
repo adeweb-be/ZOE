@@ -98,9 +98,9 @@ fn keys(
 
 /// Remove `keys` from the table of `txn`. Return the change of the bytes
 /// of the rows.
-fn remove(txn: &WriteTransaction, keys: &[Vec<u8>]) -> Result<i64> {
+fn remove(txn: &WriteTransaction, keys: &[Vec<u8>]) -> Result<rows::Change> {
     let mut table = txn.open_table(DERIVATIONS).map_err(backend)?;
-    let mut change = 0;
+    let mut change = rows::Change::default();
     for key in keys {
         let old = table
             .remove(key.as_slice())
@@ -222,7 +222,7 @@ pub(super) fn stage(
     write: &DerivationWrite<'_>,
     backlog: &dyn Backlog,
     writer: Writer<'_>,
-) -> Result<(u64, i64)> {
+) -> Result<(u64, rows::Change)> {
     match *write {
         DerivationWrite::Put {
             oid,
@@ -258,7 +258,7 @@ pub(super) fn stage(
         }
         DerivationWrite::Delete { .. } | DerivationWrite::Drop { .. } if !has_table(txn)? => {
             // A store without the table keeps none: the write creates none.
-            Ok((0, 0))
+            Ok((0, rows::Change::default()))
         }
         DerivationWrite::Delete { prefix } => {
             let found = keys(txn, prefixed(prefix), |_| true)?;
@@ -301,7 +301,7 @@ fn retain(
     tid: Tid,
     kind: &str,
     dead_before: Tid,
-) -> Result<(u64, i64)> {
+) -> Result<(u64, rows::Change)> {
     let candidates = keys(txn, prefixed(&oid.0.to_be_bytes()), |key| {
         outbox::split_derivation_key(key)
             .is_some_and(|parsed| parsed.kind == kind && parsed.tid != tid)
@@ -334,9 +334,9 @@ pub(super) fn remove_record_values(
     txn: &WriteTransaction,
     oid: Oid,
     tid: Tid,
-) -> Result<(u64, i64)> {
+) -> Result<(u64, rows::Change)> {
     if !has_table(txn)? {
-        return Ok((0, 0));
+        return Ok((0, rows::Change::default()));
     }
     let found = keys(txn, prefixed(&format::record_key(oid, tid)), |_| true)?;
     Ok((values(&found), remove(txn, &found)?))

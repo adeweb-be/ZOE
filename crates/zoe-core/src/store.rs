@@ -1807,11 +1807,12 @@ impl Store {
     /// number is below the disk use by the overhead of redb: its branch
     /// pages, the free space in its pages and its free pages.
     ///
-    /// The store keeps the number in memory, and each write updates it, so
-    /// the call reads no row. A walk of every table counts the tables once,
-    /// on a thread: at the open of a store with a quota, else at the first
-    /// call. Until the walk ends, the length of the database file at the
-    /// open stands in for the tables.
+    /// The store keeps the count of its tables in `meta` and the number in
+    /// memory, and each write updates both, so the call reads no row. A
+    /// store without a count that is right walks every table once, on a
+    /// thread: at the open of a store with a quota, else at the first call.
+    /// Then it keeps the count. Until the walk ends, the length of the
+    /// database file at the open stands in for the tables.
     pub fn stored_bytes(&self) -> u64 {
         self.backend
             .stored_bytes(&self.clock)

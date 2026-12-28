@@ -20,6 +20,10 @@
 //! `initialise` writes it, and each write that puts or removes records
 //! updates it.
 //!
+//! The row `stored_bytes` of `meta` counts the bytes of the rows
+//! (`rows`). `initialise` writes it, and each write that changes a row
+//! updates it.
+//!
 //! `ZOE format 5` declares six more tables and six more rows of `meta`
 //! (ADR 0067). This backend writes the five rows of a fork when it
 //! creates an overlay (`initialise_fork`, ADR 0063), the table
@@ -282,10 +286,12 @@ fn decode_object_count(value: Option<&[u8]>) -> Result<u64> {
 /// Write a new identity into `meta`, for a store that has none. An identity
 /// that decodes stays, so the file `.identity` of the blob directory stays
 /// right. Return the change of the bytes of the rows.
-fn put_missing_identity(meta: &mut redb::Table<'_, &'static str, &'static [u8]>) -> Result<i64> {
+fn put_missing_identity(
+    meta: &mut redb::Table<'_, &'static str, &'static [u8]>,
+) -> Result<rows::Change> {
     let held = meta.get(pair::IDENTITY).map_err(backend)?;
     if held.is_some_and(|value| pair::decode_identity(value.value()).is_some()) {
-        return Ok(0);
+        return Ok(rows::Change::default());
     }
     let identity = Identity::random()?;
     let value = &identity.as_bytes()[..];
@@ -414,6 +420,7 @@ impl RedbBackend {
             if let Some(row) = encryption {
                 meta.insert(ENCRYPTION, &row[..]).map_err(backend)?;
             }
+            rows::put_first_count(&mut meta)?;
         }
         txn.commit().map_err(backend)
     }
@@ -456,6 +463,7 @@ impl RedbBackend {
             if let Some(row) = encryption {
                 meta.insert(ENCRYPTION, &row[..]).map_err(backend)?;
             }
+            rows::put_first_count(&mut meta)?;
         }
         txn.commit().map_err(backend)
     }
@@ -515,9 +523,12 @@ impl RedbBackend {
     }
 
     /// Let `len`, the length of the database file at the open, stand in
-    /// for the bytes of the tables until the walk of the tables ends.
+    /// for the bytes of the tables until the walk of the tables ends. A
+    /// store that keeps its count needs none.
     pub(crate) fn with_file_len(mut self, len: u64) -> Self {
-        self.rows = rows::Number::new(len);
+        if self.rows.walk() != Walk::Counted {
+            self.rows = rows::Number::new(len);
+        }
         self
     }
 
@@ -640,9 +651,13 @@ impl RedbBackend {
     /// The open reads the row `encryption` with the key `given` before any
     /// frame (ADR 0065, section 2): `crypt::frames` gives the frames of the
     /// store, or `KeyRequired`, `NotEncrypted`, `WrongKey` or `Format`.
+    ///
+    /// The open reads the count of the stored bytes (`rows::stored`). A
+    /// store without one that is right opens too, and counts its rows
+    /// later.
     fn open_db(db: Db, purpose: Purpose, given: Given<'_>) -> Result<Self> {
         let migrating = purpose == Purpose::Migrate;
-        let (last_tid, object_count, fork, frames) = {
+        let (last_tid, object_count, fork, frames, rows) = {
             let txn = db.begin_read().map_err(backend)?;
             let meta = txn.open_table(META).map_err(backend)?;
             let read = |key: &str| -> Result<Option<Vec<u8>>> {
@@ -713,7 +728,9 @@ impl RedbBackend {
                 }
             }
             let last_tid = stored.max(last_row.unwrap_or(0));
-            (last_tid, object_count, fork, frames)
+            let rows =
+                rows::stored(&txn)?.map_or_else(rows::Number::default, rows::Number::counted);
+            (last_tid, object_count, fork, frames, rows)
         };
         let backend = Self {
             db,
@@ -722,7 +739,7 @@ impl RedbBackend {
             unsynced: AtomicBool::new(false),
             before_sync: OnceLock::new(),
             compression: Compression::default(),
-            rows: rows::Number::default(),
+            rows,
             fork,
             frames,
         };
@@ -846,7 +863,7 @@ impl RedbBackend {
 
     /// Return the bytes of the rows of the store now, and the state of the
     /// walk of the tables. Start the walk on a thread of `clock` when it
-    /// did not start.
+    /// did not start and the open read no count.
     pub(crate) fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> (u64, rows::Walk) {
         self.rows.start(&self.db, &self.frames, clock);
         (self.rows.bytes(), self.rows.walk())

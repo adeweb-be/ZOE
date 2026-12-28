@@ -364,3 +364,19 @@ A pack removes rows without a transaction, so the last tids of two stores do not
 - A pack can end on the leader between the look of the standby and the answer of the leader. The new leader then has the lower watermark, and its old leader takes a new copy.
 - A pack of the leader that stopped or failed refuses each switchover until a later pack ends or the server starts again. So does a pack that a standby did not end before its promotion. A leader that starts again no longer knows that its last pack stopped. Its standby then hears of that pack as of one that ended, and removes the whole of it.
 - After a pack, one store can hold an unlinked object that the other one removed, with the same watermark on both. This happens when the pack of the leader stopped and the standby did the whole pack, or when a standby leads before it ended its own. A client can link this object again with a reference that it read before the unlink. The server that holds the object gives no error, and the other server lacks it. A server alone does not protect such a link after a pack either, and an undo of the unlink is refused. A fix needs a durable mark for the end of a pack, so another format.
+
+## Amendment (ZOE-650): the count of the stored bytes
+
+`zoe_store_bytes` and the quota need the bytes of the rows. Each start counted them with a walk of every table, which read the whole store. The store now keeps the count in one more row of `meta`.
+
+| Row of `meta` | Value | When it comes |
+| --- | --- | --- |
+| `stored_bytes` | the bytes of the rows and of their blob files, the number of rows, and the last tid of the tables, 8 bytes each | at the creation of the store, else at the end of the first walk |
+
+- **Each write of the tables writes the row in its own transaction.** It holds the writer of redb and knows its change, so it reads nothing for the count. The row is exact after a crash too. The commits that only the log holds are not in it: the replay of the log adds them, as before.
+- **The row takes no new format name.** It is optional, and a build that does not know it reads and writes the store as before. So a store moves between builds without `zoe migrate`, and a leader and its standby can be of two builds.
+- **The row counts only when its last tid and its number of rows are those of the tables.** A build that does not know the row leaves it as it is, and a commit of that build changes both. redb keeps the number of rows of each table, so the check reads no row. A store whose row does not count walks once more.
+- A write before the end of a walk removes the row, so an old count never matches a later state by chance.
+- **Known limit.** A build that does not know the row can replace a derivation or a vector by one of another length and commit nothing else. The check does not see that, and the count stays wrong by the difference. `meta` has no checksum, so a flipped bit in the first number is not detected either, as for the object count.
+
+Not taken: `ZOE format 8`. The check of the count would be exact, but every store would need `zoe migrate` and every pair a stop of both servers, for a number that no read and no commit relies on.

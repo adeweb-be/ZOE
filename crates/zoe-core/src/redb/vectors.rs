@@ -80,9 +80,9 @@ fn remove_range(
     txn: &WriteTransaction,
     from: Bound<&[u8]>,
     to: Bound<&[u8]>,
-) -> Result<(u64, u64, i64)> {
+) -> Result<(u64, u64, rows::Change)> {
     if empty(from, to) {
-        return Ok((0, 0, 0));
+        return Ok((0, 0, rows::Change::default()));
     }
     let mut table = txn.open_table(VECTORS).map_err(backend)?;
     let keys: Vec<Bytes> = {
@@ -93,7 +93,8 @@ fn remove_range(
         }
         keys
     };
-    let (mut count, mut bytes, mut change) = (0, 0, 0);
+    let (mut count, mut bytes) = (0, 0);
+    let mut change = rows::Change::default();
     for key in &keys {
         let old = table
             .remove(key.as_slice())
@@ -110,9 +111,12 @@ fn remove_range(
 /// `text_deltas`, in `txn`: the rows whose key starts with it. A store
 /// without the table has none. Return the number of rows, the bytes of
 /// their frames and the change of the bytes of the rows.
-pub(super) fn remove_of_delta(txn: &WriteTransaction, delta: &[u8]) -> Result<(u64, u64, i64)> {
+pub(super) fn remove_of_delta(
+    txn: &WriteTransaction,
+    delta: &[u8],
+) -> Result<(u64, u64, rows::Change)> {
     if !has_table(txn)? {
-        return Ok((0, 0, 0));
+        return Ok((0, 0, rows::Change::default()));
     }
     let (from, to) = prefixed(delta);
     remove_range(txn, as_slice(&from), as_slice(&to))
@@ -131,7 +135,7 @@ pub(super) fn stage(
     write: &VectorWrite<'_>,
     backlog: &dyn Backlog,
     writer: Writer<'_>,
-) -> Result<(u64, Option<Bytes>, i64)> {
+) -> Result<(u64, Option<Bytes>, rows::Change)> {
     match *write {
         VectorWrite::Put {
             delta,
@@ -142,7 +146,7 @@ pub(super) fn stage(
         } => {
             check_delta(txn, backlog, writer, delta, offsets)?;
             let mut removed = 0;
-            let mut change = 0;
+            let mut change = rows::Change::default();
             // A put with no row creates no table.
             if !new_rows.is_empty() || has_table(txn)? {
                 let (from, to) = prefixed(prefix);
@@ -163,7 +167,7 @@ pub(super) fn stage(
             }
             Ok((removed, None, change))
         }
-        VectorWrite::Drop { .. } if !has_table(txn)? => Ok((0, None, 0)),
+        VectorWrite::Drop { .. } if !has_table(txn)? => Ok((0, None, rows::Change::default())),
         VectorWrite::Drop {
             catalog,
             models,
@@ -180,7 +184,7 @@ pub(super) fn stage(
             let end = after(&first);
             let to = end.as_deref().map_or(Unbounded, Excluded);
             if empty(from, to) {
-                return Ok((0, None, 0));
+                return Ok((0, None, rows::Change::default()));
             }
             let mut doomed: Vec<Bytes> = Vec::new();
             let mut last: Option<Bytes> = None;
@@ -202,7 +206,7 @@ pub(super) fn stage(
                 }
             }
             let mut table = txn.open_table(VECTORS).map_err(backend)?;
-            let mut change = 0;
+            let mut change = rows::Change::default();
             for key in &doomed {
                 let old = table
                     .remove(key.as_slice())

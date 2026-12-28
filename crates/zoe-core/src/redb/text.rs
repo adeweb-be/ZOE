@@ -170,7 +170,7 @@ pub(super) fn put(
     payload: &[u8],
     compression: Compression,
     frames: &Frames,
-) -> Result<i64> {
+) -> Result<super::rows::Change> {
     let frame = frames.encode(KeySpace::TextDeltas, key, prev, payload, compression);
     put_frame(txn, key, &frame)
 }
@@ -178,7 +178,11 @@ pub(super) fn put(
 /// Stage the delta `key` in `txn` with `frame`, a frame that is ready, as
 /// it is, and its key in `text_txn`, which the call derives from `key`.
 /// Return the change of the bytes of the rows.
-pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<i64> {
+pub(super) fn put_frame(
+    txn: &WriteTransaction,
+    key: &[u8],
+    frame: &[u8],
+) -> Result<super::rows::Change> {
     let index = text::txn_key_of(key)
         .ok_or_else(|| ZoeError::Backend("a key of a delta without its tid".into()))?;
     let mut rows = txn.open_table(TEXT_DELTAS).map_err(backend)?;
@@ -201,7 +205,7 @@ pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Res
 /// `Backend` error. A missing row or index key is `CorruptText`, so the
 /// write does not erase the evidence of a damaged store. Return the
 /// change of the bytes of the rows.
-pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
+pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<super::rows::Change> {
     let index = text::txn_key_of(key)
         .ok_or_else(|| ZoeError::Backend("a key of a delta without its tid".into()))?;
     let mut rows = txn.open_table(TEXT_DELTAS).map_err(backend)?;
