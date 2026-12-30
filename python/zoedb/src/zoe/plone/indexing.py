@@ -15,6 +15,11 @@ durable namespace `QUEUE` followed by the oid of the catalog in hex, in
 the store of the catalog. It writes no object of the catalog. Else it
 calls the stock processor.
 
+An operation that changes who can view an object, or that removes it, gets
+an access key too (`zoe.plone.access`). With it, the searches leave out an
+entry that the user cannot open any more, until the indexer applies the
+operation.
+
 A security reindex of an object also reindexes the entries below it that
 a batch adds meanwhile, so the queue must keep it. The merge of the
 operations in CMFCore can hide it. So `install()` also replaces
@@ -79,8 +84,10 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
+from zoe.plone import access
 from zoe.plone._bases import open_connection, open_storage, private_connection
 from zoe.plone._sites import candidates, is_mount_point, load_state, through_mount
+from zoe.plone.access import highest
 
 __all__ = [
     "BATCH_SIZE",
@@ -321,15 +328,6 @@ def security_keys(entries, path):
     return keys
 
 
-def highest(paths):
-    """Return the paths of `paths` that are below no other path of it."""
-    tops = []
-    for path in sorted(paths):
-        if not any(path.startswith(top + "/") for top in tops):
-            tops.append(path)
-    return tops
-
-
 # The processor while the backend is installed: the registry, the stock
 # utility, whether the registry held the stock utility itself, the
 # processor, the class of the queue of CMFCore and its stock `optimize`.
@@ -392,6 +390,7 @@ def install():
             queue=IndexQueue,
             optimize=optimize,
         )
+        access.install()
 
 
 def uninstall():
@@ -403,6 +402,7 @@ def uninstall():
     with _install_lock:
         if not _installed:
             return
+        access.uninstall()
         registry = _installed["registry"]
         registry.unregisterUtility(
             _installed["processor"], IPortalCatalogQueueProcessor, UTILITY
@@ -454,6 +454,18 @@ def _hides_security(op, obj, path, idxs, catalog):
     if op == "index" or getattr(aq_base(obj), "_p_serial", None) in (None, z64):
         return False
     return catalog._catalog.uids.get(path) is None
+
+
+def _changes_access(op, base, idxs, hidden):
+    """Tell if the operation `op` on the object `base` can take the entry of
+    the object from a reader: an unindex, or a security reindex, which the
+    operation names or hides (`hidden`). No entry shows an object that the
+    save creates."""
+    if op == "unindex":
+        return True
+    if getattr(base, "_p_serial", None) in (None, z64):
+        return False
+    return hidden or bool(SECURITY.intersection(idxs))
 
 
 def _warn(jar):
@@ -548,6 +560,8 @@ class QueueProcessor:
             key = make_key(micros, _local.salt, _local.number)
             _local.number += 1
             queue.set(key, value)
+        if _changes_access(op, aq_base(obj), idxs, len(values) > 1):
+            access.note(jar, oid, key, path)
         _written(jar, catalog, oid, key)
         return True
 
@@ -792,6 +806,7 @@ class Indexer:
         queue = zoe.kv.Namespace(jar, "durable", self.name)
         for key in keys:
             queue.delete(key)
+        access.applied(jar, self._oid, keys)
         self._keep_lease(jar)
         tm.get().setUser("System Processes", "")
         self._commit(tm)
@@ -1030,6 +1045,7 @@ class Indexer:
         # The path keeps the operation that it has for the same change.
         if queue.get(key) is None:
             queue.set(key, encode(*operation, 1, text, _now() + RETRIES[0]))
+            access.note(jar, self._oid, key, path)
         self._keep_lease(jar)
         self._commit(tm)
         self._broken[path] = known
