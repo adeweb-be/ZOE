@@ -34,6 +34,12 @@ from zoe.plone.registry_rows import (
     record_key,
 )
 
+try:
+    from plone.registry.registry import _get_request_cache
+except ImportError:
+    # plone.registry 2 keeps no value in the request.
+    _get_request_cache = None
+
 __all__ = [
     "MovedRecords",
     "copy_rows",
@@ -404,6 +410,16 @@ class _State:
         self.decoded.clear()
         self.fields.clear()
         self.names.clear()
+        _clear_request(self.registry)
+
+
+def _clear_request(registry):
+    """Drop the values of `registry` that plone.registry 3 keeps in the
+    request. They outlive a rollback and the end of the transaction. This
+    loads no object."""
+    cache = None if _get_request_cache is None else _get_request_cache(registry)
+    if cache is not None:
+        cache.clear()
 
 
 class _Transaction(Observer):
@@ -451,6 +467,8 @@ class _Transaction(Observer):
             state.forget()
 
     def end(self):
+        for state in self.states.values():
+            _clear_request(state.registry)
         self.states.clear()
         if _transactions.get(self._jar) is self:
             del _transactions[self._jar]

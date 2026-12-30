@@ -209,7 +209,7 @@ The full run belongs on the reference machine, on CPython 3.14t with the 3.13 ru
 
 ## The Plone end-to-end benchmark
 
-B5 of the test plan: Locust against a Plone 6.1 site, ZEO, RelStorage and FileStorage against ZOE, same Plone, same hardware. zodbshootout and the client benchmark measure the storage; this benchmark measures what a Plone user gets: completed pages and saves per second, their latency, and what conflicts cost. The harness is the uv project `bench/plone` (package `plonebench`). The findings of the last campaign are in [`docs/findings/plone-end-to-end.md`](../docs/findings/plone-end-to-end.md).
+B5 of the test plan: Locust against a Plone 6.2 site, ZEO, RelStorage and FileStorage against ZOE, same Plone, same hardware. zodbshootout and the client benchmark measure the storage; this benchmark measures what a Plone user gets: completed pages and saves per second, their latency, and what conflicts cost. The harness is the uv project `bench/plone` (package `plonebench`). The findings of the last campaign are in [`docs/findings/plone-end-to-end.md`](../docs/findings/plone-end-to-end.md).
 
 ```sh
 just plone zeo build && just plone zoeclient build && just plone zeoclient build
@@ -221,7 +221,7 @@ just bench plone serve --stack zeo             # a stack on a copy of the fixtur
 just bench plone test                          # the tests of the harness
 ```
 
-**The build.** `prepare`, `run`, `campaign`, `serve`, `catalog prepare`, `catalog replay` and `catalog plans` first build the `zoedb` of the checkout into `target/plone/zoedb`, from which the instances import it, and the `zoe` binary. So the client and the server are those of the commit that a result records. `ZOE_BINARY` gives another binary for the server. The builds of the scenarios, `just plone SCENARIO build`, stay necessary once: they give the eggs and the interpreters.
+**The build.** `prepare`, `run`, `campaign`, `serve`, `catalog prepare`, `catalog replay` and `catalog plans` first build the `zoedb` of the checkout into `target/plone/zoedb`, from which the instances import it, and the `zoe` binary. So the client and the server are those of the commit that a result records. `ZOE_BINARY` gives another binary for the server. The builds of the scenarios, `just plone SCENARIO build`, stay necessary once for each release of Plone that `plone/versions.cfg` pins: they give the eggs and the interpreters. A fixture holds a site of one release of Plone. `prepare` and `run` refuse a fixture of another release than the eggs, because its site waits for its upgrade: `prepare --force` builds it again.
 
 **The calls of `zoe`.** The scripts of the harness that run inside Zope call functions of `zoe`, also private functions of `zoe.plone`, and the environment of `bench/plone` cannot import them. `just bench plone test bench/plone/tests/test_zoe_calls.py` reads the sources of `plonebench` and of `zoe` with `ast`, and checks that each name that the harness reads from a module of `zoe` is in that module, and that each call of a function of `zoe` binds to its signature. It needs no build.
 

@@ -470,6 +470,7 @@ class _Drain(threading.Thread):
                     for key in keys:
                         if self._stopping.is_set():
                             return
+                        context.renew(connection)
                         self._one(app, context, sites, db.database_name, jar, key)
             finally:
                 context.exit()

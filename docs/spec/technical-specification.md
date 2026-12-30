@@ -1018,6 +1018,7 @@ The opt-in backend `registry` moves the records of `portal_registry` to a durabl
 - **The data decides**, not the option: every process with `zoedb` reads a moved registry.
 - **The check.** The first read of a transaction compares the marker with the registry, so a copy without its rows raises `Unsupported`, and never reads as empty.
 - **The cache** of the process holds at most 16 namespaces for each storage. Its rows can be newer than the snapshot of the registry, never older.
+- **The request.** plone.registry 3 (Plone 6.2) keeps the settings that it read for the life of a request. A moved registry drops them at a rollback to a savepoint and at the end of the transaction.
 - **A write** raises the counter in the registry object, so plone.protect sees it, and two writes conflict and retry.
 - **The guard.** In a store with namespaces, a read of a stock registry calls `readCurrent` on the roots of its trees, which the move empties, so a write that began before a move conflicts. It returns at once when its marks of the current transaction still hold.
 - **The way back.** `move_back` loses nothing. Do it before you leave ZOE, downgrade `zoedb`, or copy or delete the site: a conversion, a zexp and a copy hold no row. Never undo a move back, nor the undo of a move: an undo gives back no row.

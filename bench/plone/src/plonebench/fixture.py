@@ -25,7 +25,9 @@ does not fill the disk. The fixture lives under
 the commit that ran it: raw since ADR 0041, zstd before. `equivalence.json`
 records that commit under `converted_at`. `zoe serve` reads every codec, so
 an older fixture still runs, but its records stay compressed: prepare it again
-with `--force` to measure raw records.
+with `--force` to measure raw records. `equivalence.json` also records the
+release of Plone of the site under `plone_release`, such as 6.2. A run on the
+eggs of another release refuses the fixture (`release_refusal`).
     digest-zeo.json, digest-zoe.json, equivalence.json
 
 The first run of the stack `relstorage` adds the store of RelStorage
@@ -67,6 +69,32 @@ def default_name(spec: corpus.SiteSpec, preset: str | None) -> str:
     return f"{preset or 'custom'}-{spec.digest()}"
 
 
+def plone_release() -> str | None:
+    """The release of Plone of the eggs, such as 6.2, or None without eggs."""
+    version = environment.eggs().get("Products.CMFPlone")
+    return None if version is None else ".".join(version.split(".")[:2])
+
+
+def release_refusal(target: Path) -> str | None:
+    """Tell why the eggs cannot run the site of the fixture `target`, or
+    return None. The site has the profiles and the catalog of the Plone that
+    built it. On another release it waits for its upgrade, and a run would
+    measure that site."""
+    eggs = plone_release()
+    record = json.loads((target / "equivalence.json").read_text())
+    built = record.get("plone_release")
+    if built is None and "converted_at" in record:
+        # Each build records its commit. Those that record no release built
+        # a site of Plone 6.1.
+        built = "6.1"
+    if None in (eggs, built) or built == eggs:
+        return None
+    return (
+        f"the site of the fixture {target.name} is of Plone {built}, and the eggs"
+        f" are of Plone {eggs}: `just bench plone prepare --force` builds it again"
+    )
+
+
 def compare(left: dict, right: dict) -> dict:
     """Compare two digests. Return the differences, at most 20."""
     differences = []
@@ -94,6 +122,9 @@ def prepare(
 ) -> Path:
     target = fixture_dir(name)
     if (target / "equivalence.json").exists() and not force:
+        refusal = release_refusal(target)
+        if refusal is not None:
+            raise SystemExit(f"plonebench: {refusal}")
         migrate(target / "store" / "zoe")
         print(f"plonebench: the fixture {name} exists; --force builds it again")
         return target
@@ -162,6 +193,7 @@ def prepare(
     equivalence = compare(left, right)
     equivalence["build_seconds"] = round(built, 1)
     equivalence["converted_at"] = environment.git("rev-parse", "HEAD")
+    equivalence["plone_release"] = plone_release()
     equivalence["store_bytes"] = {
         "filestorage": _size(target / "store" / "filestorage"),
         "blobstorage": _size(target / "store" / "blobstorage"),

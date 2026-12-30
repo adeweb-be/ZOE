@@ -82,6 +82,7 @@ from ZODB.POSException import POSKeyError, StorageSystemError
 from ZODB.utils import oid_repr
 from zope.component import getGlobalSiteManager
 from zope.component.interfaces import ISite
+from zope.globalrequest import getRequest
 from zope.interface import implementer
 from zope.lifecycleevent.interfaces import IObjectModifiedEvent
 from zope.processlifetime import DatabaseOpenedWithRoot
@@ -105,6 +106,8 @@ ATTEMPTS = collections.Counter()
 EVENTS = []
 # The titles of the objects that `reindexObject` read.
 TITLES = []
+# The request of each call of `reindexObject`.
+REQUESTS = []
 # The calls of `reindexObjectSecurity`: the path of the object.
 SECURITY = []
 # The ids of the objects whose `reindexObjectSecurity` fails.
@@ -171,6 +174,7 @@ class Content(SimpleItem):
         self.portal_catalog.count += 1
         CALLS.append(("/".join(self.getPhysicalPath()), tuple(idxs)))
         TITLES.append(self.title)
+        REQUESTS.append(getRequest())
 
     def reindexObjectSecurity(self):
         if self.getId() in SECURITY_FAILING:
@@ -217,6 +221,7 @@ def fresh(monkeypatch):
     ATTEMPTS.clear()
     EVENTS.clear()
     TITLES.clear()
+    REQUESTS.clear()
     SECURITY.clear()
     SECURITY_FAILING.clear()
     GATES.clear()
@@ -315,6 +320,18 @@ def test_each_key_leads_to_one_reindex_of_its_object_and_goes(db):
     assert CALLS[-1] == ("/site/doc-1", ("Title", "UID"))
     # The marker stays.
     assert marker(db) is not None
+
+
+def test_each_object_of_a_pass_has_a_request_of_its_own(db):
+    # Plone keeps values for the life of a request, and each object has a
+    # transaction of its own.
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    stage(db, "site/doc-1", "site/doc-2")
+    wait_for(lambda: not queued(db), "empty the queue")
+    first, second = REQUESTS
+    assert None not in (first, second)
+    assert first is not second
 
 
 def test_the_key_of_a_missing_oid_goes_with_a_log_line(db, caplog):

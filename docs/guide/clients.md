@@ -92,7 +92,7 @@ A Plone site with mount points has one database for each mount point. Serve each
 </zodb_db>
 ```
 
-The server then serves the storage names of both databases, for example `zoe serve --storage main=/var/lib/zoe/main --storage content=/var/lib/zoe/content`. Plone 6.1 does not ship `Products.ZODBMountPoint`. Add it to the eggs of the instance.
+The server then serves the storage names of both databases, for example `zoe serve --storage main=/var/lib/zoe/main --storage content=/var/lib/zoe/content`. Plone does not ship `Products.ZODBMountPoint`. Add it to the eggs of the instance: version 3.0 on Plone 6.2, version 2.0 on Plone 6.1.
 
 A pack of one database cannot see the references from the other databases. So pack each store of a site with mount points without garbage collection (see [Pack](pack.md)).
 
