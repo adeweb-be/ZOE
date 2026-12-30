@@ -459,19 +459,15 @@ class _Drain(threading.Thread):
 
         with _connection(self.root) as connection:
             context = _Context()
-            app = context.enter(connection)
+            context.enter(connection)
             try:
-                # A key in none of these sites starts a new search, which
-                # tells the errors.
-                sites = _sites_at(app, self._paths, {})
                 for db, keys in work:
                     _wait_for(db.storage, db.storage.kv_generation(NAMESPACE))
                     jar = connection.get_connection(db.database_name)
                     for key in keys:
                         if self._stopping.is_set():
                             return
-                        context.renew(connection)
-                        self._one(app, context, sites, db.database_name, jar, key)
+                        self._one(context, connection, db.database_name, jar, key)
             finally:
                 context.exit()
 
@@ -573,10 +569,10 @@ class _Drain(threading.Thread):
             self._found = None
         return _content(app, sites, jar, key)
 
-    def _one(self, app, context, sites, name, jar, key):
+    def _one(self, context, connection, name, jar, key):
         """Reindex the object of `key` of the database `name`, or its
         security for a security key, and delete the key, in a transaction
-        of its own."""
+        and with a request of its own."""
         from Acquisition import aq_base
         from zope.event import notify
         from zope.lifecycleevent import ObjectModifiedEvent
@@ -585,6 +581,10 @@ class _Drain(threading.Thread):
         _begin()
         queue = zoe.kv.Namespace(jar, "durable", NAMESPACE)
         try:
+            app = context.renew(connection)
+            # A key in none of these sites starts a new search, which tells
+            # the errors.
+            sites = _sites_at(app, self._paths, {})
             try:
                 obj, site = self._content(app, sites, jar, key)
             except _Skip as skip:

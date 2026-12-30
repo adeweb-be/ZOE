@@ -106,7 +106,8 @@ ATTEMPTS = collections.Counter()
 EVENTS = []
 # The titles of the objects that `reindexObject` read.
 TITLES = []
-# The request of each call of `reindexObject`.
+# The request of each call of `reindexObject`, and the one that the object
+# acquires.
 REQUESTS = []
 # The calls of `reindexObjectSecurity`: the path of the object.
 SECURITY = []
@@ -174,7 +175,7 @@ class Content(SimpleItem):
         self.portal_catalog.count += 1
         CALLS.append(("/".join(self.getPhysicalPath()), tuple(idxs)))
         TITLES.append(self.title)
-        REQUESTS.append(getRequest())
+        REQUESTS.append((getRequest(), self.REQUEST))
 
     def reindexObjectSecurity(self):
         if self.getId() in SECURITY_FAILING:
@@ -329,9 +330,11 @@ def test_each_object_of_a_pass_has_a_request_of_its_own(db):
     wait_for(lambda: marker(db) is not None, "write the marker")
     stage(db, "site/doc-1", "site/doc-2")
     wait_for(lambda: not queued(db), "empty the queue")
-    first, second = REQUESTS
+    (first, of_first), (second, of_second) = REQUESTS
     assert None not in (first, second)
     assert first is not second
+    assert of_first is first
+    assert of_second is second
 
 
 def test_the_key_of_a_missing_oid_goes_with_a_log_line(db, caplog):
