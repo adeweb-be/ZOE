@@ -5,7 +5,7 @@
   FileStorage, `zoe convert` of the packed file, and equal digests of the
   two stores. The FileStorage holds no history of its build: its records
   are its live objects, and zoe convert copies only these.
-- `small` keeps the stock catalog of Plone 6.1: no generic index or
+- `small` keeps the stock catalog of Plone 6.2: no generic index or
   metadata column.
 - The digest walks a store larger than the object cache, and keeps the
   cache near its target size. The test runs digest.py on the ZEO store of
@@ -49,7 +49,7 @@ SCRIPTS = Path(__file__).resolve().parent / "scripts"
 # The target size of the object cache of the digest of `small`.
 CACHE = 1_000
 
-# The catalog of a Plone 6.1 site with plone.app.contenttypes,
+# The catalog of a Plone 6.2 site with plone.app.contenttypes,
 # plonetheme.barceloneta and plone.restapi.
 STOCK_INDEXES = {
     "Creator",

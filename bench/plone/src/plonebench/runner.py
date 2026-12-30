@@ -181,7 +181,9 @@ def run(options: RunOptions) -> Path:
         raise SystemExit(
             f"plonebench: no fixture {options.fixture}: run `just bench plone prepare`"
         )
-    refusal = stack.split_merges_refusal(config, options.settings)
+    refusal = fixture.release_refusal(fixture_dir)
+    if refusal is None:
+        refusal = stack.split_merges_refusal(config, options.settings)
     if refusal is None and options.profile is not None:
         refusal = stack.profile_refusal(config)
     if refusal is not None:

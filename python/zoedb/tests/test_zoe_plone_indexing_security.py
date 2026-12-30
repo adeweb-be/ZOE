@@ -33,10 +33,11 @@ from OFS.SimpleItem import SimpleItem
 from Products.PluginIndexes.FieldIndex.FieldIndex import FieldIndex
 from Products.PluginIndexes.KeywordIndex.KeywordIndex import KeywordIndex
 from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
-from ZODB.POSException import MountedStorageError, POSKeyError
+from ZODB.POSException import ConflictError, MountedStorageError, POSKeyError
 from ZODB.utils import z64
 from zope.component import getGlobalSiteManager, getUtility
 from zope.component.interfaces import ISite
+from zope.globalrequest import getRequest
 from zope.interface import Interface, implementer
 
 import zoe
@@ -577,3 +578,31 @@ def test_the_searches_of_one_connection_follow_the_keys(db):
     finally:
         manager.abort()
         connection.close()
+
+
+def test_each_try_of_a_batch_has_a_request_of_its_own(db):
+    # Plone keeps values for the life of a request, such as the settings of
+    # the registry. A batch must not read those of an older snapshot.
+    requests = []
+
+    class Watched(indexing.Indexer):
+        def _begin(self, tm, connection):
+            super()._begin(tm, connection)
+            requests.append(getRequest())
+            if len(requests) == 1:
+                raise ConflictError("the first try fails")
+
+    with save(db) as site:
+        for name in ("one", "two", "three"):
+            add(site, name)
+    connection = db.open()
+    try:
+        indexer = Watched(connection.root()["Application"]["site"], batch_size=1)
+    finally:
+        connection.close()
+    indexer.run()
+    assert queued(db) == []
+    assert len(requests) >= 4
+    assert None not in requests
+    assert len({id(request) for request in requests}) == len(requests)
+    assert getRequest() is None

@@ -14,7 +14,7 @@ import weakref
 
 from Acquisition import aq_base
 from BTrees.OOBTree import OOBTree
-from plone.registry.registry import _Records
+from plone.registry.registry import _get_request_cache, _Records
 from ZODB.POSException import ReadConflictError, Unsupported
 from ZODB.utils import oid_repr
 
@@ -404,6 +404,16 @@ class _State:
         self.decoded.clear()
         self.fields.clear()
         self.names.clear()
+        _clear_request(self.registry)
+
+
+def _clear_request(registry):
+    """Drop the values of `registry` that plone.registry keeps in the
+    request. They outlive a rollback and the end of the transaction. This
+    loads no object."""
+    cache = _get_request_cache(registry)
+    if cache is not None:
+        cache.clear()
 
 
 class _Transaction(Observer):
@@ -451,6 +461,8 @@ class _Transaction(Observer):
             state.forget()
 
     def end(self):
+        for state in self.states.values():
+            _clear_request(state.registry)
         self.states.clear()
         if _transactions.get(self._jar) is self:
             del _transactions[self._jar]

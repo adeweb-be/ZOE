@@ -24,7 +24,7 @@ import random
 from dataclasses import dataclass, field
 from statistics import NormalDist
 
-# The workflow of Documents, News Items and Folders in a Plone 6.1 site.
+# The workflow of Documents, News Items and Folders in a Plone 6.2 site.
 PUBLISHED = "published"
 PRIVATE = "private"
 PENDING = "pending"
@@ -158,7 +158,7 @@ OPTIONAL_FIELDS = (
 )
 
 # A site of about 250,000 items in the shape of a real Plone site, with
-# the stock types of Plone 6.1. The shape is a decision of the human:
+# the stock types of Plone 6.2. The shape is a decision of the human:
 #
 #     depth 1   240 Folders: the units
 #     depth 2   750 Folders, about 3 in each unit

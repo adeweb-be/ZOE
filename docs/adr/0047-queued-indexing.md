@@ -30,7 +30,7 @@ The processor writes one key for each operation in `zoe.plone.indexing:<oid of t
 
 ### 3. The indexer
 
-- `Indexer` uses its own connection and transaction manager, the system user, a `Testing.makerequest` request and the site as local site. It closes the connection when `run()` ends. The run of a thread uses the connection of the thread (section 4).
+- `Indexer` uses its own connection and transaction manager, the system user, a `Testing.makerequest` request and the site as local site. Each try of a batch has a request of its own (amendment of ZOE-658): Plone keeps values for the life of a request, and plone.registry 3 (Plone 6.2) keeps the settings there, so a batch would read those of an older snapshot. It closes the connection when `run()` ends. The run of a thread uses the connection of the thread (section 4).
 - Coalescing keeps one entry for each path: the union of the indexes, or all indexes when one operation is an index, an unindex or a reindex of all. A path resolves to an object that has `reindexObject`.
 - The wait for the generation fails as a `TransientError` after 10 s. On a `DemoStorage` the indexer does not wait.
 - A `TransientError`: abort, pause 0.1, 0.2, 0.4, then 0.8 s; after 5 tries `run()` raises it, and the keys stay.

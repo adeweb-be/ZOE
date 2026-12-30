@@ -11,8 +11,8 @@ let
   dagger = inputs.dagger.packages.${pkgs.stdenv.hostPlatform.system}.dagger;
 
   # Put only the versioned interpreter names on PATH, so that the four
-  # builds do not collide. python3 is 3.13, the newest version that
-  # Plone 6.1 supports.
+  # builds do not collide. python3 is 3.13, the interpreter of the Plone
+  # instances.
   pythons = pkgs.runCommand "zoe-pythons" { } ''
     mkdir -p $out/bin
     ln -s ${pkgs.python312}/bin/python3.12 $out/bin/python3.12

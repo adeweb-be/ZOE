@@ -481,11 +481,11 @@ def interpreter(config: StackConfig) -> Path:
 
 
 def zope_serve_script() -> Path:
-    found = sorted(
+    found = [
         path
         for path in egg_paths("Zope-*")
         if (path / "Zope2" / "Startup" / "serve.py").exists()
-    )
+    ]
     if not found:
         raise FileNotFoundError(
             "no Zope egg under target/plone/eggs: run `just plone zeo build`"
@@ -495,11 +495,14 @@ def zope_serve_script() -> Path:
 
 def egg_paths(pattern: str) -> list[Path]:
     """The eggs of the buildout scenarios that match `pattern`. Buildout
-    puts them in target/plone/eggs, or in a subdirectory per Python ABI
-    such as eggs/cp313."""
+    puts them in a subdirectory of target/plone/eggs for each layout and
+    each Python ABI, such as eggs/v5/cp313. The eggs of an older buildout
+    can stay beside it, in eggs/cp313: they come first."""
     eggs = PLONE / "eggs"
-    return [Path(p) for p in glob.glob(str(eggs / pattern))] + [
-        Path(p) for p in glob.glob(str(eggs / "*" / pattern))
+    return [
+        Path(path)
+        for below in ("", "*", "*/*")
+        for path in sorted(glob.glob(str(eggs / below / pattern)))
     ]
 
 

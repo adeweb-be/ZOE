@@ -1,6 +1,6 @@
 # zoedb
 
-ZOE, the Zope Object Engine: a ZODB storage written in Rust, for Plone 6.1
+ZOE, the Zope Object Engine: a ZODB storage written in Rust, for Plone 6.2
 and later. The import name is `zoe`. The `plone` extra adds `zoe.plone`,
 and `msgpack` for a ZEO client of `zoe serve`.
 

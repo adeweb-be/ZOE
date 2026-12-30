@@ -1,4 +1,4 @@
-//! The tables of the words of the lexicon `plone_lexicon` of Plone 6.1.
+//! The tables of the words of the lexicon `plone_lexicon` of Plone 6.2.
 //!
 //! `plone_table.py` generates this file with CPython 3.13
 //! (Unicode 15.1.0) and Unidecode 1.4.0.

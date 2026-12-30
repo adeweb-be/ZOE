@@ -31,6 +31,7 @@ from plone.app.testing import (
     logout,
     setRoles,
 )
+from plone.registry.interfaces import IRegistry
 from plone.testing import zope as zope_testing
 from Products.CMFCore.CatalogTool import CatalogTool
 from Products.CMFCore.indexing import PortalCatalogProcessor
@@ -330,6 +331,33 @@ class TestIndexer(IndexingTestCase):
         for size in (0, -1, 1.5, "2"):
             with self.assertRaises(ValueError):
                 indexing.Indexer(self.portal, batch_size=size)
+
+    def test_a_batch_reads_a_setting_that_changed_after_the_last_batch(self):
+        # Plone keeps the settings that it read for the life of a request.
+        portal = self.portal
+        for n in range(3):
+            portal.invokeFactory("Document", f"doc-{n}", title=f"D {n}")
+        transaction.commit()
+        db = portal._p_jar.db()
+        setting = "plone.site_title"
+        seen = []
+
+        def change(site):
+            site.portal_registry[setting] = "After"
+
+        class Window(indexing.Indexer):
+            def _begin(self, tm, connection):
+                super()._begin(tm, connection)
+                seen.append(getUtility(IRegistry)[setting])
+                if len(seen) == 1:
+                    assert in_thread(db, change) is None
+
+        indexer = Window(portal, batch_size=1)
+        indexer.run()
+        transaction.begin()
+        self.assertGreater(len(seen), 2)
+        self.assertNotEqual(seen[0], "After")
+        self.assertEqual(set(seen[1:]), {"After"})
 
     def test_a_security_change_reaches_a_document_that_the_queue_holds(self):
         # Documents have no workflow, so a Document takes the View of its

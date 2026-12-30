@@ -461,12 +461,14 @@ plone scenario="zoe" command="start" *args:
         exit 2
     fi
     unset admin
-    # zc.buildout runs on CPython 3.13, the newest version that Plone 6.1
-    # supports. The recipe makes its environment once.
+    # zc.buildout runs on CPython 3.13. The recipe makes its environment
+    # again when plone/requirements.txt changed: a release of Plone needs
+    # the zc.buildout that it pins.
     venv="$target/venv"
-    if [ ! -x "$venv/bin/buildout" ]; then
-        uv venv --python 3.13 "$venv"
+    if ! cmp -s plone/requirements.txt "$venv/requirements.txt"; then
+        uv venv --clear --python 3.13 "$venv"
         uv pip install --python "$venv/bin/python" -r plone/requirements.txt
+        cp plone/requirements.txt "$venv/requirements.txt"
     fi
     just _zoedb
     # A link in the develop eggs of the scenario points to the zoedb of the

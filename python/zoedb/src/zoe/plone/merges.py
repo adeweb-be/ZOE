@@ -69,7 +69,7 @@ The overrides are a JSON object with these keys, each optional:
 
 The overrides of the profile ``zoe.plone:default`` set ``folder_orders``
 and ``split_merges`` to ``on``, and switch on the entries of the two
-Dexterity container classes of stock Plone 6.1:
+Dexterity container classes of stock Plone 6.2:
 ``plone.app.contenttypes.content.Folder`` and
 ``Products.CMFPlone.Portal.PloneSite``. These entries keep their derived
 fields, so ``modification_date`` takes ``max``. So the profile alone gives
@@ -151,7 +151,7 @@ SITE_SWITCHES = {
 #: The name of the root of the database that keeps the modes of
 #: ``folder_orders``.
 SITE_MODES = SITE_SWITCHES["folder_orders"]
-#: The Dexterity container classes of stock Plone 6.1, whose entries the
+#: The Dexterity container classes of stock Plone 6.2, whose entries the
 #: overrides of the profile ``zoe.plone:default`` switch on.
 CONTAINERS = (
     "plone.app.contenttypes.content.Folder",

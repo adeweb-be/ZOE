@@ -230,14 +230,18 @@ def add_site(app, site_id, extension_ids=()):
 @contextlib.contextmanager
 def opened(db):
     """Yield the Zope root of a new connection of `db` and its transaction
-    manager, a manager of its own. Abort and close the connection at the
-    end."""
+    manager, a manager of its own. The connection has a request of its own,
+    as in Zope. Abort and close the connection at the end."""
     manager = transaction.TransactionManager()
     connection = db.open(transaction_manager=manager)
+    request = getRequest()
     try:
         manager.begin()
-        yield connection.root()["Application"], manager
+        app = connection.root()["Application"]
+        setRequest(makerequest(app).REQUEST)
+        yield app, manager
     finally:
+        setRequest(request)
         manager.abort()
         connection.close()
 

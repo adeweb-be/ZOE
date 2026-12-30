@@ -693,15 +693,13 @@ class Indexer:
         context = _Context()
         applied = 0
         try:
-            app = context.enter(connection)
-            site = app.unrestrictedTraverse(self._path)
-            context.site(site)
+            site = context.enter(connection).unrestrictedTraverse(self._path)
             # The connection of the catalog: the connection of the root
             # database, or its connection to the mounted database.
             jar = aq_base(aq_base(site).portal_catalog)._p_jar
             batches = 0
             while self._max_batches is None or batches < self._max_batches:
-                count = self._apply_batch(app, site, jar, tm)
+                count = self._apply_batch(context, connection, jar, tm)
                 if not count:
                     break
                 applied += count
@@ -714,11 +712,14 @@ class Indexer:
             context.exit()
         return applied
 
-    def _apply_batch(self, app, site, jar, tm):
-        """Apply one batch, again after a transient error. Return the
-        number of keys of the batch."""
+    def _apply_batch(self, context, connection, jar, tm):
+        """Apply one batch, again after a transient error. Each try has a
+        request of its own. Return the number of keys of the batch."""
         for attempt in range(TRIES):
             try:
+                app = context.renew(connection)
+                site = app.unrestrictedTraverse(self._path)
+                context.site(site)
                 return self._batch(app, site, jar, tm)
             except TransientError:
                 tm.abort()
@@ -1228,16 +1229,26 @@ class _Context:
             newSecurityManager,
         )
         from AccessControl.SpecialUsers import system
-        from Testing.makerequest import makerequest
         from zope.component.hooks import getSite
-        from zope.globalrequest import getRequest, setRequest
+        from zope.globalrequest import getRequest
 
         self._site = getSite()
         self._request = getRequest()
         self._security = getSecurityManager()
+        app = self.renew(connection)
+        newSecurityManager(None, system)
+        return app
+
+    def renew(self, connection):
+        """Set a new request, and return the Zope root of `connection` with
+        it. Plone keeps values for the life of a request, such as the
+        settings of the registry. So a worker with more than one
+        transaction gives each of them a request of its own."""
+        from Testing.makerequest import makerequest
+        from zope.globalrequest import setRequest
+
         app = makerequest(connection.root()["Application"])
         setRequest(app.REQUEST)
-        newSecurityManager(None, system)
         return app
 
     def site(self, site):

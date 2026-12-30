@@ -3945,7 +3945,7 @@ uri = [
 [package.metadata]
 requires-dist = [
     { name = "msgpack", marker = "extra == 'plone'", specifier = ">=1" },
-    { name = "products-cmfplone", marker = "extra == 'plone'", specifier = ">=6.1" },
+    { name = "products-cmfplone", marker = "extra == 'plone'", specifier = ">=6.2" },
     { name = "zconfig", specifier = ">=4" },
     { name = "zodb", specifier = ">=6" },
     { name = "zodburi", marker = "extra == 'uri'", specifier = ">=3" },

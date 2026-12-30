@@ -118,6 +118,7 @@ A record holds a field of plone.registry and a value that can be a tuple, a set,
 - The cache keeps the rows of a namespace as bytes, with a label: the counter of their marker. A view whose registry has a counter at or below the label takes the cached rows; else it scans. A transaction takes the rows once, at its first read, and keeps them to its end, with its own writes over them.
 - The cache is per storage (through a weak reference) and per namespace. A scan that sees the generation change scans again. After 3 tries, it raises `ConflictError`, and Zope retries the request. A scan fills the cache only when its label is above the cached label. The namespace read least recently goes first.
 - Each write changes the counter of the registry object, so ZODB invalidates it in each connection. While nobody writes it, a request makes no storage call for it.
+- plone.registry 3 (Plone 6.2) keeps the settings that it read for the life of a request. They outlive a rollback to a savepoint, an abort and a commit. A moved registry drops them at each of the three, so a read after it gives the stored setting (amendment of ZOE-658). The stock trees keep the stock behaviour.
 - A connection at a past time (`db.open(at=...)`) reads the current rows too. A read after the end of a transaction, as in an after-commit hook, joins nothing. An in-place change of a value is not written, as with the stock trees.
 
 #### B5. `move`, `move_back`, `copy_rows` and `reset`

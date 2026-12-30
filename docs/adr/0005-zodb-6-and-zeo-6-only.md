@@ -2,4 +2,4 @@
 
 Status: merged into ADR 0006 (Decision, "ZODB, ZEO and Plone").
 
-ZOE targets ZODB 6.0 or later and ZEO 6.0 or later, which means Plone 6.1 or later. [ADR 0006](0006-python-and-platform-targets.md) holds the decision.
+ZOE targets ZODB 6.0 or later, ZEO 6.0 or later and Plone 6.2 or later. [ADR 0006](0006-python-and-platform-targets.md) holds the decision.

@@ -5,7 +5,7 @@
 //! - `clause`: the text clause, its codec, and the replies of `text_query`
 //!   and `text_info`.
 //! - `analysis`: the analyzer of the enhanced mode.
-//! - `lexicon`: the words of the lexicon `plone_lexicon` of Plone 6.1, of
+//! - `lexicon`: the words of the lexicon `plone_lexicon` of Plone 6.2, of
 //!   the compatibility mode, with its tables in `plone_table.rs`, which
 //!   `plone_table.py` generates.
 //! - `index`: the tantivy index of a catalog, its directory and its maps.
