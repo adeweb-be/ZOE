@@ -178,7 +178,7 @@ def write_result(directory, stack: str, ok: int, server_resources: dict):
     directory.mkdir()
     result = {
         "run_id": f"run-edit-{stack}",
-        "stack": {"stack": {"name": stack}, "settings": {}},
+        "stack": {"stack": {"name": stack, "section": stack}, "settings": {}},
         "scenario": {
             "name": "edit",
             "description": "Editors save documents.",

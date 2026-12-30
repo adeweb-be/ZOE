@@ -194,6 +194,10 @@
     margin-right: 6px; vertical-align: baseline;
   }
   .tag + .tag::before { content: ", "; color: var(--text-2); font-weight: 400; }
+  .limits { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 16px 0; }
+  .limits h3 { margin-bottom: 8px; }
+  .limits ul { margin: 0; padding-left: 20px; max-width: 80ch; }
+  .limits li + li { margin-top: 6px; }
   .reproduce { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
   .reproduce pre { background: var(--bg); }
   footer { margin-top: 24px; font-size: 0.85rem; color: var(--text-2); }
@@ -206,6 +210,7 @@
     <p class="lead">The published results of ZOE, the Zope Object Engine, against ZEO 6, FileStorage and RelStorage. Each table shows the numbers of one result document. The page rounds them to three significant digits, scales their units (seconds to milliseconds, shares to percent) and computes the ratio of each B5 number to zeo, or to filestorage in a document without zeo; the documents hold the full values. The results are numbers from a synthetic corpus.</p>
     <nav class="toc" aria-label="Sections">
       <a href="#plone">Plone end-to-end</a>
+      <a href="#limits">Limits of these results</a>
       <a href="#native">Native gate</a>
       <a href="#versus">FileStorage and RelStorage</a>
       <a href="#client">Client benchmark</a>
@@ -227,6 +232,17 @@
   <section class="family" id="plone" hidden>
     <h2>Plone end-to-end (B5)</h2>
     <p class="note">Locust against a Plone site: each simulated user waits for its response before its next operation. Each stack runs the same Plone on the same machine. Each fixture has a result for the storages behind a server, and one for the storages in the process of Zope.</p>
+    <div class="limits" id="limits">
+      <h3>Limits of these results</h3>
+      <ul>
+        <li>Each case ran once, on a laptop. In the runs of ZOE <code>dc6348c0317c</code>, the laptop slowed itself down from heat during every Plone run. Small gaps may not be real.</li>
+        <li>The test users never pause between actions. Most of the gain on saves comes from fewer save conflicts, not from faster storage.</li>
+        <li>With the three options (the backends <code>indexing</code>, <code>locking</code> and <code>catalog</code> of <code>zoe.plone</code>), the search index updates shortly after a save, not during it.</li>
+        <li>ZOE as a storage alone (<code>zoe</code> and <code>zoe-native</code>) includes a small ZOE add-on for Plone that avoids some conflicts when creating pages.</li>
+        <li>In one run of ZOE <code>dc6348c0317c</code>, three visits to public pages ended at the login form. This is fixed in a later version.</li>
+        <li>The results of ZOE <code>87bb3e905f17</code> and <code>dc6348c0317c</code> are for Plone 6.1.5.</li>
+      </ul>
+    </div>
     <div id="plone-body"></div>
   </section>
 
