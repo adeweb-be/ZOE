@@ -1004,7 +1004,7 @@ In stock Plone, a save writes the catalog too, so saves of different objects con
 
 - **No operation is lost, and none applies twice.** The keys commit or abort with the save, and the transaction that applies them deletes them. It reads the newest state of each object, so the order does not change the result.
 - **One indexer for each site.** Each Zope process has a thread for each of its databases. The thread that holds the lease of a site applies its queue. A commit wakes it, also one of another process.
-- **The window.** Until the indexer commits, listings and searches show the site before the save, rights included. A page that reads the object shows the save. The next request of the user who saved waits until the commit of the indexer, at most 2 s.
+- **The window.** Until the indexer commits, listings and searches show the site before the save. But a search with the rights of the user leaves out an entry whose object is gone, or that the user may not view any more. A page that reads the object shows the save. The next request of the user who saved waits until the commit of the indexer, at most 2 s.
 - **Outside the queue.** A search in the transaction of a save does not see that save. A direct call of the catalog API still writes the catalog.
 - **The failures.** A failed operation waits, and the others go on. After 5 failures it leaves the queue, until `retry_failed`. An object that does not load is a failure, and keeps its entry.
 - **Without KV namespaces**, as on a stock ZEO client, a save writes the catalog.
@@ -1038,7 +1038,7 @@ A site turns retrieval on with the profile `zoe.plone:vectors`. Then `@search` o
 - **The way back.** `zoe.plone:vectors-uninstall` removes the policy and the layer, and the follower drops the vectors (ADR 0071, section 7).
 - **`@search`.** A request with neither `mode` nor `return` gets the stock service, unchanged. The modes `vector` and `hybrid` take the text of `SearchableText`. `return=passages` gives at most 3 passages for each item. Only the mode `vector` gives an item a score.
 - **The security.** The service calls `searchResults` as the stock service does. So `allowedRolesAndUsers`, and `effectiveRange` unless the user may see inactive content, filter the rows before the ranking, in every mode. The vector clause goes to the hook of `Catalog.search` in a context variable. The hook takes it once, and only for `portal_catalog`, so no other search gets it. A passage is a part of `SearchableText`, so a user who finds an item can read in it a field that a read permission hides on the item.
-- **A limit of queued indexing.** Until the indexer applies a save, `@search` uses the rights of before the save, as `searchResults` does. The content tools of the MCP server drop such a row.
+- **The window of queued indexing.** Until the indexer applies a save, `@search` ranks with the rights of before the save. Then it leaves out each item that the user may not view any more, as `searchResults` does. The content tools of the MCP server drop each row with a pending operation.
 - **The failures.** When the vector side fails, the mode `hybrid` gives the text side alone. When the mirror does not take the plan, the modes `hybrid` and `bm25` run the stock search, without passages. The response gives the reason in `degraded`, in the mode `bm25` only with `return=passages`. The mode `vector` has no other path: it answers 503 with a fixed text, and the cause goes to the log. After a `ReadConflictError`, Zope retries the request.
 
 ## Async and free-threading

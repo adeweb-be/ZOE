@@ -14,6 +14,9 @@ In each race, a batch takes its snapshot, then a save changes the security
 of the folder, then the batch commits an item that it read before the
 save. The save does not see the item in the catalog. The next batch must
 still give the item the security of the folder.
+
+The last tests search the catalog as an anonymous visitor, while an
+operation waits for the indexer (`zoe.plone.access`).
 """
 
 import contextlib
@@ -23,6 +26,7 @@ import types
 import pytest
 import transaction
 import ZODB
+from AccessControl.SecurityManagement import noSecurityManager
 from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
@@ -37,7 +41,7 @@ from zope.interface import Interface, implementer
 
 import zoe
 import zoe.kv
-from zoe.plone import indexing
+from zoe.plone import access, indexing
 
 SECURITY = "allowedRolesAndUsers"
 STATE = "review_state"
@@ -45,6 +49,7 @@ FOLDER = "/site/folder"
 ITEM = "/site/folder/item"
 
 # The operations of the queue of CMFCore.
+UNINDEX = -1
 REINDEX = 0
 INDEX = 1
 
@@ -67,8 +72,8 @@ class StockProcessor:
 
 
 class IndexQueue:
-    """The indexing queue of CMFCore, for the operations `INDEX` and
-    `REINDEX`."""
+    """The indexing queue of CMFCore, for the operations `INDEX`,
+    `REINDEX` and `UNINDEX`."""
 
     def getState(self):
         return QUEUE[:]
@@ -94,6 +99,8 @@ class IndexQueue:
         for op, obj, idxs, metadata in QUEUE:
             if op == INDEX:
                 processor.index(obj, idxs)
+            elif op == UNINDEX:
+                processor.unindex(obj)
             else:
                 processor.reindex(obj, idxs, update_metadata=metadata)
         QUEUE.clear()
@@ -153,6 +160,13 @@ class Catalog(SimpleItem):
             obj, path_of(obj), idxs=list(idxs), update_metadata=update_metadata
         )
 
+    def uncatalog_object(self, path):
+        self._catalog.uncatalogObject(path)
+
+    def searchResults(self):
+        """Search with the rights of an anonymous visitor."""
+        return self._catalog.searchResults({SECURITY: ["Anonymous"]})
+
     def unrestrictedSearchResults(self, path):
         SEARCHES.append(path)
         return [
@@ -180,8 +194,17 @@ class Content(Folder):
     def allowedRolesAndUsers(self):
         return list(self.shown or self.inherited)
 
+    @property
+    def _View_Permission(self):
+        """The roles with the permission View. An item without tokens of its
+        own takes them from its container."""
+        return tuple(self.shown or self.inherited)
+
     def indexObject(self):
         QUEUE.append((INDEX, self, [], 1))
+
+    def unindexObject(self):
+        QUEUE.append((UNINDEX, self, [], 1))
 
     def reindexObject(self, idxs=(), update_metadata=1):
         QUEUE.append((REINDEX, self, list(idxs), update_metadata))
@@ -206,6 +229,7 @@ def backend(monkeypatch):
         },
         ".interfaces": {"IPortalCatalogQueueProcessor": IProcessor},
         ".utils": {"getToolByName": getattr},
+        ".CatalogTool": {"CatalogTool": Catalog},
     }
     for name, names in modules.items():
         module = types.ModuleType(f"Products.CMFCore{name}")
@@ -423,3 +447,133 @@ def test_uninstall_gives_the_stock_merge_back():
     assert IndexQueue.optimize is not STOCK_OPTIMIZE
     indexing.uninstall()
     assert IndexQueue.optimize is STOCK_OPTIMIZE
+
+
+def published(db):
+    """Give the site a public folder with two items that take the tokens of
+    the folder, and run the indexer."""
+    with save(db) as site:
+        add(site, "folder", inherited=["Anonymous"])
+        add(site["folder"], "item")
+        add(site["folder"], "other")
+    run(db)
+
+
+@contextlib.contextmanager
+def visitor(db):
+    """Yield the search of an anonymous visitor, on a snapshot of its own. It
+    gives paths."""
+    noSecurityManager()
+    manager = transaction.TransactionManager()
+    connection = db.open(transaction_manager=manager)
+    catalog = connection.root()["Application"]["site"].portal_catalog
+    try:
+        yield lambda: sorted(
+            catalog._catalog.paths[brain.getRID()] for brain in catalog.searchResults()
+        )
+    finally:
+        manager.abort()
+        connection.close()
+
+
+def seen(db):
+    """Return the paths that a new visitor finds."""
+    with visitor(db) as search:
+        return search()
+
+
+def access_keys(db, flavour="durable", prefix=access.WAITING):
+    """Return the paths of the access keys of a namespace."""
+    with db.transaction() as conn:
+        oid = conn.root()["Application"]["site"].portal_catalog._p_oid
+        pairs = zoe.kv.Namespace(conn, flavour, prefix + oid.hex()).scan()
+        return sorted({path.decode() for _key, path in pairs})
+
+
+OTHER = "/site/folder/other"
+
+
+def test_a_visitor_does_not_find_the_items_of_a_folder_that_closes(db):
+    published(db)
+    assert seen(db) == [FOLDER, ITEM, OTHER]
+    with visitor(db) as before:
+        with save(db) as site:
+            close(site["folder"])
+        with visitor(db) as during:
+            run(db)
+            # The key left the queue after the snapshot of this visitor.
+            assert access_keys(db) == []
+            assert during() == []
+        # The folder was public in this snapshot.
+        assert before() == [FOLDER, ITEM, OTHER]
+    assert seen(db) == []
+
+
+def test_a_visitor_does_not_find_an_item_that_is_gone(db):
+    published(db)
+    with save(db) as site:
+        site["folder"]["item"].unindexObject()
+        IndexQueue().process()
+        site["folder"]._delObject("item")
+    assert access_keys(db) == [ITEM]
+    assert seen(db) == [FOLDER, OTHER]
+    run(db)
+    assert seen(db) == [FOLDER, OTHER]
+    assert access_keys(db) == []
+    assert access_keys(db, "ephemeral", access.DONE) == [ITEM]
+
+
+def test_an_add_and_an_edit_write_no_access_key(db):
+    published(db)
+    with save(db) as site:
+        add(site["folder"], "new")
+        site["folder"]["new"].reindexObjectSecurity()
+        site["folder"]["item"].reindexObject()
+        site["folder"]["other"].reindexObject(idxs=[STATE])
+    assert access_keys(db) == []
+
+
+def test_a_visitor_keeps_the_entry_of_an_item_that_stays_public(db):
+    published(db)
+    with save(db) as site:
+        site["folder"].reindexObjectSecurity()
+    assert access_keys(db) == [FOLDER, ITEM, OTHER]
+    assert seen(db) == [FOLDER, ITEM, OTHER]
+
+
+def test_the_highest_paths():
+    paths = {"/a/b", "/a/b/c", "/a/b-c", "/a/b/c/d", "/a/bc", "/b", "/a/b.c/d"}
+    assert access.highest(paths) == ["/a/b-c", "/a/b.c/d", "/a/b", "/a/bc", "/b"]
+    assert access.highest([]) == []
+
+
+def test_the_searches_of_one_connection_follow_the_keys(db):
+    published(db)
+    noSecurityManager()
+    manager = transaction.TransactionManager()
+    connection = db.open(transaction_manager=manager)
+    catalog = connection.root()["Application"]["site"].portal_catalog
+
+    def found():
+        manager.begin()
+        return sorted(
+            catalog._catalog.paths[brain.getRID()] for brain in catalog.searchResults()
+        )
+
+    try:
+        everything = [FOLDER, ITEM, OTHER]
+        assert found() == everything
+        for _ in range(2):
+            with save(db) as site:
+                close(site["folder"])
+            assert found() == found() == []
+            run(db)
+            assert found() == []
+            with save(db) as site:
+                site["folder"].inherited = ["Anonymous"]
+                site["folder"].reindexObjectSecurity()
+            run(db)
+            assert found() == found() == everything
+    finally:
+        manager.abort()
+        connection.close()

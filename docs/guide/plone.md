@@ -111,6 +111,8 @@ You can turn `locking` on and off while checkouts are open.
 
 With `indexing`, each Zope process starts a thread for each of its databases. The thread applies the queue of each site whose catalog is in that database. One process holds the lease of a site at a time. A commit wakes the thread. A save shows in the navigation, the folder views, the collections, the searches and `uuidToObject` after its batch. A page that reads the object shows the save at once. The user who saved waits for the batch at the next request, at most 2 seconds, so that user sees the save.
 
+A listing or a search never waits for the batch to hide an item. When an item is deleted, or a user may not view it any more, the listings and the searches of that user leave it out from the commit of the save on. An unrestricted search of an add-on gives the entries of the catalog as they are.
+
 The session cookie `zoe.indexing` tells that request what to wait for. It holds the oid of the catalog, the key of the last operation, the name of the database and the path of the site, and no data of the user. It has the attributes `HttpOnly` and `SameSite=Lax`, and the next request expires it.
 
 In the Plone end-to-end benchmark on the small fixture, at 4 and 16 users, each edit succeeded at its first attempt, against 80 to 85 % on ZEO. The indexer applied each operation within 0.53 seconds of its save.

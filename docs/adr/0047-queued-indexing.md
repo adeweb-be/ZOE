@@ -1,6 +1,6 @@
 # 0047. Queued indexing: a save writes its catalog operations to a durable namespace, and one indexer applies them
 
-Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)"). Amended by ZOE-452: the waits between the tries of a failed operation, and the way back into the queue ("Amendment (ZOE-452)"). Amended by ZOE-481: the operation of a path that fails without a key in its batch ("Amendment (ZOE-481)"). Amended by ZOE-644: a commit ends the waits ("Amendment (ZOE-644)").
+Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)"). Amended by ZOE-452: the waits between the tries of a failed operation, and the way back into the queue ("Amendment (ZOE-452)"). Amended by ZOE-481: the operation of a path that fails without a key in its batch ("Amendment (ZOE-481)"). Amended by ZOE-644: a commit ends the waits ("Amendment (ZOE-644)"). Amended by ZOE-657: a search leaves out an entry that its user cannot open ("Amendment (ZOE-657)").
 
 ## Context
 
@@ -85,7 +85,7 @@ To switch off, empty each queue, then remove the option from every instance. An 
 - Two saves of different objects do not conflict on the catalog. A save still writes the content object, its versions, the container of a creation or a delete, the intid and relation catalogs, and the keys.
 - The catalog work moves to one indexer for each site, at the same cost. An edit commits 85 fewer records of its 111.
 - An add-on indexer that raises does not abort the save.
-- The catalog lags the content by the window.
+- The catalog lags the content by the window. A search with the rights of the user leaves out the entries that the user cannot open any more ("Amendment (ZOE-657)").
 - Two sites in one Zope root have two queues and two leases.
 - The writes-on-GET report (F32) counts neither the keys nor the commits of the indexer.
 - The acceptance tests: `python/zoedb/src/zoe/plone/tests/test_queued_indexing.py` and `test_queued_indexing_mounted.py`.
@@ -180,3 +180,23 @@ What a lone user pays after this is the queue itself: a second commit, the chang
 - **Shorter fixed times.** Each look is a read of the store, and a request of a server for a client. A thread of each instance would look all the time.
 - **The batch in the request that waits, or in the save after its commit.** It saves the change of the thread, about 4 ms of 377. The response of the save then waits for the batch, or two threads of a process can run one queue.
 - **A batch that commits without a sync.** The log of the store syncs each entry before the next one (ADR 0056), and its replay relies on it.
+
+## Amendment (ZOE-657): a search leaves out an entry that its user cannot open
+
+In the window, the catalog shows an object as it was before the save, and the object has its new state. A page that opens the object of an entry then fails. A listing of plone.app.contentlisting opens it for each name that the entry does not hold. For a retracted object, `getObject()` of the entry raises `Unauthorized`, so the page of a public folder sent an anonymous visitor to the login form. For a deleted object, it raises `KeyError`, so `@@search` answered with an error. A view that opens no object showed the title of the retracted one. With the stock indexing, a page never sees one change without the other.
+
+1. **The access key.** A save writes a second key beside each operation that can take an entry from a reader: an unindex, and a security reindex of an object that the save does not create. The key is that of the operation, in the durable namespace `zoe.plone.indexing.access:<oid>`, and its value is the path. An edit and a creation write none.
+2. **Its end.** The batch that applies the operation deletes the access key. In the same transaction, it writes the key for 60 s in the ephemeral namespace `zoe.plone.indexing.access.done:<oid>`. A request whose snapshot is older than the batch still reads the old catalog, and finds the path there. An operation that waits or that left the queue after its last failure keeps its access key, because its entry is still the old one. So does the operation of a path that failed without a key (ZOE-481).
+3. **The search.** `install()` wraps `searchResults`, `search` and `__call__` of the catalog tools of CMFCore and CMFPlone, which filter by the rights of the user. For each entry of the result at or below the path of an access key, the search asks the object. It leaves the entry out when the object is gone, or when the user does not have the permission View on it: the answer that the catalog gives after the batch. The other entries stay, so an editor keeps a retracted object in the listings.
+4. **The cost.** The catalog tool keeps the paths for the snapshot of its connection. A new snapshot reads the generation of the namespace, one request to the server for a client, and scans it again only after a commit that wrote it. The search asks no object while no entry of the result has an access key.
+5. **The bound.** A search asks 1,000 objects at most, and leaves out the other entries with an access key. So a change of a large folder does not hold the searches of the site.
+
+What stays: an entry shows its old title and its old place until the batch, and a new object shows after it. An unrestricted search, and a search in the transaction of the save, give the entries of the catalog as they are. A transaction that is open for more than 60 s can miss an applied key. `actual_result_count` leaves out only the entries that the search dropped from the page that it gives. An instance without this rule writes no access key, and its indexer leaves those of the others: a key that stays costs a check, and hides nothing that the user can open.
+
+### Alternatives of the amendment
+
+- **The security indexes in the save.** Two transitions then conflict on the buckets of `allowedRolesAndUsers`, and a folder writes those of each entry below it.
+- **A retry of the request that fails.** It costs nothing until then. But the page waits for the indexer, an operation that fails for good still gives the login form, and the title still shows. Code that catches `Unauthorized` gets another error.
+- **A brain that gives no object.** Plone reads an attribute of what `getObject()` returns, so the page fails in another way.
+- **A read of the queue in each search**, as the content tools of the MCP server do. A reindex of a whole site fills the queue, and each search then reads all of it. The queue also loses the operation at the commit of the batch, before the last request that needs it.
+- **Drop each entry with an access key, and ask no object.** An editor loses a page from the listings at each transition, until the batch.

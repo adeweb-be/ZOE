@@ -510,6 +510,10 @@ _Avoid_: worker, consumer
 The key of the ephemeral namespace `zoe.plone.indexing.lease` for one catalog, with the token of one thread and a TTL of 30 s; only the thread that holds it runs the indexer of that site, and each batch writes it again.
 _Avoid_: lock (it is no per-OID lock), the Lease of Kubernetes (that elects the leader of deployment tier 2)
 
+**Access key**:
+The key that a save writes beside an operation of the queue that can take an entry from a reader, an unindex or a security reindex, with the path as its value, in the durable namespace `zoe.plone.indexing.access:` followed by the oid of the catalog; until its batch, a search with the rights of the user asks the objects at or below the path, and leaves out those that the user cannot open.
+_Avoid_: tombstone, hidden entry
+
 **Window**:
 The time from the commit of a save to the commit of the batch that applies it; meanwhile the catalog shows the site as before the save.
 _Avoid_: lag, delay (the delay of a key runs from the time in the key to the commit of its batch)
