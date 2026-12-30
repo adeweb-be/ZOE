@@ -16,7 +16,7 @@ The settings: `indexed_attrs`, `mode` (`enhanced` or `compat`),
 `language` (the languages of the fields, the default first) and `boosts`
 (the indexes that a query on the index also reads, with their weights).
 The mode `compat` gives the results of ZCTextIndex with the lexicon
-`plone_lexicon` of Plone 6.1: its rids, its order, its counts and its
+`plone_lexicon` of Plone 6.2: its rids, its order, its counts and its
 scores, at each snapshot that the text clause serves (ADR 0060, section
 11). The store splits the texts as the pipeline of that lexicon does, so
 the index needs a lexicon with that pipeline. A query in this mode reads

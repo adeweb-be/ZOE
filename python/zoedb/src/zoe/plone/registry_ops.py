@@ -14,7 +14,7 @@ import weakref
 
 from Acquisition import aq_base
 from BTrees.OOBTree import OOBTree
-from plone.registry.registry import _Records
+from plone.registry.registry import _get_request_cache, _Records
 from ZODB.POSException import ReadConflictError, Unsupported
 from ZODB.utils import oid_repr
 
@@ -33,12 +33,6 @@ from zoe.plone.registry_rows import (
     namespace_name,
     record_key,
 )
-
-try:
-    from plone.registry.registry import _get_request_cache
-except ImportError:
-    # plone.registry 2 keeps no value in the request.
-    _get_request_cache = None
 
 __all__ = [
     "MovedRecords",
@@ -414,10 +408,10 @@ class _State:
 
 
 def _clear_request(registry):
-    """Drop the values of `registry` that plone.registry 3 keeps in the
+    """Drop the values of `registry` that plone.registry keeps in the
     request. They outlive a rollback and the end of the transaction. This
     loads no object."""
-    cache = None if _get_request_cache is None else _get_request_cache(registry)
+    cache = _get_request_cache(registry)
     if cache is not None:
         cache.clear()
 

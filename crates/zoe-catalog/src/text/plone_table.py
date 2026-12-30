@@ -1,10 +1,10 @@
 """Write `plone_table.rs`: the tables of the words of the lexicon
-`plone_lexicon` of Plone 6.1 (ADR 0060, section 11).
+`plone_lexicon` of Plone 6.2 (ADR 0060, section 11).
 
     python plone_table.py OUT.rs
 
-Run it with CPython 3.13, the interpreter of the Plone 6.1 instances of
-`just plone`, and Unidecode 1.4.0, the pin of Plone 6.1:
+Run it with CPython 3.13, the interpreter of the Plone 6.2 instances of
+`just plone`, and Unidecode 1.4.0, the pin of Plone 6.2:
 
     uv run --no-project --python 3.13 --with Unidecode==1.4.0 \
         python crates/zoe-catalog/src/text/plone_table.py \
@@ -92,7 +92,7 @@ def main():
 
         version = dist_version("Unidecode")
     lines = [
-        "//! The tables of the words of the lexicon `plone_lexicon` of Plone 6.1.",
+        "//! The tables of the words of the lexicon `plone_lexicon` of Plone 6.2.",
         "//!",
         f"//! `plone_table.py` generates this file with CPython {PYTHON}",
         f"//! (Unicode {unicodedata.unidata_version}) and Unidecode {version}.",

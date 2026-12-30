@@ -1,4 +1,4 @@
-//! The words of the lexicon `plone_lexicon` of Plone 6.1 (ADR 0060,
+//! The words of the lexicon `plone_lexicon` of Plone 6.2 (ADR 0060,
 //! section 11): the compatibility mode indexes them.
 //!
 //! The lexicon has two elements:
@@ -16,7 +16,7 @@
 //!   white space. Then each word is in lower case.
 //!
 //! The tables of `plone_table.rs` give `\w` and the ASCII of Unidecode
-//! 1.4.0, the pin of Plone 6.1. Its generator, `plone_table.py`, makes
+//! 1.4.0, the pin of Plone 6.2. Its generator, `plone_table.py`, makes
 //! them again.
 //!
 //! A glob of a query follows `Lexicon.globToWordIds`: the characters

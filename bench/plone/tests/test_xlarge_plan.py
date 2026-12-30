@@ -1,5 +1,5 @@
 """The preset `xlarge`: a site of about 250,000 items in the shape of a
-real Plone site, with the stock types of Plone 6.1. The preset
+real Plone site, with the stock types of Plone 6.2. The preset
 `xlarge-mini` has the same shape at about 1/100, for the tests: fewer
 units, and Folders of depth 3 of the same size.
 

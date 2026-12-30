@@ -20,7 +20,9 @@ The targets are CPython 3.12, 3.13 and 3.14, plus the free-threaded 3.14t build.
 
 ### ZODB, ZEO and Plone
 
-ZOE targets ZODB 6.0 or later and ZEO 6.0 or later, which means Plone 6.1 or later.
+ZOE targets ZODB 6.0 or later, ZEO 6.0 or later and Plone 6.2 or later (amendment of ZOE-658).
+
+Plone 6.1 also runs on ZODB 6 and ZEO 6, but it is not a target. The instances of `plone/` build one release of Plone, so no suite of ZOE runs on a second one. Plone 6.1 has Zope 5 and plone.registry 2, and Plone 6.2 has Zope 6 and plone.registry 3, which keeps settings in the request.
 
 ### Platforms
 
@@ -41,7 +43,7 @@ On Apple systems, every sync of `OsVfs` calls `fsync(2)`: the sync of the databa
 ## Consequences
 
 - One protocol version and one set of conformance suites.
-- A site on Plone 6.0 upgrades Plone before it moves to ZOE.
+- A site on Plone 6.0 or 6.1 upgrades Plone before it moves to ZOE. The extra `zoedb[plone]` refuses an older Plone.
 - The CI matrix has four interpreters and one platform: CI runs on Linux. The amendment below says what each interpreter runs.
 - Free-threaded parallel commits in one process also need `persistent`, `BTrees` and `zodbpickle` to declare free-threading support upstream.
 - `just check`, the Rust tests, the Python tests, the benchmarks, `just tsan` and `just fuzz` run on macOS, and their results count. `just tsan` and `just fuzz` build for the target of the host. `just release binary` builds the static Linux binary and needs Linux, and so do the profiles `profiling` and `loupe`. `just release` builds in the Linux containers of Dagger.

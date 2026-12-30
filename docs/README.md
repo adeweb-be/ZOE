@@ -1,6 +1,6 @@
 # ZOE
 
-ZOE, the Zope Object Engine, is a ZODB storage written in Rust. It takes the place of FileStorage and of the ZEO server under a Zope or Plone site, and the application does not change. Plone 6.1 and later run on it in two modes:
+ZOE, the Zope Object Engine, is a ZODB storage written in Rust. It takes the place of FileStorage and of the ZEO server under a Zope or Plone site, and the application does not change. Plone 6.2 and later run on it in two modes:
 
 - **in-process**: one Zope instance opens the store with the `<zoe>` section of `zope.conf`, as it opens a `Data.fs` with `<filestorage>`;
 - **server**: `zoe serve` serves the store to the ZEO clients of several instances. It speaks the ZEO 6 protocol, so a stock `ZEO.ClientStorage` connects.

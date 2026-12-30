@@ -1,6 +1,6 @@
 # ZOE
 
-ZOE, the Zope Object Engine, is a ZODB storage written in Rust. Plone 6.1 and later use it unchanged: in-process for one Zope instance (`<zoe>` in `zope.conf`), or behind `zoe serve`, a server that speaks the ZEO 6 protocol, for several instances.
+ZOE, the Zope Object Engine, is a ZODB storage written in Rust. Plone 6.2 and later use it unchanged: in-process for one Zope instance (`<zoe>` in `zope.conf`), or behind `zoe serve`, a server that speaks the ZEO 6 protocol, for several instances.
 
 No release exists yet: you build ZOE from the source (see [Install](docs/guide/install.md)).
 

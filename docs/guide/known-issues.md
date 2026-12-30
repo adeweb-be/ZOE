@@ -19,7 +19,7 @@ The repository uses forks of the three packages that fix these issues, at fixed 
 - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](../findings/zodbpickle-free-threading.md)
 - [BTrees turns the GIL on in a ZODB application on CPython 3.14t](../findings/btrees-free-threading.md)
 
-In a Plone process, other C extensions, such as `ExtensionClass`, also turn the GIL back on. Plone 6.1 supports CPython up to 3.13, and Plone 6.2 also supports 3.14. The Plone suites of ZOE run on 3.13.
+In a Plone process, other C extensions, such as `ExtensionClass`, also turn the GIL back on. Plone 6.2 supports CPython up to 3.14. The Plone suites of ZOE run on 3.13.
 
 ## macOS
 

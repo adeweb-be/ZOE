@@ -1,6 +1,6 @@
 # Plone and `zoe.plone`
 
-A Plone 6.1 site runs on ZOE with no change: on `<zoe>` in-process, or as a client of `zoe serve`. The package `zoe.plone`, from the extra `zoedb[plone]`, adds features that cut the conflicts of a busy site. Each feature is opt-in, except the ids of `portal_uidgenerator`.
+A Plone 6.2 site runs on ZOE with no change: on `<zoe>` in-process, or as a client of `zoe serve`. The package `zoe.plone`, from the extra `zoedb[plone]`, adds features that cut the conflicts of a busy site. Each feature is opt-in, except the ids of `portal_uidgenerator`.
 
 | Feature | How it turns on | Store |
 | --- | --- | --- |
@@ -272,7 +272,7 @@ The import skips an object whose record or blob file cannot be read, for example
 
 The enhanced mode does not split CJK, Thai or Hangul text as the splitter of Plone does, so a search of such text finds nothing. A site with such content keeps ZCTextIndex, or uses the mode `compat`, which splits it as the splitter of Plone does. An index that `catalog.xml` adds gets the languages of its `language` extra, such as `<extra name="language" value="en" />`; without it, the index has no stemmer and no stop words.
 
-The mode `compat` gives the results of ZCTextIndex with the lexicon `plone_lexicon` of Plone 6.1: the same hits, the same order, the same counts and the same scores, also at an old snapshot and in a transaction that changed texts. Use it when the tests of a site pin the ranking of ZCTextIndex, or for CJK, Thai or Hangul text. It has no stemming, no stop words, no boost and no fuzzy matching. To install the text index in this mode, run `zoe.plone.textindex.install_text(site.portal_setup, mode="compat")` and commit. To switch an installed index, call `setSettings(mode="compat")` on it and commit: the store rebuilds its text index from the texts that it holds, and the site needs no reindex.
+The mode `compat` gives the results of ZCTextIndex with the lexicon `plone_lexicon` of Plone 6.2: the same hits, the same order, the same counts and the same scores, also at an old snapshot and in a transaction that changed texts. Use it when the tests of a site pin the ranking of ZCTextIndex, or for CJK, Thai or Hangul text. It has no stemming, no stop words, no boost and no fuzzy matching. To install the text index in this mode, run `zoe.plone.textindex.install_text(site.portal_setup, mode="compat")` and commit. To switch an installed index, call `setSettings(mode="compat")` on it and commit: the store rebuilds its text index from the texts that it holds, and the site needs no reindex.
 
 `@search` of plone.restapi works on a `ZoeTextIndex`: `zoe.plone` gives it the query parser that plone.restapi registers for ZCTextIndex. `getEntryForObject` gives the words of the text that the transaction staged for the object, else the words of the committed text. An unindex in the transaction gives no words.
 
