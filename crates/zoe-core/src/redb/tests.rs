@@ -1608,3 +1608,22 @@ fn a_walk_waits_for_a_write_between_its_change_and_its_commit() {
     };
     assert_eq!(counted(&number), expected);
 }
+
+#[test]
+fn a_number_whose_walk_ended_is_the_count() {
+    // The length of the file, 1000 bytes, stands in for a row of 41 bytes.
+    let count = rows::put(1, 40, None);
+    for _ in 0..20_000 {
+        let number = rows::Number::new(1000);
+        std::thread::scope(|scope| {
+            scope.spawn(|| number.count_from(count));
+            let bytes = loop {
+                match number.now() {
+                    (bytes, Walk::Counted) => break bytes,
+                    _ => std::hint::spin_loop(),
+                }
+            };
+            assert_eq!(bytes, 41);
+        });
+    }
+}
