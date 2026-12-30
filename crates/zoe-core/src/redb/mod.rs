@@ -866,7 +866,7 @@ impl RedbBackend {
     /// did not start and the open read no count.
     pub(crate) fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> (u64, rows::Walk) {
         self.rows.start(&self.db, &self.frames, clock);
-        (self.rows.bytes(), self.rows.walk())
+        self.rows.now()
     }
 
     /// Begin a write of a slice of the fold. `logged` is the bytes of the

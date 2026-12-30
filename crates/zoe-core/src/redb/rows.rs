@@ -199,6 +199,14 @@ impl Rows {
         Walk::of(self.state.load(Ordering::Acquire))
     }
 
+    /// Return the number now, and the state of the walk. The walk sets its
+    /// state after the count, so the read takes the state first: a number
+    /// with the state `Counted` is exact.
+    pub(super) fn now(&self) -> (u64, Walk) {
+        let walk = self.walk();
+        (self.bytes(), walk)
+    }
+
     /// Return the count of the tables, or `None` before the end of the walk.
     /// The caller holds the writer of redb.
     pub(super) fn tables(&self) -> Option<Change> {
@@ -225,7 +233,7 @@ impl Rows {
     }
 
     /// Count from `base` on: the walk of the tables ended.
-    fn count_from(&self, base: Change) {
+    pub(super) fn count_from(&self, base: Change) {
         self.base.store(base);
         self.state.store(Walk::Counted.value(), Ordering::Release);
     }
