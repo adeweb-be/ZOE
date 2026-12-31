@@ -45,7 +45,7 @@ zoe-core.workspace = true
 # features. tract-onnx without its default feature `transformers` has no
 # operator that runs on the global pool of rayon; tract starts no thread.
 ring = { workspace = true, optional = true }
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
 tract-onnx = { version = "0.23.12", default-features = false, optional = true }
 
 [dev-dependencies]
