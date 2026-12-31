@@ -235,7 +235,7 @@
     <div class="limits" id="limits">
       <h3>Limits of these results</h3>
       <ul>
-        <li>Each case ran once, on a laptop. In the runs of ZOE <code>dc6348c0317c</code>, the laptop slowed itself down from heat during every Plone run. Small gaps may not be real.</li>
+        <li>Each case ran once, on a laptop. In the runs of ZOE <code>dc6348c0317c</code>, the laptop slowed itself down from heat during every Plone run. In the runs of ZOE <code>c774432ed50f</code>, heat slowed the laptop during 84 of 91 Plone runs, and some storages ran at a lower clock speed than others. Small gaps may not be real.</li>
         <li>The test users never pause between actions. Most of the gain on saves comes from fewer save conflicts, not from faster storage.</li>
         <li>With the three options (the backends <code>indexing</code>, <code>locking</code> and <code>catalog</code> of <code>zoe.plone</code>), the search index updates shortly after a save, not during it.</li>
         <li>ZOE as a storage alone (<code>zoe</code> and <code>zoe-native</code>) includes a small ZOE add-on for Plone that avoids some conflicts when creating pages.</li>
